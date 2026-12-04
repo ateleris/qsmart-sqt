@@ -1462,8 +1462,12 @@ components:
           type: string
           nullable: true
           description: |
-            SHA-256 hex digest of the `outputs` array (computed over its
-            canonical JSON representation). Enables reproducibility
+            SHA-256 of the `outputs` array, as 64 lower-case hex characters.
+            The hash is computed over the UTF-8 bytes of the canonical JSON
+            of the array, as defined by the JSON Canonicalization Scheme
+            (RFC 8785): no whitespace, object members sorted by name, numbers
+            and strings in their canonical form. A client recomputes it from
+            the received `outputs` alone. Enables reproducibility
             verification across sessions without re-transferring outputs.
             Null while the job is running.
           example: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"

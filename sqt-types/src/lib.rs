@@ -10,6 +10,8 @@
 
 use std::collections::HashMap;
 
+pub mod canonical;
+
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -366,7 +368,8 @@ pub struct JobOutput {
     /// One output per input item, not per repetition.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outputs: Option<Vec<serde_json::Value>>,
-    /// SHA-256 of the canonical JSON of `outputs`.
+    /// SHA-256 of the canonical JSON (RFC 8785) of `outputs`; see
+    /// [`canonical::outputs_checksum`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outputs_checksum: Option<String>,
 }
