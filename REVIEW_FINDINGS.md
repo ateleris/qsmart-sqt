@@ -362,7 +362,10 @@ code changes **required for SQT-SW-1 (`v0.2.0`)**; N-3 is an SRS change.
   section (`other`, or make it required). Add a test that a response with an
   undeclared value is rejected. Check the other contract enums for the same
   gap. Required for `v0.2.0`. Follow-up: record it in the SRelD of `v0.2.0`
-  as an anomaly of `v0.1.0`, fixed.
+  as an anomaly of `v0.1.0`, fixed. **Fixed** in #87 (issue #56): an enum in
+  `sqt-types`, `other` without a `hardware` section, examples set to `cpu`.
+  The same gap in `JobAccepted.status` is closed too; `output.type` is left
+  to #53.
 - **N-3, SRS-PORT-002 is allocated to the Runner** but constrains the whole
   SQT distribution ("Target-hardware-specific behaviour shall not appear in
   the SQT distribution"): Orchestrator, shared types and reference Runner.

@@ -70,7 +70,7 @@ async fn spawn_runner(hits: Arc<Hits>) -> String {
                 submitted.submitted.fetch_add(1, Ordering::SeqCst);
                 Json(JobAccepted {
                     job_id: "job-1".into(),
-                    status: "accepted".into(),
+                    status: sqt_types::AcceptedStatus::Accepted,
                     queue_position: 0,
                     created_at: "2026-01-01T00:00:00Z".into(),
                 })

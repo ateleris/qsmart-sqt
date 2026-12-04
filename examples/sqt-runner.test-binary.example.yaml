@@ -37,7 +37,7 @@ docker:
     #   image: sqt-valgrind:latest
 
 hardware:
-  type: x86_64
+  type: cpu
   os: Ubuntu 24.04 LTS
 
 runner_hardware:

@@ -97,7 +97,7 @@ fn start_runner(dir: &Path) -> (RunnerProcess, String) {
         &format!(
             "backend: docker\nbinary:\n  path: {binary}\n  input_mode: stdin\n\
              workspace: {workspace}\ndocker:\n  tools:\n    run:\n      image: {RUN_IMAGE}\n\
-             docs:\n  directory: {docs}\nhardware:\n  type: x86_64\n  os: busybox\n\
+             docs:\n  directory: {docs}\nhardware:\n  type: cpu\n  os: busybox\n\
              runner_hardware:\n  target_id: e2e\n  toolchain_versions: {{}}\n",
             binary = binary.display(),
             workspace = dir.join("runner-workspace").display(),

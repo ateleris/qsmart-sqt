@@ -99,7 +99,7 @@ async fn spawn_mock_runner_job(
                 submitted.fetch_add(1, Ordering::SeqCst);
                 AJson(JobAccepted {
                     job_id: "test-job-1".into(),
-                    status: "accepted".into(),
+                    status: sqt_types::AcceptedStatus::Accepted,
                     queue_position: 0,
                     created_at: "2026-01-01T00:00:00Z".into(),
                 })

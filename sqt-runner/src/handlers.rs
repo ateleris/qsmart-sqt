@@ -13,9 +13,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use sqt_types::{
-    ApiError as ApiErrorBody, Attachment, DocsResponse, ErrorCode, ErrorResponse, HealthCheckValue,
-    HealthChecks, HealthResponse, HealthStatus, JobAccepted, JobRequest, JobStatus,
-    JobStatusResponse, StrictdocDocument, VersionResponse,
+    AcceptedStatus, ApiError as ApiErrorBody, Attachment, DocsResponse, ErrorCode, ErrorResponse,
+    HealthCheckValue, HealthChecks, HealthResponse, HealthStatus, JobAccepted, JobRequest,
+    JobStatus, JobStatusResponse, StrictdocDocument, VersionResponse,
 };
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -176,7 +176,7 @@ pub async fn create_job(
 
     Ok((
         StatusCode::ACCEPTED,
-        Json(JobAccepted { job_id, status: "accepted".into(), queue_position, created_at }),
+        Json(JobAccepted { job_id, status: AcceptedStatus::Accepted, queue_position, created_at }),
     ))
 }
 
