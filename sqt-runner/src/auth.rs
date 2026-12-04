@@ -18,7 +18,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use sqt_types::{ApiError, ErrorResponse};
+use sqt_types::{ApiError, ErrorCode, ErrorResponse};
 
 /// Axum middleware: require `Authorization: Bearer <expected>` on the request.
 ///
@@ -53,7 +53,7 @@ fn unauthorized() -> Response {
         StatusCode::UNAUTHORIZED,
         Json(ErrorResponse {
             error: ApiError {
-                code: "UNAUTHORIZED".into(),
+                code: ErrorCode::Unauthorized,
                 message: "missing or invalid bearer token".into(),
                 details: None,
                 timestamp: crate::now_iso(),

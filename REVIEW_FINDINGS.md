@@ -164,7 +164,7 @@ workspace root. SOW requires ESA Software Community Licence Permissive v2.4.
   `store.rs`). **Fixed** in #44: a job's working
   directory is removed when it finishes (`keep_job_workspaces: true` keeps
   it), and only the newest `max_finished_jobs` finished jobs (default 1000)
-  stay in the store; an evicted job answers 404 `JOB_NOT_FOUND`. Waiting jobs
+  stay in the store; an evicted job answers 404 `NOT_FOUND`. Waiting jobs
   are not capped.
 - **F-M6** Runner ignores `repetitions` / `warmup_repetitions` / `mode` — binary
   runs once, `mode` always echoed `latency` (`handlers.rs:221`). `time.avg_ms` is a

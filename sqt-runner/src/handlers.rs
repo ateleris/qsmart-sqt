@@ -13,7 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use sqt_types::{
-    ApiError as ApiErrorBody, Attachment, DocsResponse, ErrorResponse, HealthCheckValue,
+    ApiError as ApiErrorBody, Attachment, DocsResponse, ErrorCode, ErrorResponse, HealthCheckValue,
     HealthChecks, HealthResponse, HealthStatus, JobAccepted, JobRequest, JobStatus,
     JobStatusResponse, StrictdocDocument, VersionResponse,
 };
@@ -220,7 +220,7 @@ fn validate_request(req: &JobRequest) -> Result<(), (StatusCode, Json<ErrorRespo
                 StatusCode::BAD_REQUEST,
                 Json(ErrorResponse {
                     error: ApiErrorBody {
-                        code: "VALIDATION_ERROR".into(),
+                        code: ErrorCode::ValidationError,
                         message,
                         details: None,
                         timestamp: crate::now_iso(),
@@ -284,7 +284,7 @@ pub async fn get_job(
             StatusCode::NOT_FOUND,
             Json(ErrorResponse {
                 error: ApiErrorBody {
-                    code: "JOB_NOT_FOUND".into(),
+                    code: ErrorCode::NotFound,
                     message: format!("job '{job_id}' not found"),
                     details: None,
                     timestamp: crate::now_iso(),
@@ -424,7 +424,7 @@ pub async fn get_docs(State(state): State<AppState>) -> Response {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorResponse {
                     error: ApiErrorBody {
-                        code: "DOCS_READ_ERROR".into(),
+                        code: ErrorCode::InternalError,
                         message: format!("failed to read docs directory: {e}"),
                         details: None,
                         timestamp: crate::now_iso(),
@@ -439,7 +439,7 @@ pub async fn get_docs(State(state): State<AppState>) -> Response {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorResponse {
                     error: ApiErrorBody {
-                        code: "INTERNAL_ERROR".into(),
+                        code: ErrorCode::InternalError,
                         message: format!("internal error: {e}"),
                         details: None,
                         timestamp: crate::now_iso(),
@@ -611,7 +611,7 @@ mod tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let json = body_json(resp.into_body()).await;
-        assert_eq!(json["error"]["code"], "JOB_NOT_FOUND");
+        assert_eq!(json["error"]["code"], "NOT_FOUND");
     }
 
     // ---- GET /api/v1/docs ---------------------------------------------------
@@ -690,7 +690,7 @@ mod tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let json = body_json(resp.into_body()).await;
-        assert_eq!(json["error"]["code"], "DOCS_READ_ERROR");
+        assert_eq!(json["error"]["code"], "INTERNAL_ERROR");
     }
 
     // ---- POST /api/v1/jobs --------------------------------------------------
@@ -1162,7 +1162,7 @@ mod tests {
 
         let (status, json) = status_of(&app, &ids[0]).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
-        assert_eq!(json["error"]["code"], "JOB_NOT_FOUND");
+        assert_eq!(json["error"]["code"], "NOT_FOUND");
         for id in &ids[1..] {
             assert_eq!(status_of(&app, id).await.0, StatusCode::OK, "{id} should still be kept");
         }
