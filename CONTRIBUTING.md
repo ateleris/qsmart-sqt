@@ -35,6 +35,11 @@ clippy, supply-chain and test must pass.
 - Write the message the way you would explain the change to a colleague: a
   short summary line, then what changed and why. No `feat(x):` style prefixes.
 - Commits are signed (SSH signature).
+- A pull request that adds or removes a direct dependency (a `Cargo.toml`
+  change) says why in its description, e.g. "replaces chrono because of
+  RUSTSEC-2026-0543". The release notes list the crates added, removed and
+  updated since the previous release (generated from `Cargo.lock`); the
+  reasons come from these descriptions and go into the SRF and the SRelD.
 - Every new `.rs` file and CI script starts with the SPDX header; the
   supply-chain job fails without it:
 
@@ -167,7 +172,8 @@ SW plan in `REVIEW_FINDINGS.md`).
    - builds the static binaries, the two container images, the SBOMs and the
      source archive, reproducibly from the tag commit time;
    - writes `SHA256SUMS`, `IMAGES.txt` and the release notes
-     (`ci/release-notes.py`);
+     (`ci/release-notes.py`), including the crates added, removed and updated
+     since the previous release tag;
    - opens a **draft** GitHub release with all of them.
 5. Review the draft and publish it. Publishing starts
    `.github/workflows/publish-images.yml`, which pushes the images to GHCR.

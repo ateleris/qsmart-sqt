@@ -6,8 +6,9 @@
 The release pipeline calls this after it has built and checksummed the
 assets, so the notes are generated, never written by hand (SQT-TN-AP,
 status accounting). They name the release, list what changed since the
-previous release tag, summarise the verification run of the tag and list
-the delivered assets with their SHA-256 values.
+previous release tag, including the third-party crates added, removed and
+updated, summarise the verification run of the tag and list the delivered
+assets with their SHA-256 values.
 
 Inputs, all produced earlier in the same release job:
   --changes FILE    `git log --first-parent --merges --format=%s%x00%b%x1e`
@@ -16,12 +17,17 @@ Inputs, all produced earlier in the same release job:
   --coverage FILE   coverage-orchestrator.json (cargo llvm-cov, sqt-reporter only)
   --sums FILE       dist/SHA256SUMS
   --images FILE     dist/IMAGES.txt
+  --lock FILE       Cargo.lock of the tag (default: ./Cargo.lock)
+  --previous-lock FILE
+                    Cargo.lock at the previous release tag (`git show`);
+                    omitted for the first release
 """
 
 import argparse
 import json
 import re
 import sys
+import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -46,6 +52,44 @@ def read_changes(path: Path) -> tuple[list, list]:
         title = next((line.strip() for line in body.splitlines() if line.strip()), branch)
         (deps if branch.startswith("dependabot/") else changes).append((number, title))
     return changes, deps
+
+
+def read_lock(path: Path) -> dict:
+    """Third-party crates of a Cargo.lock: name -> set of versions.
+
+    Workspace crates have no `source` and are left out. A crate can be locked
+    in several versions at once."""
+    crates = {}
+    for package in tomllib.loads(path.read_text()).get("package", []):
+        if "source" in package:
+            crates.setdefault(package["name"], set()).add(package["version"])
+    return crates
+
+
+def version_key(version: str) -> tuple:
+    """Order versions numerically (0.10.0 after 0.9.0); pre-release text last."""
+    core, _, pre = version.partition("-")
+    return tuple(int(p) if p.isdigit() else 0 for p in core.split(".")), pre == "", pre
+
+
+def versions(vs: set) -> str:
+    return ", ".join(sorted(vs, key=version_key))
+
+
+def dependency_changes(old: dict, new: dict) -> list:
+    """Markdown lines: crates added, removed and updated between two locks."""
+    added = [f"- `{n}` {versions(new[n])}" for n in sorted(new.keys() - old.keys())]
+    removed = [f"- `{n}` {versions(old[n])}" for n in sorted(old.keys() - new.keys())]
+    updated = [f"- `{n}` {versions(old[n])} → {versions(new[n])}"
+               for n in sorted(old.keys() & new.keys()) if old[n] != new[n]]
+    lines = []
+    for title, items in (("Added", added), ("Removed", removed), ("Updated", updated)):
+        lines += ["", f"{title}:", ""] + (items or ["- none"])
+    return lines
+
+
+def count(crates: dict) -> int:
+    return sum(len(vs) for vs in crates.values())
 
 
 def verification(matrix: dict) -> list:
@@ -80,6 +124,8 @@ def main() -> int:
     ap.add_argument("--coverage", type=Path, required=True)
     ap.add_argument("--sums", type=Path, required=True)
     ap.add_argument("--images", type=Path, required=True)
+    ap.add_argument("--lock", type=Path, default=Path("Cargo.lock"))
+    ap.add_argument("--previous-lock", type=Path, help="Cargo.lock at the previous release tag")
     ap.add_argument("--toolchain", type=Path, default=Path("rust-toolchain.toml"))
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
@@ -99,6 +145,8 @@ def main() -> int:
     images = [line.split() for line in images_text.splitlines()
               if line.strip() and not line.startswith("#")]
     engine = ENGINE.search(images_text)
+    lock = read_lock(args.lock)
+    previous_lock = read_lock(args.previous_lock) if args.previous_lock else None
 
     out = [
         f"# SQT {args.tag}",
@@ -124,6 +172,17 @@ def main() -> int:
     if deps:
         out += ["", "Dependency updates:", ""]
         out += [f"- {title} (#{n})" for n, title in deps]
+
+    out += ["", "## Dependency changes", ""]
+    if previous_lock is not None:
+        out.append(f"Third-party crates in `Cargo.lock`: {count(previous_lock)} at "
+                   f"`{args.previous}`, {count(lock)} at `{args.tag}`. Why a direct "
+                   "dependency was added or removed is stated in the pull request "
+                   "that changed it (see Changes).")
+        out += dependency_changes(previous_lock, lock)
+    else:
+        out.append(f"First release: {count(lock)} third-party crates in `Cargo.lock`. "
+                   "The SBOMs list the components of each binary.")
 
     out += ["", "## Verification", "", "Every gate ran again on the tag before any asset was built:", ""]
     out += verification(matrix)
