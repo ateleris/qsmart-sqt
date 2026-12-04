@@ -15,7 +15,7 @@ jobs:
   rustfmt:
     runs-on: self-hosted
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: ./.github/actions/ci-docker
         with:
           run: >-
@@ -25,7 +25,7 @@ jobs:
   clippy:
     runs-on: self-hosted
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: ./.github/actions/ci-docker
         with:
           run: >-
@@ -37,13 +37,13 @@ jobs:
   supply-chain:
     runs-on: self-hosted
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: ./.github/actions/ci-docker
         with:
           run: bash ci/supply-chain.sh
 
       - name: Upload SBOM
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sbom
           path: sbom/*.cdx.json
@@ -53,7 +53,7 @@ jobs:
   e2e:
     runs-on: self-hosted
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: ./.github/actions/ci-docker
         with:
           docker-socket: "true"
@@ -68,7 +68,7 @@ jobs:
       checks: write          # dorny/test-reporter publishes a Check Run
       pull-requests: write    # ...and annotates the PR diff
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       # Builds with coverage instrumentation, runs the suite, and emits
       # junit.xml + coverage.json + coverage-summary.md (all coupled via llvm-cov).
@@ -77,7 +77,7 @@ jobs:
           run: bash ci/run-tests.sh
 
       - name: Publish test results
-        uses: dorny/test-reporter@v2
+        uses: dorny/test-reporter@df6247429542221bc30d46a036ee47af1102c451 # v2.7.0
         if: always()
         with:
           name: Tests
@@ -87,7 +87,7 @@ jobs:
 
       - name: Upload fulfilment matrix
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fulfilment-matrix
           path: fulfilment-matrix.*

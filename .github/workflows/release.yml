@@ -18,7 +18,7 @@ jobs:
     permissions:
       contents: write        # create the draft release and upload its assets
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0     # full history, so the annotated tag object is present
 
@@ -128,7 +128,7 @@ jobs:
             --out "dist/RELEASE_NOTES-${{ steps.tag.outputs.version }}.md"
 
       - name: Draft GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           draft: true
           name: SQT ${{ github.ref_name }}
