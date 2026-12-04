@@ -112,6 +112,8 @@ jobs:
           range="$tag"
           [ -n "$previous" ] && range="$previous..$tag"
           git log --first-parent --merges --format='%s%x00%b%x1e' "$range" > release-changes.txt
+          # Cargo.lock of the previous release, for the dependency changes.
+          [ -n "$previous" ] && git show "$previous:Cargo.lock" > release-previous.lock
           echo "previous=$previous" >> "$GITHUB_OUTPUT"
 
       - name: Release notes
@@ -125,6 +127,7 @@ jobs:
             --changes release-changes.txt
             --matrix fulfilment-matrix.json --coverage coverage-orchestrator.json
             --sums dist/SHA256SUMS --images dist/IMAGES.txt
+            ${{ steps.changes.outputs.previous && '--previous-lock release-previous.lock' || '' }}
             --out "dist/RELEASE_NOTES-${{ steps.tag.outputs.version }}.md"
 
       - name: Draft GitHub release
