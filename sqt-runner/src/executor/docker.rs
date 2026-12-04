@@ -387,11 +387,11 @@ impl LifecycleBackend for DockerExecutor {
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_else(|| "output".to_string());
-        let output = output_capture::build_job_output(
+        let output = Some(output_capture::build_job_output(
             &output_type,
             &raw.primary.stdout,
             raw.primary.result_consistent,
-        );
+        ));
         let metrics = JobMetrics {
             return_code: raw.primary.return_code,
             time_avg_ms: raw.primary.time_avg_ms,
