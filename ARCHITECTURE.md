@@ -1307,7 +1307,8 @@ output.result_consistent = false  → non-determinism detected (possible hardwar
 
 SQT Reporter computes accuracy metrics (accuracy, F1, IoU, L2, etc.) client-side by
 comparing `output.outputs` against reference labels attached to the spec. An
-`outputs_checksum` (SHA-256 of the outputs array) enables cross-session
+`outputs_checksum` (SHA-256 of the canonical JSON of the outputs array, RFC 8785;
+`sqt_types::canonical`) enables cross-session
 reproducibility verification without re-transferring the data.
 
 **Reproducibility evidence (SRS-REL-004):** The Reporter records `result_consistent` in

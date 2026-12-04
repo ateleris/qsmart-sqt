@@ -10,10 +10,8 @@
 //! consistency — logic that was previously dead because the runner always
 //! returned `output: null`.
 
-use std::fmt::Write as _;
-
-use sha1::{Digest, Sha1};
 use sqt_types::JobOutput;
+use sqt_types::canonical::outputs_checksum;
 
 /// Build a [`JobOutput`] from the binary's captured stdout.
 ///
@@ -30,12 +28,12 @@ pub fn build_job_output(
     if stdout.iter().all(u8::is_ascii_whitespace) {
         return None;
     }
-    let text = String::from_utf8_lossy(stdout);
+    let outputs = parse_outputs(&String::from_utf8_lossy(stdout))?;
     Some(JobOutput {
         output_type: output_type.to_string(),
         result_consistent,
-        outputs: parse_outputs(&text),
-        outputs_checksum: Some(checksum(stdout)),
+        outputs_checksum: Some(outputs_checksum(&outputs)),
+        outputs: Some(outputs),
     })
 }
 
@@ -63,19 +61,6 @@ fn parse_outputs(text: &str) -> Option<Vec<serde_json::Value>> {
         Ok(value) => Some(vec![value]),
         Err(_) => Some(vec![serde_json::Value::String(trimmed.to_string())]),
     }
-}
-
-/// Lower-case hex SHA-1 of the raw output bytes, reported as evidence of the
-/// output. Runs are compared on their raw output, not on this checksum.
-fn checksum(bytes: &[u8]) -> String {
-    let mut hasher = Sha1::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
 }
 
 #[cfg(test)]
@@ -118,11 +103,21 @@ mod tests {
         assert!(build_job_output("raw", b"   \n\t ", true).is_none());
     }
 
-    /// Verifies: SRS-INST-001, SRS-REL-004
+    /// The checksum is the contract's: SHA-256 over the canonical JSON of
+    /// `outputs`, so a client recomputes it from the response alone. Runs are
+    /// compared for `result_consistent` on their raw output, not on it.
+    /// Verifies: SRS-IF-001, SRS-REL-004
     #[test]
-    fn checksum_is_stable_hex_sha1() {
-        // Known SHA-1 of "abc".
-        assert_eq!(checksum(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    fn checksum_is_recomputable_from_the_response() {
+        let out =
+            build_job_output("x", b"[{\"label\":\"cat\",\"confidence\":0.983}]\n", true).unwrap();
+        let wire = serde_json::to_string(&out).unwrap();
+        let received: JobOutput = serde_json::from_str(&wire).unwrap();
+        let checksum = received.outputs_checksum.as_deref().unwrap();
+        assert_eq!(checksum.len(), 64);
+        assert_eq!(checksum, outputs_checksum(received.outputs.as_deref().unwrap()));
+        // The canonical JSON is [{"confidence":0.983,"label":"cat"}].
+        assert_eq!(checksum, "5b165c22ccb96ef5523a2be70faf115cb4f49fccc665246f2e1a1624bd6b853f");
     }
 
     /// Verifies: SRS-INST-001, SRS-REL-004
