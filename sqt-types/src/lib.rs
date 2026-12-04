@@ -752,6 +752,7 @@ mod tests {
         assert!(serde_json::from_str::<ErrorResponse>(json).is_err());
     }
 
+    /// Verifies: SRS-IF-001
     #[test]
     fn error_code_wire_names_match_the_contract() {
         let all = [

@@ -701,6 +701,7 @@ mod tests {
         assert!(msg.contains("JOB_NOT_FOUND"), "{msg}");
     }
 
+    /// Verifies: SRS-REL-003
     #[test]
     fn error_body_that_is_no_json_is_shown_as_is() {
         let err =
