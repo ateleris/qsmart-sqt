@@ -1027,7 +1027,7 @@ mod tests {
         async fn create() -> Json<sqt_types::JobAccepted> {
             Json(sqt_types::JobAccepted {
                 job_id: "job-mock".to_string(),
-                status: "accepted".to_string(),
+                status: sqt_types::AcceptedStatus::Accepted,
                 queue_position: 1,
                 created_at: "2026-01-01T00:00:00Z".to_string(),
             })

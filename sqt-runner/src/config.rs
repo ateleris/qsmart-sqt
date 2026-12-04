@@ -454,6 +454,25 @@ mod tests {
         assert!(loaded >= 3, "found only {loaded} example Runner configurations");
     }
 
+    /// The Runner refuses a configuration whose hardware type the contract
+    /// does not allow, instead of sending it to the Orchestrator (N-2, #56).
+    /// Verifies: SRS-IF-007, SRS-INST-001
+    #[test]
+    fn hardware_type_outside_the_contract_is_refused() {
+        let yaml = r"
+binary:
+  path: target/debug/my-app
+hardware:
+  type: x86_64
+";
+        assert!(serde_saphyr::from_str::<ServerConfig>(yaml).is_err());
+        let config: ServerConfig = serde_saphyr::from_str(&yaml.replace("x86_64", "cpu")).unwrap();
+        assert_eq!(config.hardware.hw_type, sqt_types::HardwareType::Cpu);
+        let config: ServerConfig =
+            serde_saphyr::from_str("binary:\n  path: target/debug/my-app\n").unwrap();
+        assert_eq!(config.hardware.hw_type, sqt_types::HardwareType::Other);
+    }
+
     /// Verifies: SRS-INST-001
     #[test]
     fn parse_minimal_config() {

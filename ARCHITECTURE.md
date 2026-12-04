@@ -450,9 +450,9 @@ docker:
     compile_timeout_secs: 300
 
 # Target hardware descriptor (returned verbatim in JobStatusResponse.hardware).
-# All sub-fields optional; omit the section to report type: unknown.
+# All sub-fields optional; omit the section to report type: other.
 hardware:
-  type: x86_64                        # serde wire name is `type`
+  type: cpu   # cpu, gpu, fpga, npu or other
   model: Intel Core i7-12700
   cores: 20
   memory_total_kb: 32768000

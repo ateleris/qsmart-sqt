@@ -29,3 +29,6 @@ fulfilment-matrix.md
 
 # Working files of the end-to-end test in CI (SQT_E2E_WORKDIR)
 /e2e-work
+
+# Python bytecode of the CI scripts
+__pycache__/

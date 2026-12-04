@@ -133,6 +133,16 @@ fn default_repetitions() -> u32 {
 
 /// Response body for `POST /api/v1/jobs` (202 Accepted).
 ///
+/// `JobAccepted.status`: the contract allows only `accepted`, so any other
+/// value fails to parse (SRS-IF-007).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AcceptedStatus {
+    /// The job is queued.
+    #[default]
+    Accepted,
+}
+
 /// `deny_unknown_fields` implements SRS-IF-007: unknown fields in a Runner
 /// response are rejected as a schema violation rather than silently ignored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,7 +151,7 @@ pub struct JobAccepted {
     /// Identifier for polling the job.
     pub job_id: String,
     /// Always `accepted`.
-    pub status: String,
+    pub status: AcceptedStatus,
     /// Position in the execution queue; 1 means next.
     pub queue_position: u32,
     /// Submission time, RFC 3339.
@@ -152,16 +162,36 @@ pub struct JobAccepted {
 // Hardware descriptor
 // ---------------------------------------------------------------------------
 
+/// Primary compute element of the hardware that executed a job
+/// (`HardwareInfo.type`). The contract closes the set; any other value fails
+/// to parse (SRS-IF-007).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HardwareType {
+    /// General-purpose processor.
+    Cpu,
+    /// Graphics processor.
+    Gpu,
+    /// Field-programmable gate array.
+    Fpga,
+    /// Neural processing unit.
+    Npu,
+    /// Anything else, and the value when the Runner does not describe its
+    /// hardware.
+    #[default]
+    Other,
+}
+
 /// Hardware descriptor embedded in `JobStatusResponse`.
 ///
 /// `deny_unknown_fields` implements SRS-IF-007.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HardwareInfo {
-    /// Primary compute element: `cpu`, `gpu`, `fpga`, `npu`, `other`, or
-    /// `unknown` when the Runner does not describe its hardware.
+    /// Primary compute element; `other` when the Runner does not describe
+    /// its hardware.
     #[serde(rename = "type")]
-    pub hw_type: String,
+    pub hw_type: HardwareType,
     /// Human-readable hardware model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -185,7 +215,7 @@ pub struct HardwareInfo {
 impl Default for HardwareInfo {
     fn default() -> Self {
         Self {
-            hw_type: "unknown".into(),
+            hw_type: HardwareType::Other,
             model: None,
             cores: None,
             memory_total_kb: None,
@@ -650,7 +680,7 @@ mod tests {
         let json = r#"{"job_id":"job-abc123","status":"accepted","queue_position":0,"created_at":"2026-03-06T10:00:00Z"}"#;
         let accepted: JobAccepted = serde_json::from_str(json).unwrap();
         assert_eq!(accepted.job_id, "job-abc123");
-        assert_eq!(accepted.status, "accepted");
+        assert_eq!(accepted.status, AcceptedStatus::Accepted);
         assert_eq!(accepted.queue_position, 0);
     }
 
@@ -883,7 +913,7 @@ mod tests {
         }"#;
         let resp: JobStatusResponse = serde_json::from_str(json).unwrap();
         let hw = resp.hardware.as_ref().expect("hardware block must be present");
-        assert_eq!(hw.hw_type, "cpu");
+        assert_eq!(hw.hw_type, HardwareType::Cpu);
         assert_eq!(hw.model.as_deref(), Some("GR740 Leon4"));
         assert_eq!(hw.cores, Some(4));
         assert_eq!(hw.clock_mhz, Some(250.0));
@@ -1001,5 +1031,48 @@ mod tests {
         // TestSpec derives Default which falls through to WorkloadType::default().
         // This must be ImageClassification so unset specs have a defined workload.
         assert_eq!(WorkloadType::default(), WorkloadType::ImageClassification);
+    }
+
+    /// A hardware type outside the contract's set makes the response
+    /// non-conformant (N-2, #56).
+    /// Verifies: SRS-IF-007
+    #[test]
+    fn hardware_type_outside_the_contract_is_rejected() {
+        for value in ["x86_64", "unknown", "CPU"] {
+            let json = format!(r#"{{"type":"{value}"}}"#);
+            assert!(serde_json::from_str::<HardwareInfo>(&json).is_err(), "{value} accepted");
+        }
+        for (value, expected) in [
+            ("cpu", HardwareType::Cpu),
+            ("gpu", HardwareType::Gpu),
+            ("fpga", HardwareType::Fpga),
+            ("npu", HardwareType::Npu),
+            ("other", HardwareType::Other),
+        ] {
+            let json = format!(r#"{{"type":"{value}"}}"#);
+            assert_eq!(serde_json::from_str::<HardwareInfo>(&json).unwrap().hw_type, expected);
+        }
+    }
+
+    /// A Runner that does not describe its hardware reports `other`.
+    /// Verifies: SRS-IF-001
+    #[test]
+    fn undescribed_hardware_is_other() {
+        let json = serde_json::to_value(HardwareInfo::default()).unwrap();
+        assert_eq!(json["type"], "other");
+    }
+
+    /// A submission answer with a status other than `accepted` is
+    /// non-conformant.
+    /// Verifies: SRS-IF-007
+    #[test]
+    fn job_accepted_status_outside_the_contract_is_rejected() {
+        let ok = r#"{"job_id":"j","status":"accepted","queue_position":1,"created_at":"2026-01-01T00:00:00Z"}"#;
+        assert_eq!(
+            serde_json::from_str::<JobAccepted>(ok).unwrap().status,
+            AcceptedStatus::Accepted
+        );
+        let bad = ok.replace(r#""accepted""#, r#""queued""#);
+        assert!(serde_json::from_str::<JobAccepted>(&bad).is_err());
     }
 }

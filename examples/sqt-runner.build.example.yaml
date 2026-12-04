@@ -52,7 +52,7 @@ docker:
     compile_timeout_secs: 300
 
 hardware:
-  type: x86_64
+  type: cpu
   model: Intel Core i7-12700
   os: Ubuntu 24.04 LTS
 

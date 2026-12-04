@@ -51,7 +51,7 @@ async fn spawn_runner(submitted: Submitted, failing: Option<WorkloadType>) -> St
                     submitted.lock().unwrap().push(request.use_case);
                     Json(JobAccepted {
                         job_id: id.to_owned(),
-                        status: "accepted".into(),
+                        status: sqt_types::AcceptedStatus::Accepted,
                         queue_position: 0,
                         created_at: "2026-01-01T00:00:00Z".into(),
                     })

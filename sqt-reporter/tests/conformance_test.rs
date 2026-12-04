@@ -88,7 +88,7 @@ async fn spawn(mock: Arc<Mock>) -> String {
                 let n = m2.submitted.fetch_add(1, Ordering::SeqCst) + 1;
                 Json(JobAccepted {
                     job_id: format!("job-{n}"),
-                    status: "accepted".into(),
+                    status: sqt_types::AcceptedStatus::Accepted,
                     queue_position: 0,
                     created_at: "2026-01-01T00:00:00Z".into(),
                 })
