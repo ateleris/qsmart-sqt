@@ -1,8 +1,13 @@
 name: Rust
 
+# Branches with a pull request are checked once, by the pull_request run
+# (which tests the merge into the target). push covers only the long-lived
+# branches; workflow_dispatch runs the checks on a branch without a PR.
 on:
   push:
+    branches: [main, dev]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
