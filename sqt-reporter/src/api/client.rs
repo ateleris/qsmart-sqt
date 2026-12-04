@@ -618,12 +618,23 @@ impl ApiClient {
 }
 
 /// Turn a non-success response body into an error, preferring the structured
-/// `ErrorResponse` when the body is one.
+/// `ErrorResponse` when the body is one. A body that has an `error` object but
+/// is no contract `ErrorResponse` (for example an error code outside the
+/// contract's set) is reported as non-conformant (SRS-IF-007), with the body.
 fn bail_with_error_body(status: reqwest::StatusCode, body: &[u8]) -> Result<()> {
-    if let Ok(err) = serde_json::from_slice::<ErrorResponse>(body) {
-        bail!("API error {status}: {} - {}", err.error.code, err.error.message);
+    match serde_json::from_slice::<ErrorResponse>(body) {
+        Ok(err) => bail!("API error {status}: {} - {}", err.error.code, err.error.message),
+        Err(e) if has_error_object(body) => bail!(
+            "API returned {status} with a non-conformant error body ({e}): {}",
+            String::from_utf8_lossy(body)
+        ),
+        Err(_) => bail!("API returned {status}: {}", String::from_utf8_lossy(body)),
     }
-    bail!("API returned {status}: {}", String::from_utf8_lossy(body));
+}
+
+fn has_error_object(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .is_ok_and(|v| v.get("error").is_some_and(serde_json::Value::is_object))
 }
 
 // ---------------------------------------------------------------------------
@@ -670,6 +681,31 @@ mod tests {
         assert_eq!(rfc3339_millis(ts), "2026-11-19T07:34:17.042Z");
         let whole = jiff::Timestamp::from_millisecond(1_795_073_657_000).unwrap();
         assert_eq!(rfc3339_millis(whole), "2026-11-19T07:34:17.000Z");
+    }
+
+    /// Verifies: SRS-REL-003
+    #[test]
+    fn error_body_shows_the_contract_code_and_message() {
+        let body = br#"{"error":{"code":"NOT_FOUND","message":"job 'x' not found","timestamp":"2026-01-01T00:00:00Z"}}"#;
+        let err = bail_with_error_body(reqwest::StatusCode::NOT_FOUND, body).unwrap_err();
+        assert_eq!(err.to_string(), "API error 404 Not Found: NOT_FOUND - job 'x' not found");
+    }
+
+    /// Verifies: SRS-IF-007
+    #[test]
+    fn error_body_with_a_code_outside_the_contract_is_non_conformant() {
+        let body = br#"{"error":{"code":"JOB_NOT_FOUND","message":"job 'x' not found","timestamp":"2026-01-01T00:00:00Z"}}"#;
+        let err = bail_with_error_body(reqwest::StatusCode::NOT_FOUND, body).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("non-conformant error body"), "{msg}");
+        assert!(msg.contains("JOB_NOT_FOUND"), "{msg}");
+    }
+
+    #[test]
+    fn error_body_that_is_no_json_is_shown_as_is() {
+        let err =
+            bail_with_error_body(reqwest::StatusCode::BAD_GATEWAY, b"upstream down").unwrap_err();
+        assert_eq!(err.to_string(), "API returned 502 Bad Gateway: upstream down");
     }
 
     fn make_client(retry_max: u32) -> ApiClient {

@@ -566,14 +566,55 @@ pub struct ErrorResponse {
     pub error: ApiError,
 }
 
+/// Error code of an `ErrorResponse`.
+///
+/// The contract closes the set (`ErrorResponse.error.code`). A body with any
+/// other code is not an `ErrorResponse` and fails to parse (SRS-IF-007).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    /// The request is malformed or violates a constraint (HTTP 400).
+    ValidationError,
+    /// The resource, e.g. a job, does not exist (HTTP 404).
+    NotFound,
+    /// An operation exceeded its time limit.
+    Timeout,
+    /// Missing or invalid credentials (HTTP 401).
+    Unauthorized,
+    /// The request body is too large (HTTP 413).
+    PayloadTooLarge,
+    /// The Runner failed internally (HTTP 500).
+    InternalError,
+}
+
+impl ErrorCode {
+    /// The code as it appears on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ValidationError => "VALIDATION_ERROR",
+            Self::NotFound => "NOT_FOUND",
+            Self::Timeout => "TIMEOUT",
+            Self::Unauthorized => "UNAUTHORIZED",
+            Self::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
+            Self::InternalError => "INTERNAL_ERROR",
+        }
+    }
+}
+
+impl std::fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Detail block inside `ErrorResponse`.
 ///
 /// `deny_unknown_fields` implements SRS-IF-007.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApiError {
-    /// Machine-readable code, e.g. `VALIDATION_ERROR` or `NOT_FOUND`.
-    pub code: String,
+    /// Machine-readable code from the contract's closed set.
+    pub code: ErrorCode,
     /// Human-readable description.
     pub message: String,
     /// Optional further context.
@@ -700,8 +741,31 @@ mod tests {
     fn error_response_deserializes() {
         let json = r#"{"error":{"code":"NOT_FOUND","message":"Job not found","timestamp":"2026-03-06T10:00:00Z"}}"#;
         let err: ErrorResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(err.error.code, "NOT_FOUND");
+        assert_eq!(err.error.code, ErrorCode::NotFound);
         assert!(err.error.details.is_none());
+    }
+
+    /// Verifies: SRS-IF-007
+    #[test]
+    fn error_response_with_a_code_outside_the_contract_is_rejected() {
+        let json = r#"{"error":{"code":"JOB_NOT_FOUND","message":"Job not found","timestamp":"2026-03-06T10:00:00Z"}}"#;
+        assert!(serde_json::from_str::<ErrorResponse>(json).is_err());
+    }
+
+    #[test]
+    fn error_code_wire_names_match_the_contract() {
+        let all = [
+            ErrorCode::ValidationError,
+            ErrorCode::NotFound,
+            ErrorCode::Timeout,
+            ErrorCode::Unauthorized,
+            ErrorCode::PayloadTooLarge,
+            ErrorCode::InternalError,
+        ];
+        for code in all {
+            assert_eq!(serde_json::to_value(code).unwrap(), code.as_str());
+            assert_eq!(code.to_string(), code.as_str());
+        }
     }
 
     // ----- Wire-name tests (ARCH §5.2, §5.3, §5.4) --------------------------
@@ -910,7 +974,7 @@ mod tests {
             }
         }"#;
         let err: ErrorResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(err.error.code, "VALIDATION_ERROR");
+        assert_eq!(err.error.code, ErrorCode::ValidationError);
         assert!(err.error.details.is_some());
         assert!(err.error.details.unwrap().contains("object_detection"));
     }
