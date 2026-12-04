@@ -40,7 +40,7 @@ jobs:
       - name: Lint
         uses: ./.github/actions/ci-docker
         with:
-          run: cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings
+          run: cargo fmt --all -- --check && cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Tests, coverage gate (Orchestrator ≥ 80 % lines) and requirements gate
         uses: ./.github/actions/ci-docker
