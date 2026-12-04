@@ -21,7 +21,7 @@ set -uo pipefail
 # not remove earlier .profraw files, so without this every run would merge the
 # profiles of all previous runs (and fail on ones from another toolchain).
 cargo llvm-cov clean --workspace
-cargo llvm-cov --no-report --workspace nextest --profile ci
+cargo llvm-cov --locked --no-report --workspace nextest --profile ci
 status=$?
 
 # Compilation (and nextest's junit) may live in a cached target dir outside the
