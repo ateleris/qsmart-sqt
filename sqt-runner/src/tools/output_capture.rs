@@ -15,32 +15,27 @@ use sqt_types::canonical::outputs_checksum;
 
 /// Build a [`JobOutput`] from the binary's captured stdout.
 ///
-/// Returns `None` when the binary produced no stdout (nothing to report).
+/// A finished job always has an output block: stdout that is empty or only
+/// whitespace gives `outputs: []` with the checksum of `[]`, so "the binary
+/// returned nothing" is a result, not a missing field (#57).
 /// `output_type` is a caller-supplied semantic label (the workload type).
 ///
 /// `result_consistent` says whether every measured run of the job wrote the
 /// same output (see [`super::repetition::combine`]).
-pub fn build_job_output(
-    output_type: &str,
-    stdout: &[u8],
-    result_consistent: bool,
-) -> Option<JobOutput> {
-    if stdout.iter().all(u8::is_ascii_whitespace) {
-        return None;
-    }
-    let outputs = parse_outputs(&String::from_utf8_lossy(stdout))?;
-    Some(JobOutput {
+pub fn build_job_output(output_type: &str, stdout: &[u8], result_consistent: bool) -> JobOutput {
+    let outputs = parse_outputs(&String::from_utf8_lossy(stdout));
+    JobOutput {
         output_type: output_type.to_string(),
         result_consistent,
         outputs_checksum: Some(outputs_checksum(&outputs)),
         outputs: Some(outputs),
-    })
+    }
 }
 
 /// The number of inference results in one run's stdout, for the throughput:
-/// the length of a JSON array, else 1.
+/// the length of a JSON array, else 1 (also for no output).
 pub fn output_count(stdout: &[u8]) -> usize {
-    parse_outputs(&String::from_utf8_lossy(stdout)).map_or(1, |v| v.len().max(1))
+    parse_outputs(&String::from_utf8_lossy(stdout)).len().max(1)
 }
 
 /// Interpret the binary's stdout as a list of per-inference outputs.
@@ -50,16 +45,16 @@ pub fn output_count(stdout: &[u8]) -> usize {
 /// - Non-JSON text becomes a one-element vector holding the trimmed text as a
 ///   JSON string, so the reporter always has something to compare/record.
 ///
-/// Returns `None` only for effectively empty input.
-fn parse_outputs(text: &str) -> Option<Vec<serde_json::Value>> {
+/// - Empty or whitespace-only input becomes an empty vector.
+fn parse_outputs(text: &str) -> Vec<serde_json::Value> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return None;
+        return Vec::new();
     }
     match serde_json::from_str::<serde_json::Value>(trimmed) {
-        Ok(serde_json::Value::Array(items)) => Some(items),
-        Ok(value) => Some(vec![value]),
-        Err(_) => Some(vec![serde_json::Value::String(trimmed.to_string())]),
+        Ok(serde_json::Value::Array(items)) => items,
+        Ok(value) => vec![value],
+        Err(_) => vec![serde_json::Value::String(trimmed.to_string())],
     }
 }
 
@@ -70,8 +65,7 @@ mod tests {
     /// Verifies: SRS-INST-001
     #[test]
     fn json_array_stdout_becomes_outputs_vector() {
-        let out = build_job_output("classification", br#"[{"label":"cat"},{"label":"dog"}]"#, true)
-            .expect("output present");
+        let out = build_job_output("classification", br#"[{"label":"cat"},{"label":"dog"}]"#, true);
         let outputs = out.outputs.expect("outputs present");
         assert_eq!(outputs.len(), 2);
         assert_eq!(outputs[0]["label"], "cat");
@@ -82,7 +76,7 @@ mod tests {
     /// Verifies: SRS-INST-001
     #[test]
     fn single_json_object_becomes_one_element_vector() {
-        let out = build_job_output("regression", br#"{"prediction":0.87}"#, true).unwrap();
+        let out = build_job_output("regression", br#"{"prediction":0.87}"#, true);
         let outputs = out.outputs.unwrap();
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0]["prediction"], 0.87);
@@ -91,16 +85,33 @@ mod tests {
     /// Verifies: SRS-INST-001
     #[test]
     fn non_json_stdout_is_wrapped_as_string() {
-        let out = build_job_output("raw", b"hello world\n", true).unwrap();
+        let out = build_job_output("raw", b"hello world\n", true);
         let outputs = out.outputs.unwrap();
         assert_eq!(outputs, vec![serde_json::Value::String("hello world".to_string())]);
     }
 
-    /// Verifies: SRS-INST-001
+    /// A binary that prints nothing still yields an output block: an empty
+    /// `outputs`, the checksum of `[]` and `result_consistent` (#57).
+    /// Verifies: SRS-INST-001, SRS-REL-004
     #[test]
-    fn empty_or_whitespace_stdout_yields_no_output() {
-        assert!(build_job_output("raw", b"", true).is_none());
-        assert!(build_job_output("raw", b"   \n\t ", true).is_none());
+    fn empty_or_whitespace_stdout_yields_an_empty_output() {
+        for stdout in [&b""[..], b"   \n\t "] {
+            let out = build_job_output("raw", stdout, true);
+            assert_eq!(out.outputs, Some(Vec::new()));
+            assert_eq!(out.outputs_checksum.as_deref(), Some(outputs_checksum(&[]).as_str()));
+            assert!(out.result_consistent);
+            let wire = serde_json::to_value(&out).unwrap();
+            assert_eq!(wire["outputs"], serde_json::json!([]), "{wire}");
+        }
+    }
+
+    /// No output still counts as one result for the throughput, so that it
+    /// is never divided by zero.
+    /// Verifies: SRS-FUNC-005
+    #[test]
+    fn no_output_counts_as_one_result() {
+        assert_eq!(output_count(b""), 1);
+        assert_eq!(output_count(b"[1,2,3]"), 3);
     }
 
     /// The checksum is the contract's: SHA-256 over the canonical JSON of
@@ -109,8 +120,7 @@ mod tests {
     /// Verifies: SRS-IF-001, SRS-REL-004
     #[test]
     fn checksum_is_recomputable_from_the_response() {
-        let out =
-            build_job_output("x", b"[{\"label\":\"cat\",\"confidence\":0.983}]\n", true).unwrap();
+        let out = build_job_output("x", b"[{\"label\":\"cat\",\"confidence\":0.983}]\n", true);
         let wire = serde_json::to_string(&out).unwrap();
         let received: JobOutput = serde_json::from_str(&wire).unwrap();
         let checksum = received.outputs_checksum.as_deref().unwrap();
@@ -123,8 +133,8 @@ mod tests {
     /// Verifies: SRS-INST-001, SRS-REL-004
     #[test]
     fn identical_bytes_share_a_checksum() {
-        let a = build_job_output("x", b"same output", true).unwrap();
-        let b = build_job_output("x", b"same output", true).unwrap();
+        let a = build_job_output("x", b"same output", true);
+        let b = build_job_output("x", b"same output", true);
         assert_eq!(a.outputs_checksum, b.outputs_checksum);
     }
 }
