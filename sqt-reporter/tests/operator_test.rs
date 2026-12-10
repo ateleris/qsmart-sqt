@@ -40,6 +40,7 @@ fn version() -> VersionResponse {
         target_id: "test-x86".into(),
         os: "linux".into(),
         toolchain_versions: std::collections::HashMap::new(),
+        max_concurrent_jobs: None,
     }
 }
 

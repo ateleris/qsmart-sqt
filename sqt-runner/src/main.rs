@@ -36,6 +36,11 @@ use executor::{ExecutionBackend, docker::DockerExecutor};
 use handlers::get_version;
 use sqt_types::HardwareInfo;
 
+/// How many jobs the reference Runner executes at the same time. One, so
+/// that the measurements of one job are not disturbed by another; further
+/// jobs queue in submission order. Declared in `GET /api/v1/version`.
+const JOBS_AT_A_TIME: u32 = 1;
+
 #[derive(Parser)]
 #[command(
     name = "sqt-runner",
@@ -233,7 +238,9 @@ async fn main() {
         keep_job_workspaces: server_config.keep_job_workspaces,
         max_finished_jobs: server_config.max_finished_jobs,
         executor,
-        job_semaphore: Arc::new(Semaphore::new(1)),
+        // One job at a time, so that measurements do not disturb each other.
+        job_semaphore: Arc::new(Semaphore::new(JOBS_AT_A_TIME as usize)),
+        max_concurrent_jobs: JOBS_AT_A_TIME,
         docs_dir: server_config.docs.map(|d| d.directory),
         runner_version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),

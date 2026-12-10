@@ -478,6 +478,11 @@ pub struct VersionResponse {
     pub os: String,
     /// Versions of key tools available on the runner, e.g. `{"onnxruntime": "1.17"}`.
     pub toolchain_versions: std::collections::HashMap<String, String>,
+    /// How many jobs the Runner executes at the same time, if it declares
+    /// it. The Orchestrator then keeps no more jobs than this in flight
+    /// (SRS-PERF-002). Absent: the Runner makes no statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_jobs: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------

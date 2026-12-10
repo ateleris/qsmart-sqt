@@ -90,6 +90,7 @@ async fn spawn_mock_runner_job(
                     target_id: "test-x86".into(),
                     os: "linux".into(),
                     toolchain_versions: std::collections::HashMap::new(),
+                    max_concurrent_jobs: None,
                 })
             }),
         )

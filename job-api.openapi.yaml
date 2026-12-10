@@ -21,9 +21,13 @@ info:
     - **What instrumentation** to attach (`instrumentation`: none / asan / valgrind / gprof)
     - **Which measurement mode** to use (`mode`: latency or throughput)
 
-    The Runner executes one job at a time. Submitted jobs queue up; the client
-    receives a `job_id` and `queue_position` immediately and polls until the job
-    completes. The server returns everything it can measure in a fixed schema;
+    A Runner may execute jobs one at a time or several at the same time; the
+    client must not assume either. A Runner may declare how many it executes
+    at the same time in `max_concurrent_jobs` of `GET /api/v1/version`. Jobs
+    beyond that queue in submission order; the client receives a `job_id` and
+    `queue_position` immediately and polls until the job completes. The
+    reference Runner executes one job at a time, so that the measurements of
+    one job are not disturbed by another. The server returns everything it can measure in a fixed schema;
     fields that are unavailable are `null`. The SQT Reporter treats a null metric
     as a failed constraint when a spec references it.
 
@@ -90,7 +94,7 @@ info:
     for users who want to reconstruct per-core figures.
   # `api_version` in VersionResponse is the major.minor part of this version;
   # the patch part marks documentation-only changes.
-  version: "1.0.0"
+  version: "1.1.0"
   contact:
     name: Ateleris
 
@@ -238,7 +242,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/VersionResponse"
               example:
-                api_version: "1.0"
+                api_version: "1.1"
                 runner_version: "1.2.3"
                 target_id: "x86_64-linux"
                 os: "linux"
@@ -246,6 +250,7 @@ paths:
                   gcc: "12.3.0"
                   valgrind: "3.21.0"
                   lcov: "1.16"
+                max_concurrent_jobs: 1
         "401":
           $ref: "#/components/responses/Unauthorized"
         "500":
@@ -739,7 +744,7 @@ components:
             the client rejects a response with a field it does not know
             (SRS-IF-007). A new optional response field is therefore
             introduced together with a client release that knows it.
-          example: "1.0"
+          example: "1.1"
         runner_version:
           type: string
           description: Crate version of the Runner binary (from `CARGO_PKG_VERSION`).
@@ -775,6 +780,17 @@ components:
             gcc: "12.3.0"
             valgrind: "3.21.0"
             lcov: "1.16"
+        max_concurrent_jobs:
+          type: integer
+          minimum: 1
+          description: |
+            Optional. How many jobs this Runner executes at the same time;
+            further jobs queue in submission order. SQT Reporter keeps no more
+            jobs in flight than this (and no more than its own configured
+            bound, SRS-PERF-002), so that jobs do not wait in the Runner's
+            queue. Absent: the Runner makes no statement, and the client uses
+            its configured bound. The reference Runner declares `1`.
+          example: 1
 
     # -------------------------------------------------------------------------
     # Enumerations
@@ -1085,8 +1101,9 @@ components:
           minimum: 1
           description: |
             Position in the execution queue. `1` means the job will execute
-            next (or is already executing if status transitions to `running`
-            before the client polls). Higher values mean more jobs are ahead.
+            next, as soon as an execution slot is free, or is already
+            executing (on a Runner with a free slot, a job starts right away
+            and its position is `1`). Higher values mean more jobs are ahead.
           example: 1
         created_at:
           type: string
@@ -1563,10 +1580,11 @@ components:
       type: string
       enum: [accepted, running, complete, failed]
       description: |
-        The Runner executes one job at a time. Jobs queue up in submission
-        order; `queue_position` indicates where a job sits in the queue.
+        Jobs beyond what a Runner executes at the same time queue up in
+        submission order; `queue_position` indicates where a job sits in the
+        queue.
 
-        - `accepted`: Job is queued, waiting for the current job to finish.
+        - `accepted`: Job is queued, waiting for an execution slot.
           `queue_position` is non-null and reflects the job's place in line.
         - `running`: Job is currently executing (repetitions in progress).
           `queue_position` is null.

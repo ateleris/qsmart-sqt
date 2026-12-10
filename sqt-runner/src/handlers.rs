@@ -39,8 +39,12 @@ pub struct AppState {
     pub max_finished_jobs: usize,
     /// The backend that executes jobs and describes the target.
     pub executor: Arc<dyn ExecutionBackend>,
-    /// Limits concurrent job execution to one at a time (sequential queue).
+    /// Limits concurrent job execution to `max_concurrent_jobs` (a
+    /// sequential queue for the reference Runner).
     pub job_semaphore: Arc<Semaphore>,
+    /// How many jobs run at the same time; the size of `job_semaphore`,
+    /// declared in `GET /api/v1/version`.
+    pub max_concurrent_jobs: u32,
     /// Directory scanned by GET /api/v1/docs (`.sdoc` → documents, rest → attachments).
     pub docs_dir: Option<PathBuf>,
     /// Runner crate version, populated from `env!("CARGO_PKG_VERSION")` at startup.
@@ -355,11 +359,12 @@ pub async fn get_job(
 pub async fn get_version(State(state): State<AppState>) -> Json<VersionResponse> {
     let descriptor = state.executor.describe();
     Json(VersionResponse {
-        api_version: "1.0".to_string(),
+        api_version: "1.1".to_string(),
         runner_version: state.runner_version.clone(),
         target_id: descriptor.target_id,
         os: state.os.clone(),
         toolchain_versions: descriptor.toolchain_versions,
+        max_concurrent_jobs: Some(state.max_concurrent_jobs),
     })
 }
 
@@ -639,6 +644,7 @@ mod tests {
             max_finished_jobs: 1000,
             executor,
             job_semaphore: Arc::new(Semaphore::new(1)),
+            max_concurrent_jobs: 1,
             docs_dir,
             runner_version: "0.0.0-test".to_string(),
             os: "linux".to_string(),
@@ -877,6 +883,7 @@ mod tests {
             max_finished_jobs: 1000,
             executor: Arc::new(StubExecutor),
             job_semaphore: Arc::new(Semaphore::new(1)),
+            max_concurrent_jobs: 1,
             docs_dir: None,
             runner_version: "0.0.0-test".to_string(),
             os: "linux".to_string(),
@@ -924,6 +931,7 @@ mod tests {
             max_finished_jobs: 1000,
             executor: Arc::new(StubExecutor),
             job_semaphore: Arc::new(Semaphore::new(1)),
+            max_concurrent_jobs: 1,
             docs_dir: None,
             runner_version: "0.0.0-test".to_string(),
             os: "linux".to_string(),
@@ -1072,6 +1080,10 @@ mod tests {
         assert!(json["runner_version"].as_str().is_some(), "runner_version must be present");
         assert!(json["target_id"].as_str().is_some(), "target_id must be present");
         assert!(json["os"].as_str().is_some(), "os must be present");
+        assert_eq!(
+            json["max_concurrent_jobs"], 1,
+            "the reference Runner declares one job at a time"
+        );
         assert!(json["toolchain_versions"].is_object(), "toolchain_versions must be an object");
     }
 
@@ -1085,7 +1097,7 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         let json = body_json(resp.into_body()).await;
-        assert_eq!(json["api_version"], "1.0");
+        assert_eq!(json["api_version"], "1.1");
     }
 
     /// Verifies: SRS-INST-001
@@ -1181,6 +1193,7 @@ mod tests {
             max_finished_jobs: 1000,
             executor: Arc::new(StubExecutor),
             job_semaphore: Arc::new(Semaphore::new(1)),
+            max_concurrent_jobs: 1,
             docs_dir: None,
             runner_version: "0.0.0-test".to_string(),
             os: "linux".to_string(),
@@ -1210,6 +1223,7 @@ mod tests {
             max_finished_jobs: max_finished,
             executor: Arc::new(StubExecutor),
             job_semaphore: Arc::new(Semaphore::new(permits)),
+            max_concurrent_jobs: u32::try_from(permits).unwrap(),
             docs_dir: None,
             runner_version: "0.0.0-test".to_string(),
             os: "linux".to_string(),

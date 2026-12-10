@@ -182,6 +182,17 @@ struct JobOutcome {
     result: Result<sqt_types::JobStatusResponse>,
 }
 
+/// How many jobs to keep in flight: the configured bound (SRS-PERF-002),
+/// lowered to what the Runner declares it executes at the same time. More
+/// would only queue on the Runner, and queued time counts against the
+/// client-side poll timeout. A declared 0 is not meaningful and is ignored.
+fn jobs_in_flight(configured: u32, runner_declares: Option<u32>) -> u32 {
+    match runner_declares {
+        Some(n) if n >= 1 => configured.min(n),
+        _ => configured,
+    }
+}
+
 /// Refuse a Runner whose contract major version this Orchestrator does not
 /// support (SRS-IF-008). Used at the start of a run and by pre-flight.
 ///
@@ -269,6 +280,7 @@ pub fn blocked_run(
         target_id: "unknown".to_string(),
         os: "unknown".to_string(),
         toolchain_versions: HashMap::new(),
+        max_concurrent_jobs: None,
     };
     (
         RunResult {
@@ -527,7 +539,9 @@ async fn session(
     // wall-clock envelope is ~the slowest job, not the sum (SRS-PERF-001).
     // Respects the shutdown token (SRS-OPS-008).
     // -----------------------------------------------------------------------
-    let semaphore = Arc::new(Semaphore::new(config.runner.max_concurrent_jobs as usize));
+    let max_in_flight =
+        jobs_in_flight(config.runner.max_concurrent_jobs, version.max_concurrent_jobs);
+    let semaphore = Arc::new(Semaphore::new(max_in_flight as usize));
 
     let group_items: Vec<(GroupKey, JobRequest, u64)> = groups
         .iter()
@@ -540,10 +554,12 @@ async fn session(
         .collect();
 
     tracing::info!(
-        "Submitting {} job(s) to {} (max {} concurrent)",
+        "Submitting {} job(s) to {} (max {} concurrent; configured {}, Runner declares {})",
         group_items.len(),
         config.runner.url,
+        max_in_flight,
         config.runner.max_concurrent_jobs,
+        version.max_concurrent_jobs.map_or_else(|| "nothing".to_string(), |n| n.to_string()),
     );
 
     let started = Instant::now();
@@ -760,7 +776,7 @@ mod tests {
 
     use super::{
         GroupKey, build_job_request, client_side_metric_unavailable_reason, failing_outcome,
-        group_key, submit_and_poll_all,
+        group_key, jobs_in_flight, submit_and_poll_all,
     };
     use crate::{
         constraint::{Constraint, Op, evaluator::evaluate},
@@ -1110,6 +1126,15 @@ mod tests {
         assert_eq!(outcomes.len(), njobs);
         assert!(outcomes.iter().all(|o| o.result.is_ok()), "every mock job should complete");
         elapsed
+    }
+
+    /// Verifies: SRS-PERF-002
+    #[test]
+    fn jobs_in_flight_follow_what_the_runner_declares() {
+        assert_eq!(jobs_in_flight(8, None), 8, "no declaration: the configured bound");
+        assert_eq!(jobs_in_flight(8, Some(1)), 1, "a serial Runner gets one job at a time");
+        assert_eq!(jobs_in_flight(2, Some(4)), 2, "never more than configured");
+        assert_eq!(jobs_in_flight(8, Some(0)), 8, "a declared 0 is ignored");
     }
 
     /// Verifies: SRS-PERF-001, SRS-PERF-002
