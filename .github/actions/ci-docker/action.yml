@@ -17,16 +17,29 @@ inputs:
 runs:
   using: composite
   steps:
-    # Cached in dind's storage: an unchanged Dockerfile is an instant hit.
+    # The image is tagged with a hash of ci/Dockerfile and kept in dind's
+    # storage. If that tag exists, nothing is built: even a fully cached
+    # `docker build` asks Docker Hub for the base image's manifest, and one
+    # such request per job ran into Docker Hub's rate limit (429, #98). A
+    # changed Dockerfile builds once, under its new tag.
     - name: Build CI image
+      id: image
       shell: bash
-      run: docker build -t ats-sqt-ci:latest - < ci/Dockerfile
+      run: |
+        tag="ats-sqt-ci:$(sha256sum ci/Dockerfile | cut -c1-16)"
+        if docker image inspect "$tag" > /dev/null 2>&1; then
+          echo "CI image $tag is cached; not building"
+        else
+          docker build -t "$tag" - < ci/Dockerfile
+        fi
+        echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
     - name: Run
       shell: bash
       env:
         RUN: ${{ inputs.run }}
         DOCKER_SOCKET: ${{ inputs.docker-socket }}
+        IMAGE: ${{ steps.image.outputs.tag }}
       run: |
         socket=()
         if [ "$DOCKER_SOCKET" = "true" ]; then
@@ -40,5 +53,5 @@ runs:
           -v sqt-target:/cache/target \
           -e CARGO_TARGET_DIR=/cache/target \
           -e CARGO_TERM_COLOR=always \
-          ats-sqt-ci:latest \
+          "$IMAGE" \
           bash -c "$RUN"

@@ -51,7 +51,7 @@ paths. Instead, `rust.yml` runs the build image explicitly:
 
 ```sh
 docker run --rm -v "$GITHUB_WORKSPACE":"$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
-  ats-sqt-ci:latest bash ci/run-tests.sh
+  ats-sqt-ci:<hash of ci/Dockerfile> bash ci/run-tests.sh
 ```
 
 This is what GitLab's docker executor does under the hood, and it only needs
@@ -73,8 +73,15 @@ run on the runner via its bundled node.
   with tight permissions; rotate if leaked. A GitHub App is the least-privilege
   upgrade if this ever becomes shared infra.
 - **First image build.** No pre-seeding needed — the first job builds
-  `ats-sqt-ci:latest` on dind (a few minutes for the toolchain layers), and
-  every later job is a cache hit until `ci/Dockerfile` changes.
+  `ats-sqt-ci:<hash>` on dind, tagged with the first 16 hex digits of the
+  SHA-256 of `ci/Dockerfile` (a few minutes for the toolchain layers). Every
+  later job finds that tag and skips `docker build` altogether, so it makes
+  no Docker Hub request. A cached `docker build` would still ask Docker Hub
+  for the base image's manifest, and once per job that ran into the rate
+  limit (429). A changed Dockerfile gets a new tag and builds once.
+- **Old CI images.** Images for earlier Dockerfiles stay in dind's storage.
+  Remove them now and then: `docker image ls ats-sqt-ci` shows them, and
+  `docker image rm` removes one.
 - **Validation.** The dind + shared-workspace wiring should be smoke-tested on
   the actual host (push a commit, watch `docker compose logs -f`). The path
   match between the two `runner-work` mounts is the load-bearing detail.
