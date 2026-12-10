@@ -6,7 +6,9 @@
 use std::{collections::HashMap, path::Path, time::Duration};
 
 use anyhow::{Context, Result};
-use sqt_types::{AsanFinding, HardwareInfo, JobMetrics, JobOutput, JobRequest, Profile};
+use sqt_types::{
+    AsanFinding, HardwareInfo, JobError, JobErrorCode, JobMetrics, JobOutput, JobRequest, Profile,
+};
 
 pub mod docker;
 
@@ -23,6 +25,78 @@ pub struct ExecutionOutcome {
     pub profile: Option<Profile>,
 }
 
+/// Bound on the binary's runs when the request gives no `timeout_secs`.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// The binary's runs exceeded the job's `timeout_secs` (#68). A backend
+/// returns it, possibly wrapped in context, from `run`; the job then ends
+/// `timed_out`, an ordinary run outcome, instead of `failed`.
+#[derive(Debug)]
+pub struct TimedOut(pub String);
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TimedOut {}
+
+/// The binary-under-test could not be built (#65): the job ends `failed`
+/// with `EXECUTION_ERROR`.
+#[derive(Debug)]
+pub struct BuildFailed(pub String);
+
+impl std::fmt::Display for BuildFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BuildFailed {}
+
+/// The tool of the job's instrumentation failed after the binary ran (#65):
+/// the job ends `failed` with `TOOL_ERROR`, `details.tool` naming the tool.
+#[derive(Debug)]
+pub struct ToolFailed {
+    /// The tool, e.g. `valgrind`.
+    pub tool: &'static str,
+    /// What went wrong.
+    pub message: String,
+}
+
+impl std::fmt::Display for ToolFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} failed: {}", self.tool, self.message)
+    }
+}
+
+impl std::error::Error for ToolFailed {}
+
+/// The contract's `JobError` for a job `error` ended (SRS-REL-003, #65): the
+/// code after the kind of failure in its chain, the whole chain as message.
+/// A failure of no known kind is the Runner's own: `INFRASTRUCTURE_ERROR`.
+pub fn job_error(error: &anyhow::Error) -> JobError {
+    let message = format!("{error:#}");
+    for cause in error.chain() {
+        if cause.is::<crate::docker::Cancelled>() {
+            return JobError::new(JobErrorCode::Cancelled, message);
+        }
+        if cause.is::<TimedOut>() {
+            return JobError::new(JobErrorCode::Timeout, message);
+        }
+        if cause.is::<BuildFailed>() {
+            return JobError::new(JobErrorCode::ExecutionError, message);
+        }
+        if let Some(tool) = cause.downcast_ref::<ToolFailed>() {
+            let mut details = sqt_types::ErrorDetails::new();
+            details.insert("tool".into(), tool.tool.into());
+            return JobError { code: JobErrorCode::ToolError, message, details: Some(details) };
+        }
+    }
+    JobError::new(JobErrorCode::InfrastructureError, message)
+}
+
 /// Backend-agnostic bundle of everything a backend needs to run one job.
 ///
 /// Constructed by the caller (the runner core) and passed to every per-job
@@ -33,7 +107,9 @@ pub struct JobContext<'a> {
     pub request: &'a JobRequest,
     /// Per-job scratch directory, already created by the caller.
     pub workspace: &'a Path,
-    /// Wall-clock budget for the job's execution.
+    /// Wall-clock budget for the binary's runs, warm-up included
+    /// (`timeout_secs`, else [`DEFAULT_TIMEOUT`]). Building the binary and
+    /// the measurement tools have bounds of their own.
     pub timeout: Duration,
 }
 
@@ -227,7 +303,7 @@ impl<T: LifecycleBackend> ExecutionBackend for T {
     }
 
     fn execute(&self, request: &JobRequest, workspace: &Path) -> Result<ExecutionOutcome> {
-        let timeout = Duration::from_secs(request.timeout_secs.unwrap_or(60));
+        let timeout = request.timeout_secs.map_or(DEFAULT_TIMEOUT, Duration::from_secs);
         let ctx = JobContext { request, workspace, timeout };
 
         let prepared = self.prepare(&ctx)?;

@@ -34,7 +34,8 @@ pub struct TraceEntry {
     pub status: TraceStatus,
     /// Verification methods from the requirement.
     pub verification_methods: Vec<String>,
-    /// `"PASS"`, `"FAIL"`, `"INFRA_ERROR"`, or `None` when no result exists.
+    /// `"PASS"`, `"FAIL"`, `"NOT_SUPPORTED"`, `"INFRA_ERROR"`, or `None` when
+    /// no result exists.
     pub outcome: Option<String>,
     /// Evidence ids of the matching result: paths relative to the run
     /// directory, listed in `evidence/manifest.json`.
@@ -71,10 +72,13 @@ pub struct TraceSummary {
     pub fail: usize,
     /// Tested requirements whose job hit an infrastructure error.
     pub infra_error: usize,
+    /// Tested requirements this Runner cannot measure (#103).
+    pub not_supported: usize,
 }
 
 /// The outcome of a requirement from all its specification results: `FAIL`
 /// if any failed, else `INFRA_ERROR` if any hit an infrastructure error, else
+/// `NOT_SUPPORTED` if this Runner cannot measure any of them (#103), else
 /// `PASS`; `None` without results. A requirement passes only if every
 /// workload type it was run for passed (SRS-FUNC-019).
 pub fn combined_outcome(results: &[&crate::specs::SpecResult]) -> Option<&'static str> {
@@ -85,6 +89,8 @@ pub fn combined_outcome(results: &[&crate::specs::SpecResult]) -> Option<&'stati
         Some("FAIL")
     } else if results.iter().any(|r| r.outcome == OutcomeKind::InfraError) {
         Some("INFRA_ERROR")
+    } else if results.iter().any(|r| r.outcome == OutcomeKind::NotSupported) {
+        Some("NOT_SUPPORTED")
     } else {
         Some("PASS")
     }
@@ -146,9 +152,11 @@ pub fn build(
     let pass = entries.iter().filter(|e| e.outcome.as_deref() == Some("PASS")).count();
     let fail = entries.iter().filter(|e| e.outcome.as_deref() == Some("FAIL")).count();
     let infra = entries.iter().filter(|e| e.outcome.as_deref() == Some("INFRA_ERROR")).count();
+    let unsupported =
+        entries.iter().filter(|e| e.outcome.as_deref() == Some("NOT_SUPPORTED")).count();
 
     TraceabilityMatrix {
-        schema_version: "1.0",
+        schema_version: "1.1",
         generated_at: generated_at.to_string(),
         summary: TraceSummary {
             total,
@@ -158,6 +166,7 @@ pub fn build(
             pass,
             fail,
             infra_error: infra,
+            not_supported: unsupported,
         },
         entries,
     }
@@ -203,8 +212,11 @@ pub fn write_text(matrix: &TraceabilityMatrix, path: &Path) -> Result<()> {
     )?;
     writeln!(
         out,
-        "Results: PASS={} FAIL={} INFRA_ERROR={}\n",
-        matrix.summary.pass, matrix.summary.fail, matrix.summary.infra_error
+        "Results: PASS={} FAIL={} NOT_SUPPORTED={} INFRA_ERROR={}\n",
+        matrix.summary.pass,
+        matrix.summary.fail,
+        matrix.summary.not_supported,
+        matrix.summary.infra_error
     )?;
     for entry in &matrix.entries {
         let status = match entry.status {
@@ -380,7 +392,7 @@ mod tests {
         assert!(path.exists(), "traceability.json must be created");
         let content = std::fs::read_to_string(&path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&content).expect("must be valid JSON");
-        assert_eq!(parsed["schema_version"], "1.0");
+        assert_eq!(parsed["schema_version"], "1.1");
         assert!(parsed["entries"].is_array());
     }
 
@@ -410,6 +422,12 @@ mod tests {
         assert_eq!(combined_outcome(&[]), None);
         assert_eq!(combined_outcome(&[&pass, &pass]), Some("PASS"));
         assert_eq!(combined_outcome(&[&pass, &infra]), Some("INFRA_ERROR"));
+        let unsupported = SpecResult::new(
+            make_spec("REQ-W"),
+            vec![crate::constraint::ConstraintOutcome::not_supported("x", "no tool")],
+        );
+        assert_eq!(combined_outcome(&[&pass, &unsupported]), Some("NOT_SUPPORTED"));
+        assert_eq!(combined_outcome(&[&infra, &unsupported]), Some("INFRA_ERROR"));
         assert_eq!(combined_outcome(&[&infra, &fail, &pass]), Some("FAIL"));
     }
 }

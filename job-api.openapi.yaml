@@ -18,7 +18,7 @@ info:
     - **What input** to feed it (workload-specific: images, tabular data, time series,
       or a server-side dataset reference)
     - **How many times** to repeat (`repetitions`)
-    - **What instrumentation** to attach (`instrumentation`: none / asan / valgrind / gprof)
+    - **What instrumentation** to attach (`instrumentation`: none / asan / valgrind / gprof / coverage)
     - **Which measurement mode** to use (`mode`: latency or throughput)
 
     A Runner may execute jobs one at a time or several at the same time; the
@@ -92,7 +92,10 @@ info:
     ## Polling Pattern
 
     1. Submit → receive a job ID (202 Accepted)
-    2. Poll `GET /api/v1/jobs/{job_id}` until `status` is `complete` or `failed`
+    2. Poll `GET /api/v1/jobs/{job_id}` until `status` is terminal: `complete`,
+       `timed_out`, `failed` or `cancelled`
+    3. To end a session early, cancel each job still queued or running with
+       `POST /api/v1/jobs/{job_id}/cancel` and poll it to `cancelled`
 
     SQT Reporter uses exponential backoff when polling (initial 1 s, x2 per
     poll, 30 s cap). Results are included directly in the GET response.
@@ -109,7 +112,7 @@ info:
     for users who want to reconstruct per-core figures.
   # `api_version` in VersionResponse is the major.minor part of this version;
   # the patch part marks documentation-only changes.
-  version: "1.2.0"
+  version: "2.1.0"
   contact:
     name: Ateleris
 
@@ -265,7 +268,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/VersionResponse"
               example:
-                api_version: "1.2"
+                api_version: "2.1"
                 runner_version: "1.2.3"
                 target_id: "x86_64-linux"
                 os: "linux"
@@ -295,7 +298,7 @@ paths:
 
         The job is placed in the Runner's queue. The client receives a job ID
         immediately (status: `accepted`) and polls until the job reaches a
-        terminal state (`complete` or `failed`). Only one job executes at a
+        terminal state (`complete`, `timed_out` or `failed`). Only one job executes at a
         time; queued jobs wait with status `accepted` and a `queue_position`
         indicating their place in the queue.
       tags: [Jobs]
@@ -362,11 +365,16 @@ paths:
         Returns the current status, all available metrics, hardware descriptor,
         and model output for the job.
 
-        Poll with exponential backoff until `status` is `complete` or `failed`.
+        Poll with exponential backoff until `status` is `complete`,
+        `timed_out`, `failed` or `cancelled`.
 
         A `complete` status means the binary ran to completion for all
         repetitions; individual metric fields may still be `null` if the
         corresponding tool was unavailable or not configured.
+
+        A `timed_out` status means the binary's runs exceeded `timeout_secs`
+        and were stopped. It is an ordinary run outcome, recorded by the
+        client as a failure of the requirement, not an infrastructure failure.
 
         A `failed` status indicates an infrastructure-level failure (e.g. the
         binary could not be launched, or the requested dataset was not found).
@@ -408,13 +416,13 @@ paths:
                       time.throughput_fps: null
                       memory.avg_rss_kb: 3200.0
                       memory.peak_rss_kb: 4096.0
-                      memory.leaks_bytes: 0
+                      memory.leaks_bytes: null
                       cpu.avg_normalized_pct: 24.3
-                      coverage.line_pct: 87.2
-                      coverage.branch_pct: 72.1
-                      coverage.function_pct: 95.0
-                      coverage.lines_covered: 1234
-                      coverage.lines_total: 1416
+                      coverage.line_pct: null
+                      coverage.branch_pct: null
+                      coverage.function_pct: null
+                      coverage.lines_covered: null
+                      coverage.lines_total: null
                       static.warnings: 1
                       static.critical_issues: 0
                       static.major_issues: 3
@@ -452,7 +460,7 @@ paths:
                       time.throughput_fps: null
                       memory.avg_rss_kb: 524288.0
                       memory.peak_rss_kb: 589824.0
-                      memory.leaks_bytes: 0
+                      memory.leaks_bytes: null
                       cpu.avg_normalized_pct: 12.5
                       coverage.line_pct: null
                       coverage.branch_pct: null
@@ -470,6 +478,47 @@ paths:
                         - "<base64-encoded-PNG-mask-image-1>"
                         - "<base64-encoded-PNG-mask-image-2>"
                       outputs_checksum: "b7e2a1f3c9d0..."
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/jobs/{job_id}/cancel:
+    post:
+      operationId: cancelJob
+      summary: Cancel a queued or running job
+      description: |
+        Stops a job so that none is left running on the Runner when the
+        client ends a session early (SRS-OPS-008). No request body.
+
+        - A **queued** job leaves the queue at once: 200, status
+          `cancelled`.
+        - A **running** job is stopped (its process killed, no further step
+          started): 202 with status `running` while it stops; it ends
+          `cancelled` shortly after. The client polls
+          `GET /api/v1/jobs/{job_id}` until the status is terminal.
+        - A **finished** job is left as it is: 200 with its final status.
+
+        A cancelled job reports no metrics or output: a job stopped part-way
+        has no result. The request is idempotent; a client may resend it.
+      tags: [Jobs]
+      parameters:
+        - $ref: "#/components/parameters/JobId"
+      responses:
+        "200":
+          description: The job is cancelled, or had already finished
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobStatusResponse"
+        "202":
+          description: The running job is being stopped
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobStatusResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -767,7 +816,7 @@ components:
             the client rejects a response with a field it does not know
             (SRS-IF-007). A new optional response field is therefore
             introduced together with a client release that knows it.
-          example: "1.2"
+          example: "2.1"
         runner_version:
           type: string
           description: Crate version of the Runner binary (from `CARGO_PKG_VERSION`).
@@ -858,18 +907,22 @@ components:
           overhead than ASan; more complete leak analysis.
         - `gprof`: GNU profiler. Reports the profile of the run in `profile`;
           does not affect memory metrics.
+        - `coverage`: The binary is built for coverage (gcov or llvm-cov).
+          Reports `coverage.*`.
 
         `memory.leaks_bytes` is reported only for `valgrind`,
-        `memory.asan_errors` and `asan_findings` only for `asan`, and
-        `profile` only for `gprof`; for every other value they are null or
-        absent, because no such measurement was made.
+        `memory.asan_errors` and `asan_findings` only for `asan`, `profile`
+        only for `gprof`, and `coverage.*` only for `coverage`; for every
+        other value they are null or absent, because no such measurement was
+        made. A client therefore measures the uninstrumented binary in one
+        job and each instrumentation it needs in a job of its own.
 
-        Coverage and static analysis are not instrumentations in this sense:
-        a Runner reports them when it has the tool, whatever the value.
+        Static analysis is not an instrumentation in this sense: a Runner
+        reports it when it has the tool, whatever the value.
 
         A Runner that cannot provide the requested value (for example, no
-        Valgrind available, or `asan` / `gprof` for a pre-built binary it
-        cannot rebuild) refuses the job at submission with 400
+        Valgrind available, or `asan` / `gprof` / `coverage` for a pre-built
+        binary it cannot rebuild) refuses the job at submission with 400
         `VALIDATION_ERROR`. It does not run the job without the
         instrumentation. A Runner knows its tools from its own configuration,
         so it can decide this before queueing the job.
@@ -882,6 +935,7 @@ components:
         - asan
         - valgrind
         - gprof
+        - coverage
       default: none
 
     MeasurementMode:
@@ -1101,11 +1155,20 @@ components:
           type: integer
           minimum: 1
           description: |
-            Maximum wall-clock time in seconds for the entire job (all
-            repetitions + warmup combined). The server aborts and returns
-            `failed` if this is exceeded. Default values are chosen by the
-            server based on the workflow to run. A value of 0 is refused with
-            400 `VALIDATION_ERROR`.
+            Maximum wall-clock time in seconds for the binary's runs: the
+            warm-up and the measured repetitions combined. When it is
+            exceeded, the Runner stops the run, releases its resources and
+            ends the job as `timed_out`, with `error` saying what timed out
+            and `metrics` holding what was measured before (often nothing).
+
+            Building the binary and the measurement tools (Valgrind, coverage,
+            static analysis, ...) are not bounded by this value, so a slow
+            tool cannot make the binary look too slow. A Runner bounds them
+            itself; a tool that exceeds its bound reports its metric as null.
+
+            Without this field the Runner chooses the bound; the reference
+            Runner uses 60 s. A value of 0 is refused with 400
+            `VALIDATION_ERROR`.
           example: 60
 
     # -------------------------------------------------------------------------
@@ -1176,8 +1239,10 @@ components:
           format: date-time
           description: When all repetitions finished. Present only in terminal states.
         error:
-          type: string
-          description: Infrastructure-level error. Present only when `status == "failed"`.
+          $ref: "#/components/schemas/JobError"
+          description: |
+            Why the job did not complete. Present only when `status` is
+            `failed`, `timed_out` or `cancelled`.
         tags:
           type: object
           additionalProperties:
@@ -1422,35 +1487,40 @@ components:
           format: double
           nullable: true
           description: |
-            Line coverage percentage (0–100). Requires the binary to be
-            compiled with coverage instrumentation (gcov/llvm-cov).
-            Null if the binary is not instrumented.
+            Line coverage percentage (0–100) of the binary's runs.
+            Reported only when `instrumentation` is `coverage`; null
+            otherwise.
           example: 87.2
 
         coverage.branch_pct:
           type: number
           format: double
           nullable: true
-          description: Branch coverage percentage (0–100). Null if not instrumented.
+          description: |
+            Branch coverage percentage (0–100). Only for `instrumentation: coverage`; null otherwise,
+            and when the program has no branches.
           example: 72.1
 
         coverage.function_pct:
           type: number
           format: double
           nullable: true
-          description: Function coverage percentage (0–100). Null if not instrumented.
+          description: |
+            Function coverage percentage (0–100). Only for `instrumentation: coverage`; null otherwise.
           example: 95.0
 
         coverage.lines_covered:
           type: integer
           nullable: true
-          description: Absolute number of source lines executed. Null if not instrumented.
+          description: |
+            Absolute number of source lines executed. Only for `instrumentation: coverage`; null otherwise.
           example: 1234
 
         coverage.lines_total:
           type: integer
           nullable: true
-          description: Total number of instrumented source lines. Null if not instrumented.
+          description: |
+            Total number of instrumented source lines. Only for `instrumentation: coverage`; null otherwise.
           example: 1416
 
         static.warnings:
@@ -1458,23 +1528,30 @@ components:
           nullable: true
           description: |
             Total warnings from static analysers (cppcheck, clang-tidy, etc.).
-            Collected once per session; null if no static analyser is configured.
+            The analysis depends only on the binary and its source, not on the
+            job: a Runner may analyse each binary once and report the same
+            value in every job with that binary. Null if no static analyser
+            is configured or the analysis failed.
           example: 1
 
         static.critical_issues:
           type: integer
           nullable: true
           description: |
-            Count of CRITICAL-severity SonarQube issues.
-            Null if SonarQube is not configured or unreachable.
+            Count of CRITICAL-severity SonarQube issues. Like
+            `static.warnings`, measured once per binary and reported in every
+            job with that binary. Null if SonarQube is not configured or
+            unreachable.
           example: 0
 
         static.major_issues:
           type: integer
           nullable: true
           description: |
-            Count of MAJOR-severity SonarQube issues.
-            Null if SonarQube is not configured or unreachable.
+            Count of MAJOR-severity SonarQube issues. Like
+            `static.warnings`, measured once per binary and reported in every
+            job with that binary. Null if SonarQube is not configured or
+            unreachable.
           example: 3
 
         binary.size_kb:
@@ -1675,7 +1752,7 @@ components:
 
     JobStatusEnum:
       type: string
-      enum: [accepted, running, complete, failed]
+      enum: [accepted, running, complete, timed_out, failed, cancelled]
       description: |
         Jobs beyond what a Runner executes at the same time queue up in
         submission order; `queue_position` indicates where a job sits in the
@@ -1688,11 +1765,18 @@ components:
         - `complete`: All repetitions finished. Metric and output fields
           reflect final values. Individual metric fields may still be `null`
           if the corresponding tool was unavailable or not configured.
+        - `timed_out`: The binary's runs exceeded `timeout_secs` and were
+          stopped. An ordinary run outcome (the ML-L was too slow), not an
+          infrastructure failure. `error` says what timed out; `metrics`
+          hold what was measured before.
         - `failed`: Infrastructure-level failure; the job could not run.
           The `error` field contains a human-readable description.
+        - `cancelled`: The client cancelled the job
+          (`POST /api/v1/jobs/{job_id}/cancel`) while it was queued or
+          running. No metrics or output; `error.code` is `CANCELLED`.
 
-        Terminal states: `complete` and `failed`. Clients shall stop polling
-        when the status is terminal.
+        Terminal states: `complete`, `timed_out`, `failed` and `cancelled`. Clients shall
+        stop polling when the status is terminal.
 
     # -------------------------------------------------------------------------
     # Requirements documents
@@ -1780,6 +1864,57 @@ components:
     # Error
     # -------------------------------------------------------------------------
 
+    ErrorDetails:
+      type: object
+      additionalProperties: true
+      description: |
+        Optional structured context of an error, with free-form keys, e.g.
+        `{"field": "repetitions"}` for a validation error or
+        `{"tool": "valgrind"}` for a failed tool. A client shows it to the
+        operator as it is (SRS-REL-003); it does not depend on any key.
+
+    JobError:
+      type: object
+      required: [code, message]
+      additionalProperties: false
+      description: |
+        Why a job did not complete (SRS-REL-003): an identifier the client
+        can act on without parsing text, a message for the operator, and
+        optional structured context.
+      properties:
+        code:
+          type: string
+          enum:
+            - TIMEOUT
+            - EXECUTION_ERROR
+            - TOOL_ERROR
+            - INFRASTRUCTURE_ERROR
+            - CANCELLED
+          description: |
+            - `TIMEOUT`: the binary's runs outlasted `timeout_secs`. Always
+              with status `timed_out`, an ordinary run outcome; every other
+              code but `CANCELLED` comes with status `failed`.
+            - `EXECUTION_ERROR`: the binary-under-test could not be built
+              or started.
+            - `TOOL_ERROR`: the measurement tool of the job's
+              `instrumentation` failed after the binary ran successfully;
+              `details.tool` names it. A tool that fails after a failed run
+              does not fail the job; its figure is null.
+            - `INFRASTRUCTURE_ERROR`: the Runner's own infrastructure failed
+              (container engine, workspace, configuration).
+            - `CANCELLED`: the client cancelled the job; always with status
+              `cancelled`.
+        message:
+          type: string
+          description: Human-readable description.
+        details:
+          $ref: "#/components/schemas/ErrorDetails"
+      example:
+        code: "TOOL_ERROR"
+        message: "valgrind failed: no leak summary in the valgrind log"
+        details:
+          tool: "valgrind"
+
     ErrorResponse:
       type: object
       required: [error]
@@ -1802,8 +1937,7 @@ components:
               type: string
               description: Human-readable error description.
             details:
-              type: string
-              description: Optional additional context.
+              $ref: "#/components/schemas/ErrorDetails"
             timestamp:
               type: string
               format: date-time

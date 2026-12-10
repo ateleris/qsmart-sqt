@@ -375,6 +375,7 @@ runner:
   retry_max: 3                       # transient-error retry ceiling (SRS-FUNC-020)
   retry_backoff_initial_secs: 1      # initial retry backoff (SRS-FUNC-020)
   request_timeout_secs: 30           # bound on one HTTP request, body included
+  queue_timeout_secs: 3600           # bound on a job's wait in the Runner's queue
   poll_interval_initial_secs: 1      # first polling interval (SRS-PERF-003)
   poll_interval_max_secs: 30         # polling backoff cap (SRS-PERF-003)
 
@@ -430,7 +431,7 @@ docker:
     valgrind:
       image: sqt-valgrind:latest      # optional; enables instrumentation: valgrind (memory.leaks_bytes)
     coverage:
-      image: sqt-coverage:latest      # optional; enables coverage.line_pct
+      image: sqt-coverage:latest      # optional; with build:, enables instrumentation: coverage
     sonarqube:
       url: "http://sonar.local:9000"  # optional; enables static.critical_issues / major_issues
       token_env: SONAR_TOKEN          # env var holding the auth token (default: SONAR_TOKEN)
@@ -742,6 +743,12 @@ is loaded.
 
 These names correspond directly to keys in the `JobStatusResponse.metrics` object returned by the Runner (see `job-api.openapi.yaml`). The Runner collects and fills them; the Reporter evaluates constraints by looking up each key in the returned map.
 
+How the reference Runner measures each one, and when it reports `null`, is in
+[`sqt-runner/METRICS.md`](sqt-runner/METRICS.md) (draft SRS-FUNC-025, #74). It does not
+measure `time.startup_ms`, `time.first_inference_ms`, `memory.avg_rss_kb`,
+`memory.heap_allocations`, `memory.stack_kb`, `power.*` and `hardware.temperature_celsius`;
+they stay in the contract for Runners that can (#61).
+
 **Memory Metrics**
 
 | Metric key | Unit | Description |
@@ -812,7 +819,7 @@ let job_id = api_client.submit_job(&JobRequest {
     use_case: spec.use_case,           // workload type (SRS-FUNC-019)
     input: spec.input.clone(),
     repetitions: spec.repetitions,
-    instrumentation: spec.instrumentation,
+    instrumentation: Instrumentation::None, // tooling jobs follow (§ below)
     mode: spec.mode,
     timeout_secs: spec.timeout_secs.unwrap_or(config.runner.job_timeout_secs),
     tags: [("requirement_uid", &spec.requirement_uid)].into(),
@@ -971,9 +978,9 @@ hardware target, inference engine, trained model, and main program. These are
 (§5.2) and measurement parameters; the Runner returns everything it can measure.
 
 A single job type covers all qualification activities: execution runs, instrumented
-runs (valgrind/asan/gprof), coverage collection, and static analysis. In the
-reference Runner, coverage and static analysis run inside every job for which
-their tool is configured (§8.5). The ADD lists *verification-activity invocation*
+runs (valgrind/asan/gprof/coverage), and static analysis. In the reference
+Runner, static analysis runs once per binary when its tool is configured (§8.5);
+coverage is an instrumentation like the others, measured in a job of its own. The ADD lists *verification-activity invocation*
 as a separate EI-1 operation class (SRS-FUNC-014, SRS-FUNC-015, SQT-SW-1): the
 Reporter triggers project-declared activities and persists their outputs
 verbatim. The contract has no such operation yet; how it is expressed is open
@@ -1063,15 +1070,34 @@ Each job runs in one of two modes, set by the `mode` field. The workload type is
 | `asan` | AddressSanitizer | Memory error detection (buffer overflows, UAF, leaks); build mode only; populates `memory.asan_errors` and `asan_findings` (type, access, location, summary of each distinct error) |
 | `valgrind` | Valgrind memcheck | Leak detection; the only value that populates `memory.leaks_bytes` |
 | `gprof` | GNU profiler | Profiling; build mode only; returns the flat profile of the last measured run in `profile`; does not affect memory metrics |
+| `coverage` | gcov + lcov | Built with `--coverage -O0`; build mode and a coverage image only; the only value that populates `coverage.*` |
 
 Only one instrumentation option may be active per job. Timing metrics may reflect
 instrumented execution when active and should not be compared to bare baselines.
 
 The reference Runner maps each value to its tools in one place,
 `executor::docker::instrumentation_plan`. A value it cannot provide (`valgrind`
-without a Valgrind image; `asan` or `gprof` without a build step) is refused at
-submission with 400 `VALIDATION_ERROR`. Coverage, static analysis and SonarQube
-run whenever they are configured, whatever the value.
+without a Valgrind image; `asan`, `gprof` or `coverage` without a build step;
+`coverage` without a coverage image) is refused at submission with 400
+`VALIDATION_ERROR`. Static analysis and SonarQube run whenever they are
+configured, whatever the value. The coverage image's `gcov` must match the build
+image's compiler, since it reads the `.gcno`/`.gcda` files that compiler wrote.
+
+Static analysis and SonarQube depend only on the binary and its source, so the
+reference Runner runs them once per binary and reuses the result in every later
+job (`tools::analysis_cache`). The key is the SHA-256 of the main program's
+source in build mode, or of the pre-built binary otherwise; an edited source or
+a rebuilt binary is analysed again, and a failed analysis is retried by the next
+job. Static analysis checks the directory of that file.
+
+A job's `timeout_secs` bounds only the binary's runs, warm-up included (#68);
+without it the reference Runner uses 60 s. Building the binary has its own
+bound (`build.compile_timeout_secs`), and every measurement tool (Valgrind,
+coverage, the ASan reports, gprof, static analysis) has one of 10 min, so a
+slow tool cannot make the ML-L look too slow. When the runs exceed the bound,
+the container is killed and the job ends `timed_out` with no figures of the
+runs: a number of runs was asked for, and a figure over fewer would not be
+the one requested.
 
 For `asan` the reference Runner compiles with `-fsanitize-recover=address
 -static-libasan` (the run image needs no libasan) and runs with
@@ -1101,7 +1127,7 @@ Called before any job submission to verify API contract compatibility (SRS-IF-00
 **Response** (200 OK):
 ```json
 {
-  "api_version": "1.0",
+  "api_version": "2.0",
   "runner_version": "1.2.3",
   "target_id": "x86_64-linux",
   "os": "Ubuntu 22.04",
@@ -1219,12 +1245,43 @@ pending `input` decision (§5.1). The code today sends a server-side path string
 }
 ```
 
-**Status values**: `accepted` | `running` | `complete` | `failed`
+**Status values**: `accepted` | `running` | `complete` | `timed_out` | `failed` | `cancelled`
 
-**Terminal states**: `complete` and `failed`. SQT stops polling when the job reaches a
-terminal state. A `complete` job may have `null` metric fields - those indicate
-unavailable tools, not infrastructure failure. A `failed` status means the job could not
-run at all; the `error` field provides a description.
+**Terminal states**: `complete`, `timed_out`, `failed` and `cancelled`. SQT stops polling when the job
+reaches a terminal state. A `complete` job may have `null` metric fields - those indicate
+unavailable tools, not infrastructure failure. A `timed_out` job's runs exceeded
+`timeout_secs`: an ordinary run outcome (ADD SDD-SEC-004), which SQT records as FAIL of
+every constraint without a figure, not as INFRA_ERROR. A `failed` status means the job
+could not run to the end; SQT records it as INFRA_ERROR. Both carry `error`, a `JobError`
+(contract 2.0, #65):
+
+```json
+{ "code": "TOOL_ERROR", "message": "valgrind failed: no leak summary", "details": { "tool": "valgrind" } }
+```
+
+| `error.code` | Status | Meaning |
+|---|---|---|
+| `TIMEOUT` | `timed_out` | The binary's runs outlasted `timeout_secs` |
+| `EXECUTION_ERROR` | `failed` | The binary-under-test could not be built or started |
+| `TOOL_ERROR` | `failed` | The tool of the job's `instrumentation` failed after the binary ran successfully; `details.tool` names it |
+| `INFRASTRUCTURE_ERROR` | `failed` | The Runner's own infrastructure failed (container engine, workspace, configuration) |
+| `CANCELLED` | `cancelled` | The client cancelled the job (contract 2.1, #63) |
+
+A tool that fails after a *failed* run does not fail the job: the binary may have left
+nothing to read, so the figure is null and the job reports the run's `return_code`. Static
+analysis and SonarQube are not instrumentations; their failure leaves their figures null.
+
+**Cancellation** (`POST /api/v1/jobs/{job_id}/cancel`, contract 2.1, SRS-OPS-008): a queued
+job leaves the queue at once (200, `cancelled`); a running one is stopped (202, still
+`running`) and ends `cancelled` within moments; a finished one is left as it is (200). The
+request is idempotent. A cancelled job reports no metrics or output. The reference Runner
+stops a running job by killing its container: every step of a job runs on one thread, whose
+`docker run` calls watch the job's cancellation flag (`docker::with_cancel`), so a container
+running is killed and none is started after it.
+
+SQT counts a job's time in the Runner's queue apart from its execution: it waits up to
+`runner.queue_timeout_secs` (default 3600) while the job is `accepted`, and from the
+first poll that sees it started, up to its timeout plus 60 s.
 
 #### 5.5.3 Health Check
 
@@ -1369,7 +1426,7 @@ cpu.avg_normalized_pct = (average CPU used across all cores) / (core_count * 100
   "error": {
     "code": "VALIDATION_ERROR",
     "message": "unknown workload type: 'depth_estimation'",
-    "details": "Supported types: object_detection, image_classification, ...",
+    "details": { "field": "use_case" },
     "timestamp": "2026-03-06T10:00:00Z"
   }
 }
@@ -1382,9 +1439,13 @@ cpu.avg_normalized_pct = (average CPU used across all cores) / (core_count * 100
 - `UNAUTHORIZED`: Missing or invalid Bearer token
 - `INTERNAL_ERROR`: Internal server error
 
+`details` is an optional object with free-form keys (contract 2.0; a string before).
+
 **SQT Reporter behaviour on error responses (SRS-REL-003):** The Reporter surfaces the
 Runner-supplied `error.code`, `error.message`, and `error.details` in both the terminal
-summary and the persisted run evidence. The three operationally distinct error classes —
+summary and the persisted run evidence (`error_code`, `error_message`, `error_details` of
+the INFRA_ERROR outcome), for an `ErrorResponse` and for a failed job's `JobError` alike;
+`TRANSPORT_ERROR` marks a request the Runner never answered. The three operationally distinct error classes —
 endpoint unreachable (connection error), authentication failure (`UNAUTHORIZED`), and
 request validation failure (`VALIDATION_ERROR`) — shall be distinguishable to the operator
 in the terminal output without requiring inspection of raw logs.
@@ -1557,9 +1618,14 @@ The SQT Reporter is what the SRS calls the **Orchestrator**.
    - Infrastructure-failed jobs do not abort the run
    - Remaining specs continue to be evaluated
    - `INFRA_ERROR` outcome is distinct from `PASS` / `FAIL` in reports and exit code
+   - `NOT_SUPPORTED` (an instrumentation the Runner refuses) is distinct from `FAIL` and `INFRA_ERROR` in reports; it exits 1
 
 9. **Graceful Shutdown (SRS-OPS-008)**
    - On SIGTERM: stop submitting new jobs, await in-flight polls, persist partial run result
+   - On a second signal: cancel every job still in flight on the Runner and wait up to 30 s for
+     each to be acknowledged (`cancelled`, or its final status if it finished first), so no job
+     is left running there; a cancelled spec is shown as CANCELLED (outcome INFRA_ERROR with
+     error code `CANCELLED`), not as FAIL
    - Exit code 2 (interrupted) — distinct from 0 (all-pass) and 1 (any-fail/infra-error)
 
 10. **Evidence Collection**
@@ -1656,7 +1722,7 @@ external interfaces for the Orchestrator; there are no others (SRS-RES-002):
 
 | ADD interface | Realisation | ADD owner |
 |---|---|---|
-| EI-1 Runner API contract | `job-api.openapi.yaml` over REST: version enquiry (`GET /api/v1/version`), requirement discovery (`GET /api/v1/docs`), job submission (`POST /api/v1/jobs`), status polling (`GET /api/v1/jobs/{id}`); verification-activity invocation not yet in the contract (§13.2 item 8). `GET /api/v1/health` is a Runner operations probe, not used by the Reporter | C-ORC-03 |
+| EI-1 Runner API contract | `job-api.openapi.yaml` over REST: version enquiry (`GET /api/v1/version`), requirement discovery (`GET /api/v1/docs`), job submission (`POST /api/v1/jobs`), status polling (`GET /api/v1/jobs/{id}`), cancellation (`POST /api/v1/jobs/{id}/cancel`); verification-activity invocation not yet in the contract (§13.2 item 8). `GET /api/v1/health` is a Runner operations probe, not used by the Reporter | C-ORC-03 |
 | EI-2 Configuration and specification input | `sqt-reporter.yaml` and the spec files it lists (§3.1, §4.3) | C-ORC-01, C-ORC-02 |
 | EI-3 Evidence and report output | `report.output_dir` (§9) | C-ORC-07, C-ORC-08 |
 | EI-4 Operator interface | CLI `run` / `preflight`, `RUST_LOG` verbosity, terminal summary, exit status (§7.3) | C-ORC-09 |
@@ -1760,6 +1826,7 @@ external interfaces for the Orchestrator; there are no others (SRS-RES-002):
 │    ← status: "accepted" (queue_position: 1)                      │
 │    ← status: "running"                                           │
 │    ← status: "complete"  { metrics: { ... }, output: { ... } }  │
+│    ← status: "timed_out" → FAIL the constraints; continue        │
 │    ← status: "failed"    → record as INFRA_ERROR; continue       │
 │    (SRS-OPS-006: infrastructure failures do not abort the run)   │
 └────────────────────────────┬─────────────────────────────────────┘
@@ -1859,7 +1926,7 @@ is derived at a single point, in `main.rs` (C-ORC-09, LLR-029):
 | AuthRejected | `runner.token_env` set but the variable is absent or empty (SRS-IF-006) | 1 |
 | PreflightComplete | Pre-flight finished, no job submitted (SRS-OPS-007) | 0, or 1 if a check failed |
 | RunPassed | Every specification passed (SRS-OPS-001) | 0 |
-| RunFailed | Any constraint failed or any job infrastructure-failed (SRS-OPS-001, SRS-OPS-006) | 1 |
+| RunFailed | Any constraint failed or was not supported by the Runner, or any job infrastructure-failed (SRS-OPS-001, SRS-OPS-006) | 1 |
 | RunInterrupted | Run drained on SIGTERM / Ctrl-C (SRS-OPS-008) | 2 |
 
 ConfigRejected, VersionRejected and AuthRejected end before any job is submitted
@@ -2015,7 +2082,7 @@ docker:
   tools:
     run:      { image: sqt-run:latest }        # required — executes the binary, measures time/RSS/CPU
     valgrind: { image: sqt-valgrind:latest }   # optional — memory.leaks_bytes
-    coverage: { image: sqt-coverage:latest }   # optional — coverage.line_pct
+    coverage: { image: sqt-coverage:latest }   # optional — instrumentation: coverage (build mode)
     static_analysis: { image: sqt-static:latest }  # optional — static.warnings
     sonarqube:                                 # optional — static.critical_issues / major_issues
       url: http://sonar.local:9000
@@ -2091,7 +2158,7 @@ written.
   (SRS-FUNC-010, SRS-DATA-002); produced when the Runner serves a baseline
 
 #### Terminal Summary
-- Printed at the end of every run: per-spec PASS / FAIL / INFRA_ERROR with counts
+- Printed at the end of every run: per-spec PASS / FAIL / NOT_SUPPORTED / INFRA_ERROR with counts
   and evidence location (SRS-OPS-003)
 
 #### QDP (Quality Data Package)
@@ -2120,15 +2187,36 @@ group, and fans results back to each spec. The Runner uses the model and inferen
 configured at startup for all jobs in the session.
 
 The primary job of a group runs with `instrumentation: none`, so its timing is
-never that of an instrumented binary. `memory.leaks_bytes` is reported only by
-a job with `instrumentation: valgrind`. When a spec of the group has a leak
-constraint, the orchestrator therefore submits a second job, with Valgrind, one
-repetition and no warm-up, after the primary job, as a pipeline. It does so only
-if the primary job completed with return code 0; otherwise the leak constraint
-fails as "not measured", since a binary that does not run has no meaningful
-leak figure. The leak constraint is evaluated on the Valgrind job alone, and
-both jobs' responses are evidence. A Valgrind job that fails on the Runner makes
-the spec an `INFRA_ERROR`, as the primary job's failure would.
+never that of an instrumented binary. Some metrics are reported only by an
+instrumented job: `memory.leaks_bytes` by `valgrind`, `memory.asan_errors` by
+`asan`, `coverage.*` by `coverage`. A spec may also list instrumentations it
+wants run for their evidence alone, such as a `gprof` profile:
+
+```yaml
+instrumentation: [gprof]   # optional; never `none`, the primary job always runs
+```
+
+For each instrumentation a spec of the group needs, the orchestrator submits a
+**tooling job** with that instrumentation, one repetition and no warm-up, after
+the primary job, one after another, in the order valgrind, asan, gprof,
+coverage. It does so only if the primary job completed with return code 0;
+otherwise those constraints fail as "not measured", since a binary that does
+not run has no meaningful figure. A constraint on such a metric is evaluated on
+its tooling job alone; a requested instrumentation becomes an outcome row of
+its own (`instrumentation.<name>`) that passes when its job completed. Every
+job's response is evidence. A tooling job that fails on the Runner makes the
+spec an `INFRA_ERROR`, as the primary job's failure would; one that times out
+fails its constraints.
+
+A Runner that cannot provide an instrumentation (no Valgrind image, no build
+mode, no coverage image) refuses the job at submission with 400
+`VALIDATION_ERROR`. The constraints and requested rows that needed it are then
+`NOT_SUPPORTED`: the evidence was not produced, but nothing broke. A spec is
+FAIL if any outcome failed, else NOT_SUPPORTED if any was not supported, else
+PASS; a requirement ranks FAIL > INFRA_ERROR > NOT_SUPPORTED > PASS. A
+NOT_SUPPORTED spec fails the gate (exit 1) — qualification evidence is missing —
+but is reported apart from a failure, so the operator knows to configure the
+Runner rather than fix the library.
 
 The report table shows one row per requirement, citing its evidence source:
 

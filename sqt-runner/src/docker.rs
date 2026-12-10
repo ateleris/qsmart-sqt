@@ -1,19 +1,65 @@
 // SPDX-FileCopyrightText: 2026 Ateleris GmbH
 // SPDX-License-Identifier: ESA-PL-permissive-2.4
 
-//! Running a container with `docker run --rm`: a timeout, captured output and
-//! shell quoting of arguments.
+//! Running a container with `docker run --rm`: a timeout, cancellation,
+//! captured output and shell quoting of arguments.
 
 use std::{
+    cell::RefCell,
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
 use uuid::Uuid;
+
+thread_local! {
+    /// The cancellation flag of the job running on this thread, if any.
+    static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// The job was cancelled (#63): [`run_container`] killed its container, or
+/// refused to start one, because the job's cancellation flag was set.
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cancelled by the client")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// Run `f` with `flag` as the cancellation flag of every [`run_container`]
+/// call it makes on this thread. Setting the flag kills the container running
+/// and refuses to start another, so a job stops within a poll interval
+/// wherever it is, without every step taking the flag as an argument. A job
+/// runs all its steps on one blocking thread.
+pub fn with_cancel<T>(flag: Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
+    /// Clears the flag on the way out, also on a panic.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CANCEL.with(|c| c.borrow_mut().take());
+        }
+    }
+    CANCEL.with(|c| *c.borrow_mut() = Some(flag));
+    let _reset = Reset;
+    f()
+}
+
+/// Whether the job running on this thread has been cancelled.
+pub(crate) fn cancelled() -> bool {
+    CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(Ordering::SeqCst)))
+}
 
 /// Specification for a Docker container run.
 pub struct DockerRun {
@@ -48,7 +94,12 @@ pub struct DockerOutput {
 ///
 /// Enforces the timeout by polling with `try_wait` and sending `docker kill`
 /// followed by `SIGKILL` to the CLI process when the deadline is exceeded.
+/// The same happens when the job is cancelled (see [`with_cancel`]); the error
+/// is then [`Cancelled`].
 pub fn run_container(spec: &DockerRun) -> Result<DockerOutput> {
+    if cancelled() {
+        return Err(Cancelled.into());
+    }
     // Stable name so we can kill the container by name on timeout.
     let container_name = format!("sqt-{}", Uuid::new_v4().simple());
 
@@ -87,18 +138,8 @@ pub fn run_container(spec: &DockerRun) -> Result<DockerOutput> {
 
     // Drain stdout/stderr on separate threads. Pipe buffers are finite:
     // if we don't read, the child blocks on write and try_wait never fires.
-    let mut out_pipe = child.stdout.take().expect("stdout was piped");
-    let mut err_pipe = child.stderr.take().expect("stderr was piped");
-    let out_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = out_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let err_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = err_pipe.read_to_end(&mut buf);
-        buf
-    });
+    let out_thread = drain(child.stdout.take().expect("stdout was piped"));
+    let err_thread = drain(child.stderr.take().expect("stderr was piped"));
 
     // Poll for exit, enforcing the hard timeout.
     let exit_code = loop {
@@ -111,6 +152,13 @@ pub fn run_container(spec: &DockerRun) -> Result<DockerOutput> {
                 let _ = err_thread.join();
                 return Err(e.into());
             }
+        }
+        if cancelled() {
+            tracing::info!(container = %container_name, "job cancelled, killing its container");
+            kill_container(&container_name, &mut child);
+            let _ = out_thread.join();
+            let _ = err_thread.join();
+            return Err(Cancelled.into());
         }
         if start.elapsed() >= spec.timeout {
             tracing::warn!(
@@ -163,6 +211,15 @@ pub fn run_container(spec: &DockerRun) -> Result<DockerOutput> {
 }
 
 /// Send `docker kill` to stop the container, then kill the CLI process.
+/// Read `pipe` to its end on a thread of its own.
+fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    })
+}
+
 fn kill_container(container_name: &str, child: &mut std::process::Child) {
     let _ = Command::new("docker")
         .args(["kill", container_name])
@@ -282,4 +339,28 @@ pub fn check_binary_in_image(image: &str, binary: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies: SRS-OPS-008
+    #[test]
+    fn a_cancelled_job_starts_no_container_and_the_flag_ends_with_the_scope() {
+        let spec = DockerRun {
+            image: "never-pulled".into(),
+            command: vec![],
+            volumes: vec![],
+            working_dir: None,
+            timeout: Duration::from_secs(1),
+            env: vec![],
+        };
+        let flag = Arc::new(AtomicBool::new(true));
+        let err = with_cancel(flag, || run_container(&spec)).err().expect("refused");
+        assert!(err.is::<Cancelled>(), "{err:#}");
+        assert!(!cancelled(), "the flag belongs to the scope only");
+        let running = Arc::new(AtomicBool::new(false));
+        assert!(!with_cancel(running, cancelled));
+    }
 }

@@ -80,6 +80,8 @@ pub struct ClientOptions {
     pub poll_interval_max_secs: u64,
     /// Upper bound on one HTTP request, body included.
     pub request_timeout_secs: u64,
+    /// Upper bound on a job's wait in the Runner's queue (#68).
+    pub queue_timeout_secs: u64,
 }
 
 impl Default for ClientOptions {
@@ -90,6 +92,7 @@ impl Default for ClientOptions {
             poll_interval_initial_secs: 1,
             poll_interval_max_secs: 30,
             request_timeout_secs: 30,
+            queue_timeout_secs: 3600,
         }
     }
 }
@@ -102,6 +105,7 @@ impl From<&crate::config::RunnerConfig> for ClientOptions {
             poll_interval_initial_secs: r.poll_interval_initial_secs,
             poll_interval_max_secs: r.poll_interval_max_secs,
             request_timeout_secs: r.request_timeout_secs,
+            queue_timeout_secs: r.queue_timeout_secs,
         }
     }
 }
@@ -574,12 +578,72 @@ impl ApiClient {
         Ok(resp)
     }
 
-    /// Poll until the job reaches a terminal state, `complete` or `failed`, and
-    /// return that final response (SRS-IF-003).
+    /// Ask the Runner to cancel job `job_id` (SRS-OPS-008, #63) and return
+    /// its status: `cancelled` for a job that was queued, still `running` for
+    /// one being stopped, or the final status of one that already finished.
+    /// Cancelling is idempotent, so the request is resent like a read.
     ///
-    /// A `failed` job is returned, not turned into an error, so the caller can
-    /// record it as a Runner-side failure with the Runner's `error` text
-    /// (SRS-OPS-006, SRS-REL-003) rather than as a transport error.
+    /// # Errors
+    ///
+    /// Returns an error if the request fails after retries or the response
+    /// cannot be deserialised.
+    pub async fn cancel_job(&self, job_id: &str) -> Result<JobStatusResponse> {
+        let url = format!("{}/api/v1/jobs/{job_id}/cancel", self.base_url);
+        let (status, body) = self
+            .send("cancel_job", &url, Some(job_id), Resend::Always, || self.client.post(&url))
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        self.record("cancel_job", &url, status, Some(job_id), &body);
+        if !status.is_success() {
+            bail_with_error_body(status, &body)?;
+        }
+        let resp: JobStatusResponse =
+            serde_json::from_slice(&body).context("Failed to parse JobStatusResponse")?;
+        validate_job_status(&resp)?;
+        Ok(resp)
+    }
+
+    /// Cancel job `job_id` and wait, up to `within`, for the Runner to
+    /// acknowledge it with a terminal status (SRS-OPS-008: "signal-
+    /// acknowledged cancellation"). That is `cancelled`, or the job's own
+    /// final status if it finished first; either is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a request fails or the job is still not terminal
+    /// after `within`.
+    pub async fn cancel_and_settle(
+        &self,
+        job_id: &str,
+        within: Duration,
+    ) -> Result<JobStatusResponse> {
+        let deadline = Instant::now() + within;
+        let mut resp = self.cancel_job(job_id).await?;
+        while !resp.status.is_terminal() {
+            if Instant::now() >= deadline {
+                bail!(
+                    "job {job_id} did not acknowledge its cancellation within {within:.1?} — \
+                     last status: {:?}",
+                    resp.status
+                );
+            }
+            tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
+            resp = self.get_job_status(job_id).await?;
+        }
+        Ok(resp)
+    }
+
+    /// Poll until the job reaches a terminal state, `complete`, `timed_out`,
+    /// `failed` or `cancelled`, and return that final response (SRS-IF-003).
+    ///
+    /// A `failed` or `timed_out` job is returned, not turned into an error, so
+    /// the caller can record it as a Runner-side failure or a timeout with the
+    /// Runner's `error` text (SRS-OPS-006, SRS-REL-003) rather than as a
+    /// transport error.
+    ///
+    /// Time in the Runner's queue is counted apart from execution (#68): the
+    /// job may stay `accepted` for `queue_timeout_secs`, and once it is seen
+    /// running it has `timeout` to finish.
     ///
     /// Uses exponential backoff between polls, configured by
     /// `poll_interval_initial_secs` (×2 per poll) up to `poll_interval_max_secs`
@@ -587,12 +651,14 @@ impl ApiClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if a poll request fails or `timeout` is exceeded before
-    /// the job reaches a terminal state.
+    /// Returns an error if a poll request fails, or the job stays queued
+    /// longer than `queue_timeout_secs` or runs longer than `timeout`.
     pub async fn wait_for_job(&self, job_id: &str, timeout: Duration) -> Result<JobStatusResponse> {
         // Clamp to a sane floor so a misconfigured 0 can't busy-loop.
         let max_delay = Duration::from_secs(self.options.poll_interval_max_secs.max(1));
-        let deadline = Instant::now() + timeout;
+        let queue_timeout = Duration::from_secs(self.options.queue_timeout_secs);
+        let queue_deadline = Instant::now() + queue_timeout;
+        let mut run_deadline = None;
         let mut delay =
             Duration::from_secs(self.options.poll_interval_initial_secs.max(1)).min(max_delay);
 
@@ -600,13 +666,18 @@ impl ApiClient {
             let resp = self.get_job_status(job_id).await?;
             tracing::debug!(job_id, status = ?resp.status, "polled job status");
 
-            if matches!(resp.status, JobStatus::Complete | JobStatus::Failed) {
+            if resp.status.is_terminal() {
                 return Ok(resp);
             }
 
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if resp.status == JobStatus::Accepted {
+                if now >= queue_deadline {
+                    bail!("job {job_id} still queued on the Runner after {queue_timeout:.1?}");
+                }
+            } else if now >= *run_deadline.get_or_insert(now + timeout) {
                 bail!(
-                    "job {job_id} timed out after {timeout:.1?} — last status: {:?}",
+                    "job {job_id} did not finish within {timeout:.1?} of starting — last status: {:?}",
                     resp.status
                 );
             }
@@ -617,13 +688,65 @@ impl ApiClient {
     }
 }
 
+/// How often [`ApiClient::cancel_and_settle`] asks whether a cancelled job
+/// has stopped. A cancelled job stops within moments, so no backoff.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// An error response of the Runner in the contract's `ErrorResponse` form.
+#[derive(Debug)]
+pub struct RunnerError {
+    /// HTTP status of the response.
+    pub status: reqwest::StatusCode,
+    /// The contract error code.
+    pub code: sqt_types::ErrorCode,
+    /// The Runner's message.
+    pub message: String,
+    /// The Runner's structured details, if any.
+    pub details: Option<sqt_types::ErrorDetails>,
+}
+
+/// `API error <status>: <code> - <message>`, then the details as JSON when
+/// there are any (SRS-REL-003).
+impl std::fmt::Display for RunnerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "API error {}: {} - {}", self.status, self.code, self.message)?;
+        if let Some(details) = &self.details {
+            write!(f, " {}", serde_json::Value::Object(details.clone()))?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for RunnerError {}
+
+/// The Runner's message if `error` is its refusal of a request as invalid:
+/// 400 `VALIDATION_ERROR`. For a tooling job whose primary job the Runner
+/// accepted, that is a refusal of the instrumentation it cannot provide
+/// (contract: `Instrumentation`, #103).
+pub fn validation_refusal(error: &anyhow::Error) -> Option<&str> {
+    error.chain().find_map(|e| {
+        e.downcast_ref::<RunnerError>()
+            .filter(|r| {
+                r.status == reqwest::StatusCode::BAD_REQUEST
+                    && r.code == sqt_types::ErrorCode::ValidationError
+            })
+            .map(|r| r.message.as_str())
+    })
+}
+
 /// Turn a non-success response body into an error, preferring the structured
 /// `ErrorResponse` when the body is one. A body that has an `error` object but
 /// is no contract `ErrorResponse` (for example an error code outside the
 /// contract's set) is reported as non-conformant (SRS-IF-007), with the body.
 fn bail_with_error_body(status: reqwest::StatusCode, body: &[u8]) -> Result<()> {
     match serde_json::from_slice::<ErrorResponse>(body) {
-        Ok(err) => bail!("API error {status}: {} - {}", err.error.code, err.error.message),
+        Ok(err) => Err(RunnerError {
+            status,
+            code: err.error.code,
+            message: err.error.message,
+            details: err.error.details,
+        }
+        .into()),
         Err(e) if has_error_object(body) => bail!(
             "API returned {status} with a non-conformant error body ({e}): {}",
             String::from_utf8_lossy(body)
@@ -813,6 +936,7 @@ mod tests {
             poll_interval_initial_secs: 3,
             poll_interval_max_secs: 45,
             request_timeout_secs: 7,
+            queue_timeout_secs: 3600,
         };
         let client = ApiClient::new("http://localhost:9999", Some("tok"), options)
             .expect("client should build");

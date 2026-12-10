@@ -252,6 +252,7 @@ async fn main() {
     let mut protected = Router::new()
         .route("/api/v1/jobs", post(handlers::create_job))
         .route("/api/v1/jobs/{job_id}", get(handlers::get_job))
+        .route("/api/v1/jobs/{job_id}/cancel", post(handlers::cancel_job))
         .route("/api/v1/docs", get(handlers::get_docs))
         .route("/api/v1/version", get(get_version));
     if let Some(token) = auth_token {

@@ -112,13 +112,19 @@ pub async fn create_job(
         // and its result is stored, then released before the clean-up.
         let permit = semaphore.acquire().await.expect("semaphore closed");
 
-        {
+        // A job cancelled while it was queued (#63) gives its slot to the
+        // next one at once.
+        let cancel = {
             let mut s = store.write().await;
-            if let Some(job) = s.get_mut(&id) {
-                job.status = JobStatus::Running;
-                job.started_at = Some(crate::now_iso());
+            match s.get_mut(&id) {
+                Some(job) if job.status == JobStatus::Accepted => {
+                    job.status = JobStatus::Running;
+                    job.started_at = Some(crate::now_iso());
+                    job.cancel.clone()
+                }
+                _ => return,
             }
-        }
+        };
         tracing::info!(job_id = %id, "job started");
 
         // Create the per-job workspace directory.
@@ -128,7 +134,10 @@ pub async fn create_job(
             if let Some(job) = s.get_mut(&id) {
                 job.status = JobStatus::Failed;
                 job.completed_at = Some(crate::now_iso());
-                job.error = Some(format!("failed to create workspace: {e}"));
+                job.error = Some(sqt_types::JobError::new(
+                    sqt_types::JobErrorCode::InfrastructureError,
+                    format!("failed to create workspace: {e}"),
+                ));
             }
             return;
         }
@@ -137,41 +146,18 @@ pub async fn create_job(
             let workspace = workspace.clone();
             let req = req.clone();
             let executor = executor.clone();
-            move || executor.execute(&req, &workspace)
+            let cancel = cancel.clone();
+            move || crate::docker::with_cancel(cancel, || executor.execute(&req, &workspace))
         })
         .await;
 
         let mut s = store.write().await;
         if let Some(job) = s.get_mut(&id) {
-            job.completed_at = Some(crate::now_iso());
-            match result {
-                Ok(Ok(outcome)) => {
-                    job.status = JobStatus::Complete;
-                    tracing::info!(
-                        job_id = %id,
-                        return_code = ?outcome.metrics.return_code,
-                        time_ms = ?outcome.metrics.time_avg_ms,
-                        peak_rss_kb = ?outcome.metrics.memory_peak_rss_kb,
-                        cpu_pct = ?outcome.metrics.cpu_avg_normalized_pct,
-                        binary_size_kb = ?outcome.metrics.binary_size_kb,
-                        has_output = outcome.output.is_some(),
-                        "job complete"
-                    );
-                    job.metrics = Some(outcome.metrics);
-                    job.output = outcome.output;
-                    job.asan_findings = outcome.asan_findings;
-                    job.profile = outcome.profile;
-                }
-                Ok(Err(e)) => {
-                    job.status = JobStatus::Failed;
-                    tracing::error!(job_id = %id, error = %e, "job failed");
-                    job.error = Some(format!("{e:#}"));
-                }
-                Err(e) => {
-                    job.status = JobStatus::Failed;
-                    tracing::error!(job_id = %id, error = %e, "job panicked");
-                    job.error = Some(format!("task panicked: {e}"));
-                }
+            record_result(job, result);
+            // Cancelled while running: whatever the steps after the kill
+            // returned, the job ends `cancelled` (#63).
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                mark_cancelled(job, "cancelled while running");
             }
         }
         let evicted = store::evict_finished(&mut s, max_finished);
@@ -191,6 +177,56 @@ pub async fn create_job(
         StatusCode::ACCEPTED,
         Json(JobAccepted { job_id, status: AcceptedStatus::Accepted, queue_position, created_at }),
     ))
+}
+
+/// Store the outcome of a job's execution in its state: `complete` with the
+/// metrics, `timed_out` (#68) or `failed` with the error.
+fn record_result(
+    job: &mut store::JobState,
+    result: Result<anyhow::Result<crate::executor::ExecutionOutcome>, tokio::task::JoinError>,
+) {
+    let id = job.id.clone();
+    job.completed_at = Some(crate::now_iso());
+    match result {
+        Ok(Ok(outcome)) => {
+            job.status = JobStatus::Complete;
+            tracing::info!(
+                job_id = %id,
+                return_code = ?outcome.metrics.return_code,
+                time_ms = ?outcome.metrics.time_avg_ms,
+                peak_rss_kb = ?outcome.metrics.memory_peak_rss_kb,
+                cpu_pct = ?outcome.metrics.cpu_avg_normalized_pct,
+                binary_size_kb = ?outcome.metrics.binary_size_kb,
+                has_output = outcome.output.is_some(),
+                "job complete"
+            );
+            job.metrics = Some(outcome.metrics);
+            job.output = outcome.output;
+            job.asan_findings = outcome.asan_findings;
+            job.profile = outcome.profile;
+        }
+        // The binary outlasted `timeout_secs`: a run outcome, not an
+        // infrastructure failure (#68). Nothing was measured.
+        Ok(Err(e)) => {
+            let error = crate::executor::job_error(&e);
+            if error.code == sqt_types::JobErrorCode::Timeout {
+                job.status = JobStatus::TimedOut;
+                tracing::warn!(job_id = %id, error = %error, "job timed out");
+            } else {
+                job.status = JobStatus::Failed;
+                tracing::error!(job_id = %id, error = %error, "job failed");
+            }
+            job.error = Some(error);
+        }
+        Err(e) => {
+            job.status = JobStatus::Failed;
+            tracing::error!(job_id = %id, error = %e, "job panicked");
+            job.error = Some(sqt_types::JobError::new(
+                sqt_types::JobErrorCode::InfrastructureError,
+                format!("task panicked: {e}"),
+            ));
+        }
+    }
 }
 
 /// Remove a finished job's working directory. The metrics and output are in
@@ -274,88 +310,113 @@ pub async fn get_job(
     State(state): State<AppState>,
     Path(job_id): Path<String>,
 ) -> Result<Json<JobStatusResponse>, NotFound> {
-    let snapshot = {
+    let response = {
         let store = state.store.read().await;
-        let position = store::queue_position(&store, &job_id);
-        store.get(&job_id).map(|job| {
-            (
-                job.id.clone(),
-                job.workload_type.clone(),
-                job.repetitions,
-                job.mode.clone(),
-                job.tags.clone(),
-                job.status.clone(),
-                job.created_at.clone(),
-                job.started_at.clone(),
-                job.completed_at.clone(),
-                job.error.clone(),
-                job.metrics.clone(),
-                job.output.clone(),
-                job.asan_findings.clone(),
-                job.profile.clone(),
-                position,
-            )
-        })
-    }; // read lock released here
+        status_response(&store, &job_id)
+    } // read lock released here
+    .ok_or_else(|| not_found(&job_id))?;
+    tracing::debug!(job_id = %job_id, status = ?response.status, "GET /api/v1/jobs/{job_id}");
+    Ok(Json(with_hardware(response, &state)))
+}
 
-    let (
-        id,
-        workload_type,
-        repetitions,
-        mode,
-        tags,
-        status,
-        created_at,
-        started_at,
-        completed_at,
-        error,
-        metrics,
-        output,
-        asan_findings,
-        profile,
-        queue_position,
-    ) = snapshot.ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                error: ApiErrorBody {
-                    code: ErrorCode::NotFound,
-                    message: format!("job '{job_id}' not found"),
-                    details: None,
-                    timestamp: crate::now_iso(),
-                },
-            }),
-        )
-    })?;
+/// The status response of job `job_id`, `None` for an unknown id. `hardware`
+/// is left out; [`with_hardware`] adds it once the store's lock is released.
+fn status_response(
+    store: &std::collections::HashMap<String, store::JobState>,
+    job_id: &str,
+) -> Option<JobStatusResponse> {
+    let job = store.get(job_id)?;
+    Some(JobStatusResponse {
+        job_id: job.id.clone(),
+        use_case: job.workload_type.clone(),
+        mode: job.mode.clone(),
+        repetitions: job.repetitions,
+        status: job.status.clone(),
+        // Non-null only while the job is still accepted (queued).
+        queue_position: store::queue_position(store, job_id),
+        created_at: job.created_at.clone(),
+        started_at: job.started_at.clone(),
+        completed_at: job.completed_at.clone(),
+        error: job.error.clone(),
+        tags: job.tags.clone(),
+        hardware: None,
+        metrics: job.metrics.clone().unwrap_or_default(),
+        output: job.output.clone(),
+        asan_findings: job.asan_findings.clone(),
+        profile: job.profile.clone(),
+    })
+}
 
-    tracing::debug!(
-        job_id = %job_id,
-        status = ?status,
-        "GET /api/v1/jobs/{job_id}"
-    );
+/// `response` with the backend's hardware, which is null until the job
+/// starts (and stays null for a job cancelled while queued).
+fn with_hardware(mut response: JobStatusResponse, state: &AppState) -> JobStatusResponse {
+    if response.started_at.is_some() {
+        response.hardware = Some(state.executor.describe().hardware);
+    }
+    response
+}
 
-    // `queue_position` is non-null only while the job is still accepted (queued).
-    // `hardware` is null until the job starts running.
-    let hardware = (status != JobStatus::Accepted).then(|| state.executor.describe().hardware);
+/// 404 `NOT_FOUND` for job `job_id`.
+fn not_found(job_id: &str) -> NotFound {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ErrorResponse {
+            error: ApiErrorBody {
+                code: ErrorCode::NotFound,
+                message: format!("job '{job_id}' not found"),
+                details: None,
+                timestamp: crate::now_iso(),
+            },
+        }),
+    )
+}
 
-    Ok(Json(JobStatusResponse {
-        job_id: id,
-        use_case: workload_type,
-        mode,
-        repetitions,
-        status,
-        queue_position,
-        created_at,
-        started_at,
-        completed_at,
-        error,
-        tags,
-        hardware,
-        metrics: metrics.unwrap_or_default(),
-        output,
-        asan_findings,
-        profile,
-    }))
+// ---------------------------------------------------------------------------
+// POST /api/v1/jobs/{job_id}/cancel
+// ---------------------------------------------------------------------------
+
+/// `POST /api/v1/jobs/{job_id}/cancel`: stop a job (SRS-OPS-008, #63).
+///
+/// - A queued job is taken out of the queue at once: 200, status `cancelled`.
+/// - A running job's container is killed and no further step starts: 202,
+///   status still `running`; it ends `cancelled` within moments.
+/// - A finished job is left as it is: 200 with its status. Cancelling is
+///   idempotent, so a client may resend the request.
+/// - 404 for an unknown id.
+pub async fn cancel_job(
+    State(state): State<AppState>,
+    Path(job_id): Path<String>,
+) -> Result<(StatusCode, Json<JobStatusResponse>), NotFound> {
+    let (code, response) = {
+        let mut store = state.store.write().await;
+        let job = store.get_mut(&job_id).ok_or_else(|| not_found(&job_id))?;
+        let code = match job.status {
+            JobStatus::Accepted => {
+                mark_cancelled(job, "cancelled while queued");
+                StatusCode::OK
+            }
+            JobStatus::Running => {
+                job.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                StatusCode::ACCEPTED
+            }
+            _ => StatusCode::OK,
+        };
+        (code, status_response(&store, &job_id).ok_or_else(|| not_found(&job_id))?)
+    };
+    tracing::info!(job_id = %job_id, status = ?response.status, "POST /api/v1/jobs/{job_id}/cancel");
+    Ok((code, Json(with_hardware(response, &state))))
+}
+
+/// End `job` as `cancelled`, dropping anything it measured: a job stopped
+/// part-way has no figures that could stand as its result.
+fn mark_cancelled(job: &mut store::JobState, message: &str) {
+    job.status = JobStatus::Cancelled;
+    job.completed_at = Some(crate::now_iso());
+    job.error = Some(sqt_types::JobError::new(sqt_types::JobErrorCode::Cancelled, message));
+    job.metrics = None;
+    job.output = None;
+    job.asan_findings = None;
+    job.profile = None;
 }
 
 // ---------------------------------------------------------------------------
@@ -367,7 +428,7 @@ pub async fn get_job(
 pub async fn get_version(State(state): State<AppState>) -> Json<VersionResponse> {
     let descriptor = state.executor.describe();
     Json(VersionResponse {
-        api_version: "1.2".to_string(),
+        api_version: "2.1".to_string(),
         runner_version: state.runner_version.clone(),
         target_id: descriptor.target_id,
         os: state.os.clone(),
@@ -639,6 +700,88 @@ mod tests {
         }
         fn collect(&self, _ctx: &JobContext, _raw: ()) -> anyhow::Result<ExecutionOutcome> {
             unreachable!("a refused job is never run")
+        }
+    }
+
+    /// A backend whose job runs until it is cancelled, the way the Docker
+    /// steps watch the flag (#63).
+    struct UntilCancelledExecutor;
+    impl LifecycleBackend for UntilCancelledExecutor {
+        type Prepared = ();
+        type RawRun = ();
+
+        fn preflight(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn describe(&self) -> BackendDescriptor {
+            LifecycleBackend::describe(&StubExecutor)
+        }
+        fn prepare(&self, _ctx: &JobContext) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn run(&self, _ctx: &JobContext, _prepared: &()) -> anyhow::Result<()> {
+            for _ in 0..1000 {
+                if crate::docker::cancelled() {
+                    return Err(crate::docker::Cancelled.into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            anyhow::bail!("never cancelled")
+        }
+        fn collect(&self, _ctx: &JobContext, _raw: ()) -> anyhow::Result<ExecutionOutcome> {
+            unreachable!("run ended the job")
+        }
+    }
+
+    /// How [`EndingExecutor`] ends its job.
+    #[derive(Clone, Copy)]
+    enum Ending {
+        /// The binary outlasts the job's timeout (#68).
+        Timeout,
+        /// The binary cannot be built.
+        Build,
+        /// The instrumentation's tool fails.
+        Tool,
+        /// The Runner's own set-up is broken.
+        Infrastructure,
+    }
+
+    /// A backend whose job ends without completing, as [`Ending`] says: a
+    /// timeout ends `timed_out`, everything else `failed` (#68, #65).
+    struct EndingExecutor {
+        ending: Ending,
+    }
+    impl LifecycleBackend for EndingExecutor {
+        type Prepared = ();
+        type RawRun = ();
+
+        fn preflight(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn describe(&self) -> BackendDescriptor {
+            LifecycleBackend::describe(&StubExecutor)
+        }
+        fn prepare(&self, _ctx: &JobContext) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn run(&self, _ctx: &JobContext, _prepared: &()) -> anyhow::Result<()> {
+            let error = match self.ending {
+                Ending::Timeout => anyhow::Error::new(crate::executor::TimedOut(
+                    "timeout of 1s exceeded during measured run 1 of 1".into(),
+                )),
+                Ending::Build => anyhow::Error::new(crate::executor::BuildFailed(
+                    "compilation failed (exit 1)".into(),
+                )),
+                Ending::Tool => anyhow::Error::new(crate::executor::ToolFailed {
+                    tool: "valgrind",
+                    message: "no leak summary".into(),
+                }),
+                Ending::Infrastructure => anyhow::anyhow!("no run image configured"),
+            };
+            Err(error.context("running the binary"))
+        }
+        fn collect(&self, _ctx: &JobContext, _raw: ()) -> anyhow::Result<ExecutionOutcome> {
+            unreachable!("run ended the job")
         }
     }
 
@@ -1110,7 +1253,7 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         let json = body_json(resp.into_body()).await;
-        assert_eq!(json["api_version"], "1.2");
+        assert_eq!(json["api_version"], "2.1");
     }
 
     /// Verifies: SRS-INST-001
@@ -1247,7 +1390,31 @@ mod tests {
         Router::new()
             .route("/api/v1/jobs", post(create_job))
             .route("/api/v1/jobs/{job_id}", get(get_job))
+            .route("/api/v1/jobs/{job_id}/cancel", post(cancel_job))
             .with_state(state)
+    }
+
+    async fn cancel(app: &Router, job_id: &str) -> (StatusCode, serde_json::Value) {
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/jobs/{job_id}/cancel"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        (status, body_json(resp.into_body()).await)
+    }
+
+    /// Wait until job `id` has `status`.
+    async fn until_status(app: &Router, id: &str, status: &str) -> serde_json::Value {
+        for _ in 0..200 {
+            let (_, json) = status_of(app, id).await;
+            if json["status"] == status {
+                return json;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("job {id} did not reach {status}");
     }
 
     async fn submit(app: &Router) -> serde_json::Value {
@@ -1273,18 +1440,43 @@ mod tests {
     /// Wait until every job in the store has finished.
     async fn until_all_finished(state: &AppState) {
         for _ in 0..200 {
-            let done = state
-                .store
-                .read()
-                .await
-                .values()
-                .all(|j| matches!(j.status, JobStatus::Complete | JobStatus::Failed));
+            let done = state.store.read().await.values().all(|j| j.status.is_terminal());
             if done {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("jobs did not finish");
+    }
+
+    /// Verifies: SRS-PERF-004, SRS-OPS-006, SRS-REL-003
+    #[tokio::test]
+    async fn a_job_that_does_not_complete_says_why_with_a_code() {
+        for (ending, status, code, message) in [
+            (Ending::Timeout, "timed_out", "TIMEOUT", "timeout of 1s exceeded"),
+            (Ending::Build, "failed", "EXECUTION_ERROR", "compilation failed"),
+            (Ending::Tool, "failed", "TOOL_ERROR", "valgrind failed: no leak summary"),
+            (Ending::Infrastructure, "failed", "INFRASTRUCTURE_ERROR", "no run image configured"),
+        ] {
+            let mut state = queue_state(std::path::PathBuf::from("/tmp"), true, 1000, 1);
+            state.executor = Arc::new(EndingExecutor { ending });
+            let app = jobs_app(state.clone());
+            let id = submit(&app).await["job_id"].as_str().unwrap().to_string();
+            until_all_finished(&state).await;
+            let (_, json) = status_of(&app, &id).await;
+            assert_eq!(json["status"], status, "{json}");
+            assert_eq!(json["error"]["code"], code, "{json}");
+            let text = json["error"]["message"].as_str().unwrap();
+            assert!(text.starts_with("running the binary: "), "the whole chain: {json}");
+            assert!(text.contains(message), "{json}");
+            if code == "TOOL_ERROR" {
+                assert_eq!(json["error"]["details"]["tool"], "valgrind", "{json}");
+            } else {
+                assert!(json["error"].get("details").is_none(), "{json}");
+            }
+            assert!(json["completed_at"].is_string(), "{json}");
+            assert!(json["metrics"]["time.avg_ms"].is_null(), "nothing measured: {json}");
+        }
     }
 
     /// Verifies: SRS-INST-001
@@ -1341,5 +1533,51 @@ mod tests {
             assert_eq!(status_of(&app, &id).await.1["status"], "complete");
             assert_eq!(root.path().join(&id).exists(), keep, "keep_job_workspaces = {keep}");
         }
+    }
+
+    /// Verifies: SRS-OPS-008
+    #[tokio::test]
+    async fn a_running_job_is_cancelled_and_the_queued_one_behind_it_too() {
+        let mut state = queue_state(std::path::PathBuf::from("/tmp"), true, 1000, 1);
+        state.executor = Arc::new(UntilCancelledExecutor);
+        let app = jobs_app(state.clone());
+        let running = submit(&app).await["job_id"].as_str().unwrap().to_string();
+        let queued = submit(&app).await["job_id"].as_str().unwrap().to_string();
+        until_status(&app, &running, "running").await;
+
+        // The queued job leaves the queue at once, without ever starting.
+        let (code, json) = cancel(&app, &queued).await;
+        assert_eq!(code, StatusCode::OK, "{json}");
+        assert_eq!(json["status"], "cancelled", "{json}");
+        assert_eq!(json["error"]["code"], "CANCELLED", "{json}");
+        assert!(json["started_at"].is_null() && json["hardware"].is_null(), "{json}");
+
+        // The running one is stopped and ends cancelled shortly after.
+        let (code, json) = cancel(&app, &running).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{json}");
+        assert_eq!(json["status"], "running", "{json}");
+        let json = until_status(&app, &running, "cancelled").await;
+        assert_eq!(json["error"]["code"], "CANCELLED", "{json}");
+        assert!(json["completed_at"].is_string(), "{json}");
+
+        // Cancelling again changes nothing; an unknown id is 404.
+        let (code, again) = cancel(&app, &running).await;
+        assert_eq!((code, &again["status"]), (StatusCode::OK, &json["status"]));
+        assert_eq!(cancel(&app, "no-such-job").await.0, StatusCode::NOT_FOUND);
+        until_all_finished(&state).await;
+        assert_eq!(status_of(&app, &queued).await.1["status"], "cancelled", "never started");
+    }
+
+    /// Verifies: SRS-OPS-008
+    #[tokio::test]
+    async fn cancelling_a_finished_job_leaves_it_as_it_is() {
+        let state = queue_state(std::path::PathBuf::from("/tmp"), true, 1000, 1);
+        let app = jobs_app(state.clone());
+        let id = submit(&app).await["job_id"].as_str().unwrap().to_string();
+        until_all_finished(&state).await;
+        let (code, json) = cancel(&app, &id).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(json["status"], "complete", "{json}");
+        assert!(json["error"].is_null(), "{json}");
     }
 }

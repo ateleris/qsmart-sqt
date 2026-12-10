@@ -144,7 +144,8 @@ fn build_client(cfg: &config::SqtConfig) -> Result<api::ApiClient> {
 
 /// Handle Ctrl-C and SIGTERM (SRS-OPS-008): the first signal cancels the first
 /// token, which stops submitting and lets the jobs already on the Runner
-/// finish; a second signal cancels the second, which stops waiting for them.
+/// finish; a second signal cancels the second, which cancels them on the
+/// Runner (#63) and waits only for the Runner to acknowledge that.
 fn spawn_signal_handler() -> (CancellationToken, CancellationToken) {
     let (shutdown, abort) = (CancellationToken::new(), CancellationToken::new());
     let (s, a) = (shutdown.clone(), abort.clone());
@@ -153,11 +154,11 @@ fn spawn_signal_handler() -> (CancellationToken, CancellationToken) {
         s.cancel();
         tracing::warn!(
             "Shutdown signal received -- no further jobs are submitted; waiting for the jobs \
-             already running to finish (signal again to stop now)"
+             already running to finish (signal again to cancel them)"
         );
         wait_for_signal().await;
         a.cancel();
-        tracing::warn!("Second shutdown signal -- no longer waiting for running jobs");
+        tracing::warn!("Second shutdown signal -- cancelling the running jobs on the Runner");
     });
     (shutdown, abort)
 }

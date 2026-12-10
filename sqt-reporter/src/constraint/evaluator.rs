@@ -22,6 +22,31 @@ pub struct ConstraintOutcome {
     pub evidence: HashMap<String, String>,
 }
 
+/// Evidence key and value that mark an outcome as not supported (#103).
+const OUTCOME_KEY: &str = "outcome";
+const NOT_SUPPORTED: &str = "NOT_SUPPORTED";
+
+impl ConstraintOutcome {
+    /// An outcome for something this Runner cannot measure: it refused, at
+    /// submission, the instrumentation the measurement needs (#103). Neither
+    /// a pass nor a failure of the ML-L, nor an infrastructure error: the
+    /// requirement is not verified on this Runner.
+    pub fn not_supported(subject: &str, reason: &str) -> Self {
+        Self {
+            passed: false,
+            actual: f64::NAN,
+            expected: f64::NAN,
+            message: format!("{subject}: not supported by this Runner: {reason}"),
+            evidence: HashMap::from([(OUTCOME_KEY.to_string(), NOT_SUPPORTED.to_string())]),
+        }
+    }
+
+    /// Whether this outcome is [`ConstraintOutcome::not_supported`].
+    pub fn is_not_supported(&self) -> bool {
+        self.evidence.get(OUTCOME_KEY).is_some_and(|v| v == NOT_SUPPORTED)
+    }
+}
+
 /// Evaluate a constraint against an actual metric value.
 ///
 /// The metric name and unit are derived from the constraint variant itself,

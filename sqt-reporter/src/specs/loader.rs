@@ -77,6 +77,30 @@ struct RawTestSpec {
     /// Absolute tolerance for `ml.output_within_tolerance` (SRS-FUNC-016).
     #[serde(default)]
     precision_tolerance: Option<f64>,
+    /// Instrumentations to run as tooling jobs for their evidence (#103).
+    #[serde(default)]
+    instrumentation: Vec<sqt_types::Instrumentation>,
+}
+
+/// The `instrumentation` list of a specification, without duplicates. `none`
+/// is the primary job, not a tooling job, so it is refused.
+fn requested_instrumentation(
+    listed: Vec<sqt_types::Instrumentation>,
+    uid: &str,
+) -> anyhow::Result<Vec<sqt_types::Instrumentation>> {
+    let mut requested = Vec::new();
+    for instrumentation in listed {
+        if instrumentation == sqt_types::Instrumentation::None {
+            bail!(
+                "instrumentation in spec '{uid}' lists none; list only tooling instrumentations \
+                 (valgrind, asan, gprof, coverage), the uninstrumented job always runs"
+            );
+        }
+        if !requested.contains(&instrumentation) {
+            requested.push(instrumentation);
+        }
+    }
+    Ok(requested)
 }
 
 /// The `use_case` key of a specification file.
@@ -364,6 +388,7 @@ fn convert_spec(raw: RawTestSpec, default_timeout_secs: u64) -> anyhow::Result<V
         mode: raw.mode.unwrap_or_default(),
     };
 
+    let instrumentation = requested_instrumentation(raw.instrumentation, uid)?;
     let spec = TestSpec {
         requirement_uid: raw.requirement_uid,
         workload_type: declared.clone().unwrap_or_default(),
@@ -375,6 +400,7 @@ fn convert_spec(raw: RawTestSpec, default_timeout_secs: u64) -> anyhow::Result<V
         reference_outputs: raw.reference_outputs,
         precision_reference: raw.precision_reference,
         precision_tolerance: raw.precision_tolerance,
+        instrumentation,
     };
     if declared.is_some() {
         return Ok(vec![spec]);
@@ -490,6 +516,27 @@ constraints:
         assert_eq!(spec.target.input, Some(PathBuf::from("datasets/reference.bin")));
         assert_eq!(spec.target.timeout, Duration::from_mins(2));
         assert_eq!(spec.constraints.len(), 3);
+    }
+
+    /// Verifies: SRS-FUNC-003
+    #[test]
+    fn requested_instrumentations_are_read_once_each() {
+        let yaml = "requirement_uid: REQ-I\nuse_case: regression\ninstrumentation: [gprof, asan, gprof]\nconstraints:\n  - metric: return_code\n    operator: eq\n    value: 0\n";
+        let spec = parse_yaml(yaml).unwrap();
+        assert_eq!(
+            spec.instrumentation,
+            [sqt_types::Instrumentation::Gprof, sqt_types::Instrumentation::Asan]
+        );
+        let without = parse_yaml(&yaml.replace("instrumentation: [gprof, asan, gprof]\n", ""));
+        assert!(without.unwrap().instrumentation.is_empty());
+    }
+
+    /// Verifies: SRS-FUNC-003
+    #[test]
+    fn requesting_no_instrumentation_is_refused() {
+        let yaml = "requirement_uid: REQ-I\nuse_case: regression\ninstrumentation: [none]\nconstraints:\n  - metric: return_code\n    operator: eq\n    value: 0\n";
+        let err = parse_yaml(yaml).unwrap_err();
+        assert!(format!("{err:#}").contains("lists none"), "{err:#}");
     }
 
     /// Verifies: SRS-IF-002

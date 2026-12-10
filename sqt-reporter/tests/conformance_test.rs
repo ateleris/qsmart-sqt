@@ -166,7 +166,7 @@ fn load(cfg: &config::SqtConfig) -> Vec<specs::TestSpec> {
 /// Verifies: SRS-OPS-007, SRS-IF-008
 #[tokio::test]
 async fn preflight_refuses_an_incompatible_contract_version() {
-    let m = mock("2.0", 0);
+    let m = mock("3.0", 0);
     let url = spawn(m.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config_for(&url, dir.path(), &["regression"]);
@@ -180,7 +180,7 @@ async fn preflight_refuses_an_incompatible_contract_version() {
 /// Verifies: SRS-OPS-003, SRS-FUNC-009
 #[tokio::test]
 async fn a_run_that_stops_before_evaluation_still_reports_every_spec() {
-    let m = mock("2.0", 0);
+    let m = mock("3.0", 0);
     let url = spawn(m.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config_for(&url, dir.path(), &["regression", "classification"]);
@@ -218,7 +218,7 @@ async fn a_run_that_stops_before_evaluation_still_reports_every_spec() {
 /// Verifies: SRS-OPS-003, SRS-DATA-003, SRS-OPS-008
 #[tokio::test]
 async fn a_stopped_run_keeps_the_runner_version_and_the_signal() {
-    let m = mock("2.0", 0);
+    let m = mock("3.0", 0);
     let url = spawn(m.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config_for(&url, dir.path(), &["regression"]);
@@ -243,7 +243,7 @@ async fn a_stopped_run_keeps_the_runner_version_and_the_signal() {
     .expect_err("an incompatible contract version stops the run");
     assert!(stopped.interrupted, "the signal is reported with the stop");
     let version = stopped.version.as_ref().expect("/version answered before the stop");
-    assert_eq!(version.api_version, "2.0");
+    assert_eq!(version.api_version, "3.0");
 
     let (result, provenance) = orchestrator::blocked_run(
         &specs,
@@ -273,7 +273,7 @@ fn cancel_after_submissions(m: &Arc<Mock>, n: usize, token: &CancellationToken) 
 async fn a_termination_signal_awaits_the_running_jobs_and_submits_no_more() {
     // The job completes on its third poll, so it is still running when the
     // signal arrives right after its submission.
-    let m = mock("1.0", 2);
+    let m = mock("2.0", 2);
     let url = spawn(m.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config_for(&url, dir.path(), &["regression", "classification"]);
@@ -299,7 +299,7 @@ async fn a_termination_signal_awaits_the_running_jobs_and_submits_no_more() {
 /// Verifies: SRS-OPS-008
 #[tokio::test]
 async fn a_second_signal_stops_waiting_for_running_jobs() {
-    let m = mock("1.0", usize::MAX);
+    let m = mock("2.0", usize::MAX);
     let url = spawn(m.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config_for(&url, dir.path(), &["regression"]);

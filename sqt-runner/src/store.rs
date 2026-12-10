@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -44,8 +44,8 @@ pub struct JobState {
     pub started_at: Option<String>,
     /// End of execution.
     pub completed_at: Option<String>,
-    /// Why the job failed.
-    pub error: Option<String>,
+    /// Why the job did not complete (`failed` or `timed_out`).
+    pub error: Option<sqt_types::JobError>,
     /// Metrics, once the job has run.
     pub metrics: Option<JobMetrics>,
     /// Inference output, once the job has run.
@@ -54,6 +54,8 @@ pub struct JobState {
     pub asan_findings: Option<Vec<AsanFinding>>,
     /// The profile of a `gprof` job, once it has run.
     pub profile: Option<Profile>,
+    /// Set to cancel the job while it runs (#63); its steps watch it.
+    pub cancel: Arc<AtomicBool>,
 }
 
 impl JobState {
@@ -75,6 +77,7 @@ impl JobState {
             output: None,
             asan_findings: None,
             profile: None,
+            cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -102,15 +105,12 @@ pub fn queue_position(jobs: &HashMap<String, JobState>, id: &str) -> Option<u32>
     Some(u32::try_from(ahead + 1).unwrap_or(u32::MAX))
 }
 
-/// Drop the oldest finished (complete or failed) jobs beyond the most recent
+/// Drop the oldest finished (terminal) jobs beyond the most recent
 /// `keep`, so the store does not grow without bound (backlog F-M5). Jobs that
 /// are waiting or running are never dropped. Returns how many were dropped.
 pub fn evict_finished(jobs: &mut HashMap<String, JobState>, keep: usize) -> usize {
-    let mut finished: Vec<(u64, String)> = jobs
-        .values()
-        .filter(|j| matches!(j.status, JobStatus::Complete | JobStatus::Failed))
-        .map(|j| (j.seq, j.id.clone()))
-        .collect();
+    let mut finished: Vec<(u64, String)> =
+        jobs.values().filter(|j| j.status.is_terminal()).map(|j| (j.seq, j.id.clone())).collect();
     if finished.len() <= keep {
         return 0;
     }

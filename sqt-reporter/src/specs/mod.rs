@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::constraint::{Constraint, ConstraintOutcome};
 use crate::metrics::Target;
-use sqt_types::WorkloadType;
+use sqt_types::{Instrumentation, WorkloadType};
 
 /// One test specification: an ML-L requirement, the workload that exercises
 /// it and the constraints its measurements must meet.
@@ -40,6 +40,10 @@ pub struct TestSpec {
     pub precision_reference: Option<Vec<serde_json::Value>>,
     /// Absolute tolerance for `ml.output_within_tolerance` (SRS-FUNC-016).
     pub precision_tolerance: Option<f64>,
+    /// Instrumentations to run in a tooling job of their own even without a
+    /// constraint on what they measure, e.g. `gprof` for its profile as
+    /// evidence (#103). Each gets an outcome of its own.
+    pub instrumentation: Vec<Instrumentation>,
 }
 
 /// How the Runner is asked to run the binary for a specification: the
@@ -74,18 +78,22 @@ pub struct UnreconcilableConstraint {
     pub reason: String,
 }
 
-/// Three-state outcome for a spec: pass, fail, or infrastructure error.
+/// Outcome of a spec: pass, fail, not supported, or infrastructure error.
 ///
 /// `InfraError` means the Runner failed to execute the job (network failure,
-/// internal server error, job timeout on the runner side). It is distinct from
-/// a constraint `Fail`, which means the binary-under-test did not meet its
-/// performance requirement.
+/// internal server error). It is distinct from a constraint `Fail`, which
+/// means the binary-under-test did not meet its requirement, and from
+/// `NotSupported`, which means this Runner cannot measure what the spec needs
+/// (#103).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutcomeKind {
     /// Every constraint passed.
     Pass,
     /// A constraint failed, or there was nothing to evaluate.
     Fail,
+    /// No constraint failed, but at least one could not be measured: the
+    /// Runner refused the instrumentation it needs. Not verified.
+    NotSupported,
     /// The Runner could not execute the job.
     InfraError,
 }
@@ -110,13 +118,18 @@ impl SpecResult {
     /// Construct a `SpecResult` from evaluated constraint outcomes.
     ///
     /// An empty `outcomes` slice always produces `OutcomeKind::Fail` (vacuous
-    /// pass prevention).  All outcomes passing → `Pass`.  Any failure → `Fail`.
+    /// pass prevention). Any failure → `Fail`, even next to an outcome that
+    /// is not supported: a failure is a result. Else any not supported →
+    /// `NotSupported`. All outcomes passing → `Pass`.
     pub fn new(spec: TestSpec, outcomes: Vec<ConstraintOutcome>) -> Self {
-        let kind = if !outcomes.is_empty() && outcomes.iter().all(|o| o.passed) {
-            OutcomeKind::Pass
-        } else {
-            OutcomeKind::Fail
-        };
+        let kind =
+            if outcomes.is_empty() || outcomes.iter().any(|o| !o.passed && !o.is_not_supported()) {
+                OutcomeKind::Fail
+            } else if outcomes.iter().any(ConstraintOutcome::is_not_supported) {
+                OutcomeKind::NotSupported
+            } else {
+                OutcomeKind::Pass
+            };
         let passed = kind == OutcomeKind::Pass;
         Self { spec, outcomes, outcome: kind, passed, evidence: Vec::new() }
     }
@@ -216,6 +229,18 @@ mod tests {
         let result = SpecResult::new(make_spec(), vec![passing_outcome(), failing_outcome()]);
         assert!(!result.passed);
         assert_eq!(result.outcome, OutcomeKind::Fail);
+    }
+
+    /// Verifies: SRS-FUNC-007
+    #[test]
+    fn a_failure_outranks_not_supported_which_outranks_a_pass() {
+        let unsupported =
+            || ConstraintOutcome::not_supported("memory.asan_errors", "no build step");
+        let kind = |outcomes| SpecResult::new(make_spec(), outcomes).outcome;
+        assert_eq!(kind(vec![passing_outcome(), unsupported()]), OutcomeKind::NotSupported);
+        assert_eq!(kind(vec![failing_outcome(), unsupported()]), OutcomeKind::Fail);
+        assert_eq!(kind(vec![unsupported()]), OutcomeKind::NotSupported);
+        assert!(!SpecResult::new(make_spec(), vec![unsupported()]).passed);
     }
 
     /// Verifies: SRS-OPS-006

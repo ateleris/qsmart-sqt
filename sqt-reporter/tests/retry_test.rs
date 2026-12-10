@@ -20,7 +20,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-const VERSION_BODY: &str = r#"{"api_version":"1.0","runner_version":"0.1.0","target_id":"x","os":"linux","toolchain_versions":{}}"#;
+const VERSION_BODY: &str = r#"{"api_version":"2.0","runner_version":"0.1.0","target_id":"x","os":"linux","toolchain_versions":{}}"#;
 const ACCEPTED_BODY: &str = r#"{"job_id":"job-1","status":"accepted","queue_position":0,"created_at":"2026-01-01T00:00:00Z"}"#;
 const ERROR_BODY: &str =
     r#"{"error":{"code":"INTERNAL_ERROR","message":"boom","timestamp":"2026-01-01T00:00:00Z"}}"#;
@@ -140,7 +140,7 @@ async fn read_is_retried_on_unavailable_and_evidence_keeps_each_response() {
     let client = client(&url, 3);
 
     let version = client.get_version().await.expect("third attempt succeeds");
-    assert_eq!(version.api_version, "1.0");
+    assert_eq!(version.api_version, "2.0");
     assert_eq!(served.load(Ordering::SeqCst), 3);
     let statuses: Vec<u16> = client.take_recorded().iter().map(|r| r.status).collect();
     assert_eq!(statuses, [503, 503, 200]);

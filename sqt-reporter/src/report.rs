@@ -22,7 +22,9 @@ use sqt_types::WorkloadType;
 /// (SRS-FUNC-019).
 /// 1.3 adds the requirement-level counts `summary.requirements_total`,
 /// `requirements_passed`, `requirements_failed` and `requirements_infra_errors`.
-pub const SCHEMA_VERSION: &str = "1.3";
+/// 1.4 adds the outcome `NOT_SUPPORTED` (#103) with the counts
+/// `summary.not_supported` and `summary.requirements_not_supported`.
+pub const SCHEMA_VERSION: &str = "1.4";
 
 // ---------------------------------------------------------------------------
 // Provenance
@@ -71,8 +73,10 @@ pub struct RunProvenance {
 ///
 /// * `Pass` — constraint satisfied.
 /// * `Fail` — constraint violated (binary-under-test did not meet the requirement).
+/// * `NotSupported` — the Runner refused the instrumentation the measurement
+///   needs, so it cannot be verified on this Runner (#103).
 /// * `InfraError` — the Runner could not execute the job (network failure, internal
-///   server error, job timeout on the runner side). Distinct from a constraint `Fail`.
+///   server error). Distinct from a constraint `Fail`.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum OutcomeKind {
@@ -80,6 +84,8 @@ pub enum OutcomeKind {
     Pass,
     /// Constraint violated.
     Fail,
+    /// Not measurable on this Runner.
+    NotSupported,
     /// The Runner could not execute the job.
     InfraError,
 }
@@ -127,6 +133,9 @@ pub struct Summary {
     pub passed: usize,
     /// Specifications with a failed constraint.
     pub failed: usize,
+    /// Specifications without a failed constraint but with one this Runner
+    /// cannot measure (#103).
+    pub not_supported: usize,
     /// Specifications whose job hit an infrastructure error.
     pub infra_errors: usize,
     /// Distinct ML-L requirements run.
@@ -138,16 +147,21 @@ pub struct Summary {
     /// Requirements with no failed specification but at least one
     /// infrastructure error.
     pub requirements_infra_errors: usize,
+    /// Requirements with neither a failure nor an infrastructure error, but a
+    /// specification this Runner cannot measure.
+    pub requirements_not_supported: usize,
 }
 
 impl Summary {
     /// Whether the run should fail the CI gate (non-zero exit).
     ///
-    /// A spec that failed a constraint *or* infra-errored is a gate failure
-    /// (SRS-OPS-001, SRS-OPS-006). Checking only `failed` would let a run where
-    /// every spec is an `INFRA_ERROR` — `failed == 0` — exit 0 (F-C4).
+    /// A spec that failed a constraint, infra-errored *or* could not be
+    /// measured on this Runner is a gate failure (SRS-OPS-001, SRS-OPS-006):
+    /// only verified requirements let the run pass. Checking only `failed`
+    /// would let a run where every spec is an `INFRA_ERROR` — `failed == 0` —
+    /// exit 0 (F-C4).
     pub fn is_gate_failure(&self) -> bool {
-        self.failed > 0 || self.infra_errors > 0
+        self.failed > 0 || self.infra_errors > 0 || self.not_supported > 0
     }
 }
 
@@ -235,23 +249,27 @@ impl Report {
         let passed = results.iter().filter(|r| r.passed).count();
         let infra_errors =
             results.iter().filter(|r| r.outcome_kind == OutcomeKind::InfraError).count();
-        let failed = total - passed - infra_errors;
+        let not_supported =
+            results.iter().filter(|r| r.outcome_kind == OutcomeKind::NotSupported).count();
+        let failed = total - passed - infra_errors - not_supported;
 
         // One outcome per requirement, combined over its specifications as the
-        // traceability matrix combines them (FAIL > INFRA_ERROR > PASS).
+        // traceability matrix combines them
+        // (FAIL > INFRA_ERROR > NOT_SUPPORTED > PASS).
         let mut uids: Vec<&str> = Vec::new();
         for r in &result.results {
             if !uids.contains(&r.spec.requirement_uid.as_str()) {
                 uids.push(&r.spec.requirement_uid);
             }
         }
-        let (mut req_passed, mut req_failed, mut req_infra) = (0, 0, 0);
+        let (mut req_passed, mut req_failed, mut req_infra, mut req_unsupported) = (0, 0, 0, 0);
         for uid in &uids {
             let of_uid: Vec<_> =
                 result.results.iter().filter(|r| r.spec.requirement_uid == *uid).collect();
             match crate::traceability::combined_outcome(&of_uid) {
                 Some("PASS") => req_passed += 1,
                 Some("FAIL") => req_failed += 1,
+                Some("NOT_SUPPORTED") => req_unsupported += 1,
                 Some(_) => req_infra += 1,
                 None => {}
             }
@@ -269,15 +287,36 @@ impl Report {
                 total,
                 passed,
                 failed,
+                not_supported,
                 infra_errors,
                 requirements_total: uids.len(),
                 requirements_passed: req_passed,
                 requirements_failed: req_failed,
                 requirements_infra_errors: req_infra,
+                requirements_not_supported: req_unsupported,
             },
             results,
         }
     }
+}
+
+/// The report kind of an evaluated outcome.
+fn kind_of(outcome: &crate::constraint::ConstraintOutcome) -> OutcomeKind {
+    if outcome.passed {
+        OutcomeKind::Pass
+    } else if outcome.is_not_supported() {
+        OutcomeKind::NotSupported
+    } else {
+        OutcomeKind::Fail
+    }
+}
+
+/// The wire name of an instrumentation, e.g. `gprof`.
+pub(crate) fn instrumentation_name(instrumentation: &sqt_types::Instrumentation) -> String {
+    serde_json::to_value(instrumentation)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
 }
 
 pub(crate) fn spec_report(sr: &SpecResult) -> SpecReport {
@@ -286,6 +325,7 @@ pub(crate) fn spec_report(sr: &SpecResult) -> SpecReport {
     let report_outcome_kind = match sr.outcome {
         SpecOutcomeKind::Pass => OutcomeKind::Pass,
         SpecOutcomeKind::Fail => OutcomeKind::Fail,
+        SpecOutcomeKind::NotSupported => OutcomeKind::NotSupported,
         SpecOutcomeKind::InfraError => OutcomeKind::InfraError,
     };
 
@@ -310,31 +350,33 @@ pub(crate) fn spec_report(sr: &SpecResult) -> SpecReport {
             .collect()
     } else {
         // One outcome per constraint, followed by one per unreconcilable
-        // constraint (SRS-FUNC-004).
+        // constraint (SRS-FUNC-004) and one per requested instrumentation
+        // (#103).
         debug_assert_eq!(
-            sr.spec.constraints.len() + sr.spec.unreconcilable.len(),
+            sr.spec.constraints.len()
+                + sr.spec.unreconcilable.len()
+                + sr.spec.instrumentation.len(),
             sr.outcomes.len(),
             "constraint and outcome counts must match — orchestrator bug"
         );
-        let (evaluated, unreconcilable) =
+        let (evaluated, rest) =
             sr.outcomes.split_at(sr.spec.constraints.len().min(sr.outcomes.len()));
+        let (unreconcilable, requested) =
+            rest.split_at(sr.spec.unreconcilable.len().min(rest.len()));
         sr.spec
             .constraints
             .iter()
             .zip(evaluated)
-            .map(|(constraint, outcome)| {
-                let kind = if outcome.passed { OutcomeKind::Pass } else { OutcomeKind::Fail };
-                OutcomeReport {
-                    metric: constraint.metric_name().to_owned(),
-                    operator: constraint.op().to_string(),
-                    outcome_kind: kind,
-                    passed: outcome.passed,
-                    actual: outcome.actual,
-                    expected: outcome.expected,
-                    unit: constraint.unit().to_owned(),
-                    message: outcome.message.clone(),
-                    evidence: outcome.evidence.clone(),
-                }
+            .map(|(constraint, outcome)| OutcomeReport {
+                metric: constraint.metric_name().to_owned(),
+                operator: constraint.op().to_string(),
+                outcome_kind: kind_of(outcome),
+                passed: outcome.passed,
+                actual: outcome.actual,
+                expected: outcome.expected,
+                unit: constraint.unit().to_owned(),
+                message: outcome.message.clone(),
+                evidence: outcome.evidence.clone(),
             })
             .chain(sr.spec.unreconcilable.iter().zip(unreconcilable).map(|(u, outcome)| {
                 OutcomeReport {
@@ -342,6 +384,19 @@ pub(crate) fn spec_report(sr: &SpecResult) -> SpecReport {
                     operator: u.operator.clone(),
                     outcome_kind: OutcomeKind::Fail,
                     passed: false,
+                    actual: outcome.actual,
+                    expected: outcome.expected,
+                    unit: String::new(),
+                    message: outcome.message.clone(),
+                    evidence: outcome.evidence.clone(),
+                }
+            }))
+            .chain(sr.spec.instrumentation.iter().zip(requested).map(|(i, outcome)| {
+                OutcomeReport {
+                    metric: format!("instrumentation.{}", instrumentation_name(i)),
+                    operator: "n/a".to_owned(),
+                    outcome_kind: kind_of(outcome),
+                    passed: outcome.passed,
                     actual: outcome.actual,
                     expected: outcome.expected,
                     unit: String::new(),
@@ -418,15 +473,24 @@ pub fn render_terminal(report: &Report, run_dir: &Path) -> String {
         // A specification the run never got to evaluate is blocked (SRS-OPS-003).
         // A specification without outcomes is an infrastructure error, not
         // blocked: `all` alone would hold for an empty list.
-        let blocked = spec.outcome_kind == OutcomeKind::InfraError
-            && !spec.outcomes.is_empty()
-            && spec.outcomes.iter().all(|o| {
-                o.evidence.get("error_code").is_some_and(|c| c == crate::orchestrator::RUN_ABORTED)
-            });
+        let all_coded = |code: &str| {
+            spec.outcome_kind == OutcomeKind::InfraError
+                && !spec.outcomes.is_empty()
+                && spec
+                    .outcomes
+                    .iter()
+                    .all(|o| o.evidence.get("error_code").is_some_and(|c| c == code))
+        };
+        let blocked = all_coded(crate::orchestrator::RUN_ABORTED);
+        // Its job was cancelled on a second termination signal (#63): no
+        // result, which is neither a failure nor a broken Runner.
+        let cancelled = all_coded("CANCELLED");
         let status = match spec.outcome_kind {
             _ if blocked => "BLOCKED",
+            _ if cancelled => "CANCELLED",
             OutcomeKind::Pass => "PASS",
             OutcomeKind::Fail => "FAIL",
+            OutcomeKind::NotSupported => "NOT SUPPORTED",
             OutcomeKind::InfraError => "[INFRA]",
         };
         let _ = writeln!(out, "{:<60} {status}", spec_label(spec));
@@ -434,6 +498,7 @@ pub fn render_terminal(report: &Report, run_dir: &Path) -> String {
             let outcome_label = match outcome.outcome_kind {
                 OutcomeKind::Pass => "PASS",
                 OutcomeKind::Fail => "FAIL",
+                OutcomeKind::NotSupported => "NOT SUPPORTED",
                 OutcomeKind::InfraError => "[INFRA]",
             };
             let _ =
@@ -475,37 +540,7 @@ pub fn render_terminal(report: &Report, run_dir: &Path) -> String {
         }
         None => {}
     }
-    let interrupted_note = if report.interrupted { " [INTERRUPTED]" } else { "" };
-    let _ = writeln!(
-        out,
-        "{}/{} specs passed, {} failed, {} infra errors{interrupted_note}",
-        report.summary.passed,
-        report.summary.total,
-        report.summary.failed,
-        report.summary.infra_errors,
-    );
-    let s = &report.summary;
-    let _ = writeln!(
-        out,
-        "{}/{} requirements passed, {} failed, {} infra errors",
-        s.requirements_passed,
-        s.requirements_total,
-        s.requirements_failed,
-        s.requirements_infra_errors,
-    );
-    let (mut passed, mut failed, mut infra) = (0usize, 0usize, 0usize);
-    for outcome in report.results.iter().flat_map(|spec| &spec.outcomes) {
-        match outcome.outcome_kind {
-            OutcomeKind::Pass => passed += 1,
-            OutcomeKind::Fail => failed += 1,
-            OutcomeKind::InfraError => infra += 1,
-        }
-    }
-    let _ = writeln!(
-        out,
-        "{passed}/{} constraints passed, {failed} failed, {infra} infra errors",
-        passed + failed + infra,
-    );
+    render_counts(&mut out, report);
     match report.run_id.as_deref() {
         Some(run) => {
             let _ = writeln!(out, "Run {run} — report and evidence in {}", run_dir.display());
@@ -515,6 +550,47 @@ pub fn render_terminal(report: &Report, run_dir: &Path) -> String {
         }
     }
     out
+}
+
+/// The count lines of the end-of-run summary: specifications, requirements
+/// and constraints by outcome.
+fn render_counts(out: &mut String, report: &Report) {
+    use std::fmt::Write as _;
+    let interrupted_note = if report.interrupted { " [INTERRUPTED]" } else { "" };
+    let _ = writeln!(
+        out,
+        "{}/{} specs passed, {} failed, {} not supported, {} infra errors{interrupted_note}",
+        report.summary.passed,
+        report.summary.total,
+        report.summary.failed,
+        report.summary.not_supported,
+        report.summary.infra_errors,
+    );
+    let s = &report.summary;
+    let _ = writeln!(
+        out,
+        "{}/{} requirements passed, {} failed, {} not supported, {} infra errors",
+        s.requirements_passed,
+        s.requirements_total,
+        s.requirements_failed,
+        s.requirements_not_supported,
+        s.requirements_infra_errors,
+    );
+    let (mut passed, mut failed, mut unsupported, mut infra) = (0usize, 0usize, 0usize, 0usize);
+    for outcome in report.results.iter().flat_map(|spec| &spec.outcomes) {
+        match outcome.outcome_kind {
+            OutcomeKind::Pass => passed += 1,
+            OutcomeKind::Fail => failed += 1,
+            OutcomeKind::NotSupported => unsupported += 1,
+            OutcomeKind::InfraError => infra += 1,
+        }
+    }
+    let _ = writeln!(
+        out,
+        "{passed}/{} constraints passed, {failed} failed, {unsupported} not supported, \
+         {infra} infra errors",
+        passed + failed + unsupported + infra,
+    );
 }
 
 /// Bundle a run directory into `<run_dir>/qdp.zip`: the report, PDF,
@@ -624,17 +700,19 @@ fn report_lines(report: &Report) -> Vec<PdfLine> {
         PdfLine::blank(),
         PdfLine::bold(
             format!(
-                "Summary: {}/{} requirements passed, {} failed, {} infra errors{interrupted}",
+                "Summary: {}/{} requirements passed, {} failed, {} not supported, \
+                 {} infra errors{interrupted}",
                 s.requirements_passed,
                 s.requirements_total,
                 s.requirements_failed,
+                s.requirements_not_supported,
                 s.requirements_infra_errors
             ),
             12.0,
         ),
         PdfLine::normal(format!(
-            "Specifications: {}/{} passed, {} failed, {} infra errors",
-            s.passed, s.total, s.failed, s.infra_errors
+            "Specifications: {}/{} passed, {} failed, {} not supported, {} infra errors",
+            s.passed, s.total, s.failed, s.not_supported, s.infra_errors
         )),
         PdfLine::blank(),
     ];
@@ -643,6 +721,7 @@ fn report_lines(report: &Report) -> Vec<PdfLine> {
         let status = match spec.outcome_kind {
             OutcomeKind::Pass => "PASS",
             OutcomeKind::Fail => "FAIL",
+            OutcomeKind::NotSupported => "NOT SUPPORTED",
             OutcomeKind::InfraError => "INFRA",
         };
         lines.push(PdfLine::bold(format!("{}  [{status}]", spec_label(spec)), 11.0));
@@ -956,7 +1035,7 @@ mod tests {
         let report = Report::from_run_result(&run_result, make_provenance());
         let json = serde_json::to_string(&report).expect("serialize");
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
-        assert_eq!(parsed["schema_version"], "1.3", "schema_version must be present and correct");
+        assert_eq!(parsed["schema_version"], "1.4", "schema_version must be present and correct");
     }
 
     /// Verifies: SRS-DATA-001
@@ -1179,8 +1258,14 @@ mod tests {
             let line = text.lines().find(|l| l.starts_with(uid)).unwrap();
             assert!(line.ends_with(state), "{uid}: {line}");
         }
-        assert!(text.contains("1/3 specs passed, 1 failed, 1 infra errors"), "{text}");
-        assert!(text.contains("1/3 constraints passed, 1 failed, 1 infra errors"), "{text}");
+        assert!(
+            text.contains("1/3 specs passed, 1 failed, 0 not supported, 1 infra errors"),
+            "{text}"
+        );
+        assert!(
+            text.contains("1/3 constraints passed, 1 failed, 0 not supported, 1 infra errors"),
+            "{text}"
+        );
         assert!(
             text.contains(
                 "Run 20260101T000000.000Z — report and evidence in /out/runs/20260101T000000.000Z"
@@ -1224,10 +1309,13 @@ mod tests {
 
         let text = render_terminal(&report, Path::new("/out"));
         assert!(text.contains("5/6 specs passed, 1 failed"), "{text}");
-        assert!(text.contains("0/1 requirements passed, 1 failed, 0 infra errors"), "{text}");
+        assert!(
+            text.contains("0/1 requirements passed, 1 failed, 0 not supported, 0 infra errors"),
+            "{text}"
+        );
 
         let json = serde_json::to_value(&report).unwrap();
-        assert_eq!(json["schema_version"], "1.3");
+        assert_eq!(json["schema_version"], "1.4");
         assert_eq!(json["summary"]["requirements_total"], 1);
         assert_eq!(json["summary"]["requirements_failed"], 1);
     }

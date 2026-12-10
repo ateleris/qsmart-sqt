@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Spawn a mock Runner on an ephemeral port. Returns the base URL.
 async fn spawn_mock_runner() -> String {
-    spawn_mock_runner_with("1.0", Arc::new(AtomicUsize::new(0))).await
+    spawn_mock_runner_with("2.0", Arc::new(AtomicUsize::new(0))).await
 }
 
 /// Like [`spawn_mock_runner`], but reporting `api_version` and counting job
@@ -272,10 +272,15 @@ constraints:
 async fn runner_side_job_failure_is_recorded_with_the_runners_error() {
     let mut job = completed_job();
     job.status = JobStatus::Failed;
-    job.error = Some("binary exited before the first inference".into());
+    let mut error = sqt_types::JobError::new(
+        sqt_types::JobErrorCode::ToolError,
+        "binary exited before the first inference",
+    );
+    error.details = Some(serde_json::from_str(r#"{"tool":"lcov"}"#).unwrap());
+    job.error = Some(error);
     job.metrics = JobMetrics::default();
     let no_docs = sqt_types::DocsResponse { documents: vec![], attachments: vec![] };
-    let url = spawn_mock_runner_job("1.0", Arc::new(AtomicUsize::new(0)), Some(no_docs), job).await;
+    let url = spawn_mock_runner_job("2.0", Arc::new(AtomicUsize::new(0)), Some(no_docs), job).await;
     let dir = tempfile::tempdir().unwrap();
 
     let spec_path = dir.path().join("failed.spec.yaml");
@@ -309,7 +314,10 @@ constraints:
     let spec = &result.results[0];
     assert_eq!(spec.outcome, specs::OutcomeKind::InfraError);
     let evidence = &spec.outcomes[0].evidence;
-    assert_eq!(evidence.get("error_code").map(String::as_str), Some("RUNNER_JOB_FAILED"));
+    // The Runner's own code and details, not a generic one (#65).
+    assert_eq!(evidence.get("error_code").map(String::as_str), Some("TOOL_ERROR"));
+    assert_eq!(evidence.get("error_details").map(String::as_str), Some(r#"{"tool":"lcov"}"#));
+    assert!(spec.outcomes[0].message.starts_with("TOOL_ERROR: "), "{}", spec.outcomes[0].message);
     assert_eq!(
         evidence.get("error_message").map(String::as_str),
         Some("binary exited before the first inference"),
@@ -321,7 +329,7 @@ constraints:
 #[tokio::test]
 async fn run_rejects_incompatible_runner_api_version_before_submitting() {
     let submitted = Arc::new(AtomicUsize::new(0));
-    let url = spawn_mock_runner_with("2.0", submitted.clone()).await;
+    let url = spawn_mock_runner_with("3.0", submitted.clone()).await;
     let dir = tempfile::tempdir().unwrap();
 
     let spec_path = dir.path().join("version.spec.yaml");
@@ -495,7 +503,7 @@ async fn run_writes_report_and_evidence_into_its_own_directory() {
     // The report references its evidence by those ids.
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&written.report_json).unwrap()).unwrap();
-    assert_eq!(json["schema_version"], "1.3");
+    assert_eq!(json["schema_version"], "1.4");
     assert_eq!(json["run_id"], run_id.as_str());
     assert_eq!(json["evidence_manifest"], "evidence/manifest.json");
     assert_eq!(json["discovery"]["status"], "empty", "the mock declares no requirements");
@@ -562,7 +570,7 @@ async fn discovered_documents_and_attachments_are_preserved_verbatim() {
             },
         ],
     };
-    let url = spawn_mock_runner_full("1.0", Arc::new(AtomicUsize::new(0)), Some(docs)).await;
+    let url = spawn_mock_runner_full("2.0", Arc::new(AtomicUsize::new(0)), Some(docs)).await;
     let dir = tempfile::tempdir().unwrap();
     let spec_path = dir.path().join("disc.spec.yaml");
     std::fs::write(
@@ -613,7 +621,7 @@ async fn discovered_documents_and_attachments_are_preserved_verbatim() {
 #[tokio::test]
 async fn failed_discovery_stops_the_run_before_any_submission() {
     let submitted = Arc::new(AtomicUsize::new(0));
-    let url = spawn_mock_runner_full("1.0", submitted.clone(), None).await;
+    let url = spawn_mock_runner_full("2.0", submitted.clone(), None).await;
     let dir = tempfile::tempdir().unwrap();
     let spec_path = dir.path().join("disc.spec.yaml");
     std::fs::write(

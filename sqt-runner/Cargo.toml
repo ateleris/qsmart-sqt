@@ -26,6 +26,8 @@ serde-saphyr = { workspace = true }
 serde_json = { workspace = true }
 reqwest = { workspace = true }
 base64 = "0.22"
+# Cache key of the per-binary analyses (#105); already in the tree via sqt-types.
+sha2 = { workspace = true }
 jiff = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

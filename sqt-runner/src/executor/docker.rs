@@ -12,11 +12,15 @@ use std::{
 use anyhow::{Context, Result};
 use sqt_types::{AsanFinding, HardwareInfo, Instrumentation, JobMetrics, JobRequest, Profile};
 
-use super::{BackendDescriptor, ExecutionOutcome, JobContext, LifecycleBackend};
+use super::{
+    BackendDescriptor, BuildFailed, ExecutionOutcome, JobContext, LifecycleBackend, TimedOut,
+    ToolFailed,
+};
 use crate::{
     config::{BinaryConfig, BuildConfig, ToolConfig},
     docker::{self, DockerRun, shell_quote},
     tools::{
+        analysis_cache::{self, AnalysisCache},
         asan, binary_size, coverage, gprof, output_capture, repetition, run_binary, sonarqube,
         static_analysis, valgrind,
     },
@@ -39,7 +43,17 @@ pub struct DockerExecutor {
     hardware: HardwareInfo,
     target_id: String,
     toolchain_versions: std::collections::HashMap<String, String>,
+    /// `static.warnings` per binary: analysed once, reused by every job (#105).
+    static_cache: AnalysisCache<i64>,
+    /// `SonarQube`'s `(critical, major)` counts per binary (#105).
+    sonar_cache: AnalysisCache<(i64, i64)>,
 }
+
+/// Bound on each measurement tool: Valgrind, coverage, the `ASan` reports,
+/// gprof and static analysis. A job's `timeout_secs` bounds only the
+/// binary's runs (#68), so that a slow tool cannot make the ML-L look too
+/// slow; static analysis runs once per binary anyway (#105).
+const TOOL_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// Per-job state produced by `prepare` and consumed by the `run`/`teardown`
 /// phases. Exposed as `<DockerExecutor as LifecycleBackend>::Prepared`.
@@ -59,7 +73,7 @@ pub struct RawRun {
     /// The binary's measured runs, combined.
     primary: repetition::Repeated,
     leaks_bytes: Option<i64>,
-    coverage_line_pct: Option<f64>,
+    coverage: Option<coverage::Coverage>,
     binary_size_kb: Option<f64>,
     /// `(critical, major)` issue counts from `SonarQube`, if queried.
     sonar_issues: Option<(i64, i64)>,
@@ -80,7 +94,32 @@ impl DockerExecutor {
         target_id: String,
         toolchain_versions: std::collections::HashMap<String, String>,
     ) -> Self {
-        Self { binary_config, build_config, tool_config, hardware, target_id, toolchain_versions }
+        Self {
+            binary_config,
+            build_config,
+            tool_config,
+            hardware,
+            target_id,
+            toolchain_versions,
+            static_cache: AnalysisCache::default(),
+            sonar_cache: AnalysisCache::default(),
+        }
+    }
+
+    /// The file whose directory static analysis checks, and whose content
+    /// keys the per-binary analyses: the main program's source in build mode,
+    /// else the pre-built binary (its directory holds the sources).
+    fn analysed_file(&self) -> &str {
+        self.build_config.as_ref().map_or(&self.binary_config.path, |b| &b.source)
+    }
+
+    /// What this Runner can provide for the instrumentations.
+    fn tools(&self) -> RunnerTools {
+        RunnerTools {
+            build_mode: self.build_config.is_some(),
+            valgrind: self.tool_config.valgrind_image.is_some(),
+            coverage: self.tool_config.coverage_image.is_some(),
+        }
     }
 
     /// Compile the main program source against the ML-L engine shared library.
@@ -149,11 +188,12 @@ impl DockerExecutor {
 
         let out = docker::run_container(&spec).context("compile step: docker execution failed")?;
         if out.exit_code != 0 {
-            anyhow::bail!(
+            return Err(BuildFailed(format!(
                 "compilation failed (exit {}): {}",
                 out.exit_code,
                 String::from_utf8_lossy(&out.stderr)
-            );
+            ))
+            .into());
         }
 
         Ok(output)
@@ -208,12 +248,7 @@ impl LifecycleBackend for DockerExecutor {
     }
 
     fn check_request(&self, request: &JobRequest) -> Result<()> {
-        instrumentation_plan(
-            &request.instrumentation,
-            self.build_config.is_some(),
-            self.tool_config.valgrind_image.is_some(),
-        )
-        .map(|_| ())
+        instrumentation_plan(&request.instrumentation, self.tools()).map(|_| ())
     }
 
     /// Phase 1: resolve the binary to run (compile in build mode, else use the
@@ -256,9 +291,9 @@ impl LifecycleBackend for DockerExecutor {
         let binary_config = &prepared.binary_config;
         let input = prepared.input.as_deref();
         let workspace = ctx.workspace;
-        // One deadline for the whole job, binary runs and tools alike, as the
-        // contract defines `timeout_secs`. Each step gets what is left; a tool
-        // that finds no time left fails and its metric is reported as missing.
+        // `timeout_secs` bounds the binary's runs, warm-up included (#68);
+        // each run gets what is left. The tools after them have their own
+        // bound, `TOOL_TIMEOUT`.
         let deadline = Instant::now() + ctx.timeout;
 
         // --- Execution metrics -----------------------------------------------
@@ -285,78 +320,70 @@ impl LifecycleBackend for DockerExecutor {
             "run_binary complete"
         );
 
-        // --- Valgrind, only when the job asks for it -------------------------
-        let plan = instrumentation_plan(
-            &ctx.request.instrumentation,
-            self.build_config.is_some(),
-            config.valgrind_image.is_some(),
-        )?;
-        let leaks_bytes = if plan.run_valgrind
+        // --- The instrumentation's own tool, only when the job asks for it ---
+        // It fails the job (TOOL_ERROR) when it fails after the binary ran
+        // successfully; the job was asked for its figure (#65).
+        let plan = instrumentation_plan(&ctx.request.instrumentation, self.tools())?;
+        let ran_ok = primary.return_code == Some(0);
+        let leaks_bytes = if plan == InstrumentationPlan::Valgrind
             && let Some(ref image) = config.valgrind_image
         {
             tracing::info!(image = %image, "running valgrind");
-            match valgrind::collect(image, binary_config, workspace, time_left(deadline)) {
-                Ok(leaks) => {
-                    tracing::info!(leaked_bytes = leaks, "valgrind complete");
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "leaked bytes are a whole number parsed from valgrind output"
-                    )]
-                    Some(leaks as i64)
-                }
-                Err(e) => {
-                    tracing::warn!("valgrind failed, skipping memory.leaks_bytes: {e:#}");
-                    None
-                }
-            }
+            instrumentation_tool(
+                ran_ok,
+                "valgrind",
+                valgrind::collect(image, binary_config, workspace, TOOL_TIMEOUT),
+            )?
+            .map(|leaks| {
+                tracing::info!(leaked_bytes = leaks, "valgrind complete");
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "leaked bytes are a whole number parsed from valgrind output"
+                )]
+                let leaks = leaks as i64;
+                leaks
+            })
         } else {
             None
         };
 
         // --- ASan reports and gprof profile, for those instrumentations ------
-        let asan_findings = if plan.read_asan_reports {
-            match asan::collect(run_image, workspace, time_left(deadline)) {
-                Ok(findings) => {
-                    tracing::info!(errors = findings.len(), "ASan reports read");
-                    Some(findings)
-                }
-                Err(e) => {
-                    tracing::warn!("ASan reports unreadable, skipping memory.asan_errors: {e:#}");
-                    None
-                }
-            }
+        let asan_findings = if plan == InstrumentationPlan::AsanReports {
+            instrumentation_tool(ran_ok, "asan", asan::collect(run_image, workspace, TOOL_TIMEOUT))?
+                .inspect(|findings| tracing::info!(errors = findings.len(), "ASan reports read"))
         } else {
             None
         };
-        let profile = if plan.read_gprof_profile
+        let profile = if plan == InstrumentationPlan::GprofProfile
             && let Some(ref build) = self.build_config
         {
             tracing::info!(image = %build.image, "reading the gprof profile");
-            match gprof::collect(&build.image, &binary_config.path, workspace, time_left(deadline))
-            {
-                Ok(profile) => Some(profile),
-                Err(e) => {
-                    tracing::warn!("gprof failed, the job reports no profile: {e:#}");
-                    None
-                }
-            }
+            instrumentation_tool(
+                ran_ok,
+                "gprof",
+                gprof::collect(&build.image, &binary_config.path, workspace, TOOL_TIMEOUT),
+            )?
         } else {
             None
         };
 
-        // --- Optional: coverage ----------------------------------------------
-        let coverage_line_pct = if let Some(ref image) = config.coverage_image {
+        // --- Coverage of the gcov-built binary --------------------------------
+        let coverage = if plan == InstrumentationPlan::Coverage
+            && let Some(ref image) = config.coverage_image
+        {
             tracing::info!(image = %image, "running lcov coverage");
-            match coverage::collect(image, &binary_config.path, workspace, time_left(deadline)) {
-                Ok(pct) => {
-                    tracing::info!(line_pct = pct, "coverage complete");
-                    Some(pct)
-                }
-                Err(e) => {
-                    tracing::warn!("lcov failed, skipping coverage.line_pct: {e:#}");
-                    None
-                }
-            }
+            instrumentation_tool(
+                ran_ok,
+                "lcov",
+                coverage::collect(
+                    image,
+                    &binary_config.path,
+                    self.build_config.as_ref().and_then(|b| Path::new(&b.source).parent()),
+                    workspace,
+                    TOOL_TIMEOUT,
+                ),
+            )?
+            .inspect(|c| tracing::info!(line_pct = c.line_pct, "coverage complete"))
         } else {
             None
         };
@@ -374,6 +401,16 @@ impl LifecycleBackend for DockerExecutor {
             }
         };
 
+        // --- Per-binary analyses: once per binary, then reused (#105) -------
+        let analysed_file = self.analysed_file();
+        let analysis_key = match analysis_cache::file_key(Path::new(analysed_file)) {
+            Ok(key) => Some(key),
+            Err(e) => {
+                tracing::warn!("cannot key the per-binary analyses, running them uncached: {e:#}");
+                None
+            }
+        };
+
         // --- Optional: SonarQube ---------------------------------------------
         let sonar_issues =
             if let (Some(url), Some(token)) = (&config.sonar_url, &config.sonar_token) {
@@ -382,8 +419,10 @@ impl LifecycleBackend for DockerExecutor {
                     .and_then(|n| n.to_str())
                     .unwrap_or(&binary_config.path);
 
-                tracing::info!(url = %url, project_key = %project_key, "querying sonarqube");
-                match sonarqube::collect(url, token, project_key) {
+                match self.sonar_cache.get_or_run(analysis_key.as_deref(), || {
+                    tracing::info!(url = %url, project_key = %project_key, "querying sonarqube");
+                    sonarqube::collect(url, token, project_key)
+                }) {
                     Ok((critical, major)) => {
                         tracing::info!(critical, major, "sonarqube complete");
                         Some((critical, major))
@@ -399,13 +438,10 @@ impl LifecycleBackend for DockerExecutor {
 
         // --- Optional: static analysis ---------------------------------------
         let static_warnings = if let Some(ref image) = config.static_image {
-            tracing::info!(image = %image, "running static analysis");
-            match static_analysis::collect(
-                image,
-                &binary_config.path,
-                workspace,
-                time_left(deadline),
-            ) {
+            match self.static_cache.get_or_run(analysis_key.as_deref(), || {
+                tracing::info!(image = %image, file = %analysed_file, "running static analysis");
+                static_analysis::collect(image, analysed_file, workspace, TOOL_TIMEOUT)
+            }) {
                 Ok(warnings) => {
                     tracing::info!(warnings, "static_analysis complete");
                     Some(warnings)
@@ -422,7 +458,7 @@ impl LifecycleBackend for DockerExecutor {
         Ok(RawRun {
             primary,
             leaks_bytes,
-            coverage_line_pct,
+            coverage,
             binary_size_kb,
             sonar_issues,
             static_warnings,
@@ -468,7 +504,11 @@ impl LifecycleBackend for DockerExecutor {
                 .asan_findings
                 .as_ref()
                 .map(|f| i64::try_from(f.len()).unwrap_or(i64::MAX)),
-            coverage_line_pct: raw.coverage_line_pct,
+            coverage_line_pct: raw.coverage.map(|c| c.line_pct),
+            coverage_lines_covered: raw.coverage.map(|c| c.lines_covered),
+            coverage_lines_total: raw.coverage.map(|c| c.lines_total),
+            coverage_function_pct: raw.coverage.and_then(|c| c.function_pct),
+            coverage_branch_pct: raw.coverage.and_then(|c| c.branch_pct),
             binary_size_kb: raw.binary_size_kb,
             harness_docker_overhead_ms: raw.primary.docker_overhead_ms,
             static_critical_issues,
@@ -523,6 +563,26 @@ impl LifecycleBackend for DockerExecutor {
     // override it to release boards, power, etc.
 }
 
+/// The result of the job's instrumentation tool. After a successful run of
+/// the binary its failure fails the job as [`ToolFailed`]: the job was asked
+/// for that figure and nothing explains its absence (#65). After a failed
+/// run the binary may well have left nothing to read, so the figure is just
+/// missing and the job reports the run's `return_code`.
+fn instrumentation_tool<T>(
+    ran_ok: bool,
+    tool: &'static str,
+    result: Result<T>,
+) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if ran_ok => Err(ToolFailed { tool, message: format!("{e:#}") }.into()),
+        Err(e) => {
+            tracing::warn!("{tool} failed after a failed run, the job reports no figure: {e:#}");
+            Ok(None)
+        }
+    }
+}
+
 /// Time left until `deadline`; zero once it has passed.
 fn time_left(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
@@ -533,9 +593,11 @@ fn time_left(deadline: Instant) -> Duration {
 /// `warmup_repetitions` of the request).
 ///
 /// All runs stay within the job's `deadline`; each run gets what is left of
-/// it. A run that fails to execute, or the deadline passing, fails the whole
-/// job even when earlier runs completed: the job asked for a number of runs,
-/// and a figure over fewer would not be the one requested. Only the first
+/// it. The deadline passing, before a run or during one, ends the job with
+/// [`TimedOut`], an ordinary run outcome (#68); a run that fails to execute
+/// fails the whole job. Either way no figure is reported even when earlier
+/// runs completed: the job asked for a number of runs, and a figure over
+/// fewer would not be the one requested. Only the first
 /// run's output is kept; every later one is compared with it on the spot, so
 /// memory does not grow with the number of runs.
 fn run_repeated(
@@ -549,22 +611,32 @@ fn run_repeated(
     let budget = |what: &str, i: u32, of: u32| {
         let left = time_left(deadline);
         if left.is_zero() {
-            anyhow::bail!(
-                "job timeout of {:?} exceeded before {what} run {i} of {of}",
-                ctx.timeout
-            );
+            return Err(anyhow::Error::new(TimedOut(format!(
+                "timeout of {}s exceeded before {what} run {i} of {of}",
+                ctx.timeout.as_secs()
+            ))));
         }
         Ok(left)
     };
+    // A run that fails once the deadline has passed was stopped by it.
+    let timed_out = |e: anyhow::Error, what: &str, i: u32, of: u32| {
+        if time_left(deadline).is_zero() {
+            anyhow::Error::new(TimedOut(format!(
+                "timeout of {}s exceeded during {what} run {i} of {of}: {e:#}",
+                ctx.timeout.as_secs()
+            )))
+        } else {
+            e.context(format!("{what} run {i} of {of}"))
+        }
+    };
     for i in 1..=warmup {
-        run_once(budget("warm-up", i, warmup)?)
-            .with_context(|| format!("warm-up run {i} of {warmup}"))?;
+        run_once(budget("warm-up", i, warmup)?).map_err(|e| timed_out(e, "warm-up", i, warmup))?;
     }
     let mut runs: Vec<run_binary::RunBinaryOutput> = Vec::new();
     let mut outputs_identical = true;
     for i in 1..=repetitions {
         let mut run = run_once(budget("measured", i, repetitions)?)
-            .with_context(|| format!("measured run {i} of {repetitions}"))?;
+            .map_err(|e| timed_out(e, "measured", i, repetitions))?;
         if let Some(first) = runs.first() {
             outputs_identical &= run.stdout == first.stdout;
             run.stdout = Vec::new();
@@ -615,26 +687,36 @@ fn normalize_cpu_pct(raw_pct: Option<f64>, cpus: u32) -> Option<f64> {
     })
 }
 
-/// What the reference Runner does for one `instrumentation` value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InstrumentationPlan {
-    /// Run the binary under Valgrind memcheck and report `memory.leaks_bytes`.
-    pub run_valgrind: bool,
-    /// Read the `ASan` reports of the runs and report `memory.asan_errors`
-    /// and `asan_findings`.
-    pub read_asan_reports: bool,
-    /// Read the gprof profile of the last run and report it as `profile`.
-    pub read_gprof_profile: bool,
+/// What this Runner has for the instrumentations.
+#[derive(Debug, Clone, Copy)]
+pub struct RunnerTools {
+    /// It builds the binary per job, so it can build it instrumented.
+    pub build_mode: bool,
+    /// It has a Valgrind image.
+    pub valgrind: bool,
+    /// It has a coverage (lcov) image.
+    pub coverage: bool,
 }
 
-impl InstrumentationPlan {
-    /// Only the timed runs: nothing beyond them is run or read.
-    const TIMED_RUNS: Self =
-        Self { run_valgrind: false, read_asan_reports: false, read_gprof_profile: false };
+/// What the reference Runner runs or reads after the timed runs, for one
+/// `instrumentation` value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstrumentationPlan {
+    /// Nothing: only the timed runs.
+    TimedRuns,
+    /// Run the binary under Valgrind memcheck and report `memory.leaks_bytes`.
+    Valgrind,
+    /// Read the `ASan` reports of the runs and report `memory.asan_errors`
+    /// and `asan_findings`.
+    AsanReports,
+    /// Read the gprof profile of the last run and report it as `profile`.
+    GprofProfile,
+    /// Collect the gcov data of the runs with lcov and report `coverage.*`.
+    Coverage,
 }
 
 /// The one place that maps `instrumentation` to what the reference Runner
-/// runs and reports (#54). Coverage, static analysis and `SonarQube` are not
+/// runs and reports (#54). Static analysis and `SonarQube` are not
 /// instrumentations of the measured binary; they run whenever their tool is
 /// configured, whatever the value.
 ///
@@ -644,41 +726,43 @@ impl InstrumentationPlan {
 /// | `valgrind` | a Valgrind image | timed runs, then one run under memcheck | `memory.leaks_bytes` |
 /// | `asan` | build mode (compiled with `-fsanitize=address`) | timed runs of the `ASan` binary | `memory.asan_errors`, `asan_findings` |
 /// | `gprof` | build mode (compiled with `-pg`) | timed runs of the profiled binary | `profile` (of the last run) |
+/// | `coverage` | build mode (compiled with `--coverage`) and a coverage image | timed runs of the gcov binary, then lcov | `coverage.line_pct` |
 ///
 /// # Errors
 ///
-/// Returns an error when this Runner cannot provide the value: `asan` or
-/// `gprof` without a build step (a pre-built binary cannot be instrumented
-/// here), `valgrind` without a Valgrind image. The job is then refused at
-/// submission with 400 `VALIDATION_ERROR`.
+/// Returns an error when this Runner cannot provide the value: `asan`,
+/// `gprof` or `coverage` without a build step (a pre-built binary cannot be
+/// instrumented here), `valgrind` without a Valgrind image, `coverage`
+/// without a coverage image. The job is then refused at submission with 400
+/// `VALIDATION_ERROR`.
 pub fn instrumentation_plan(
     instrumentation: &Instrumentation,
-    build_mode: bool,
-    valgrind_configured: bool,
+    tools: RunnerTools,
 ) -> Result<InstrumentationPlan> {
     match instrumentation {
-        Instrumentation::None => Ok(InstrumentationPlan::TIMED_RUNS),
-        Instrumentation::Valgrind if valgrind_configured => {
-            Ok(InstrumentationPlan { run_valgrind: true, ..InstrumentationPlan::TIMED_RUNS })
-        }
+        Instrumentation::None => Ok(InstrumentationPlan::TimedRuns),
+        Instrumentation::Valgrind if tools.valgrind => Ok(InstrumentationPlan::Valgrind),
         Instrumentation::Valgrind => anyhow::bail!(
             "instrumentation 'valgrind' is not available: this Runner has no Valgrind image \
              (tools.valgrind.image)"
         ),
-        Instrumentation::Asan if build_mode => {
-            Ok(InstrumentationPlan { read_asan_reports: true, ..InstrumentationPlan::TIMED_RUNS })
-        }
-        Instrumentation::Gprof if build_mode => {
-            Ok(InstrumentationPlan { read_gprof_profile: true, ..InstrumentationPlan::TIMED_RUNS })
-        }
-        Instrumentation::Asan | Instrumentation::Gprof => anyhow::bail!(
-            "instrumentation '{}' is not available: this Runner runs a pre-built binary and has \
-             no build step to compile it with that instrumentation",
-            serde_json::to_value(instrumentation)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string))
-                .unwrap_or_default()
+        Instrumentation::Coverage if tools.build_mode && !tools.coverage => anyhow::bail!(
+            "instrumentation 'coverage' is not available: this Runner has no coverage image \
+             (tools.coverage.image)"
         ),
+        Instrumentation::Asan if tools.build_mode => Ok(InstrumentationPlan::AsanReports),
+        Instrumentation::Gprof if tools.build_mode => Ok(InstrumentationPlan::GprofProfile),
+        Instrumentation::Coverage if tools.build_mode => Ok(InstrumentationPlan::Coverage),
+        Instrumentation::Asan | Instrumentation::Gprof | Instrumentation::Coverage => {
+            anyhow::bail!(
+                "instrumentation '{}' is not available: this Runner runs a pre-built binary and has \
+             no build step to compile it with that instrumentation",
+                serde_json::to_value(instrumentation)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default()
+            )
+        }
     }
 }
 
@@ -694,6 +778,8 @@ fn instrumentation_flags(instrumentation: &Instrumentation) -> &'static [&'stati
         }
         Instrumentation::Valgrind => &["-g", "-O1"],
         Instrumentation::Gprof => &["-pg", "-g", "-O2"],
+        // gcov counts per source line; optimisation would merge lines.
+        Instrumentation::Coverage => &["--coverage", "-g", "-O0"],
     }
 }
 
@@ -707,6 +793,23 @@ fn dedup_volumes(volumes: &mut Vec<(PathBuf, String)>) {
 mod tests {
     use super::*;
     use sqt_types::MeasurementMode;
+
+    /// Whether the job `err` ends is a timeout (`TIMEOUT`, status `timed_out`).
+    fn is_timeout(err: &anyhow::Error) -> bool {
+        super::super::job_error(err).code == sqt_types::JobErrorCode::Timeout
+    }
+
+    /// Verifies: SRS-REL-003
+    #[test]
+    fn a_tool_failing_after_a_clean_run_fails_the_job_and_after_a_failed_run_does_not() {
+        let broken = || -> Result<u64> { anyhow::bail!("no leak summary") };
+        let err = instrumentation_tool(true, "valgrind", broken()).unwrap_err();
+        let error = super::super::job_error(&err);
+        assert_eq!(error.code, sqt_types::JobErrorCode::ToolError);
+        assert_eq!(error.details.unwrap()["tool"], "valgrind");
+        assert!(instrumentation_tool(false, "valgrind", broken()).unwrap().is_none());
+        assert_eq!(instrumentation_tool(true, "valgrind", Ok(3)).unwrap(), Some(3));
+    }
 
     fn request(repetitions: u32, warmup: Option<u32>, mode: MeasurementMode) -> JobRequest {
         JobRequest {
@@ -780,7 +883,8 @@ mod tests {
             Ok(fake_run(20.0, ""))
         })
         .expect_err("five 20 ms runs cannot fit in 50 ms");
-        assert!(format!("{err:#}").contains("timeout"), "{err:#}");
+        assert!(is_timeout(&err), "a timeout, not a failure: {err:#}");
+        assert!(format!("{err:#}").contains("timeout of 0s exceeded"), "{err:#}");
         assert!(budgets.windows(2).all(|w| w[1] < w[0]), "each run gets what is left");
         assert!(budgets.len() < 6, "the job stops once the budget is spent");
     }
@@ -830,47 +934,58 @@ mod tests {
         })
         .expect_err("a run that cannot execute fails the job");
         assert!(format!("{err:#}").contains("measured run 2 of 3"), "{err:#}");
+        assert!(!is_timeout(&err), "a failure, not a timeout");
+    }
+
+    /// Verifies: SRS-PERF-004, SRS-INST-001
+    #[test]
+    fn a_run_stopped_by_the_deadline_is_a_timeout() {
+        let req = request(2, None, MeasurementMode::Latency);
+        let workspace = std::env::temp_dir();
+        let ctx =
+            JobContext { request: &req, workspace: &workspace, timeout: Duration::from_millis(30) };
+        let err = run_repeated(&ctx, Instant::now() + ctx.timeout, |budget| {
+            // As run_container does: the container is killed when its budget ends.
+            std::thread::sleep(budget);
+            anyhow::bail!("docker container 'sqt-1' timed out after {:.1}s", budget.as_secs_f64())
+        })
+        .expect_err("the first run outlasts the timeout");
+        assert!(is_timeout(&err), "{err:#}");
+        assert!(format!("{err:#}").contains("during measured run 1 of 2"), "{err:#}");
     }
 
     /// Verifies: SRS-FUNC-005, SRS-INST-001
     #[test]
     fn each_instrumentation_runs_and_reads_only_its_own_tool() {
-        let plan = |i, build, valgrind| instrumentation_plan(&i, build, valgrind).ok();
-        let timed = InstrumentationPlan::TIMED_RUNS;
-        let valgrind = Some(InstrumentationPlan { run_valgrind: true, ..timed });
+        use InstrumentationPlan as P;
+        let all = |build_mode| RunnerTools { build_mode, valgrind: true, coverage: true };
+        let plan = |i, tools| instrumentation_plan(&i, tools).ok();
         for build in [false, true] {
-            assert_eq!(
-                plan(Instrumentation::None, build, true),
-                Some(InstrumentationPlan::TIMED_RUNS),
-                "none, build {build}"
-            );
-            assert_eq!(plan(Instrumentation::Valgrind, build, true), valgrind, "build {build}");
+            assert_eq!(plan(Instrumentation::None, all(build)), Some(P::TimedRuns), "{build}");
+            assert_eq!(plan(Instrumentation::Valgrind, all(build)), Some(P::Valgrind), "{build}");
         }
-        assert_eq!(
-            plan(Instrumentation::Asan, true, true),
-            Some(InstrumentationPlan {
-                read_asan_reports: true,
-                ..InstrumentationPlan::TIMED_RUNS
-            })
-        );
-        assert_eq!(
-            plan(Instrumentation::Gprof, true, true),
-            Some(InstrumentationPlan {
-                read_gprof_profile: true,
-                ..InstrumentationPlan::TIMED_RUNS
-            })
-        );
+        assert_eq!(plan(Instrumentation::Asan, all(true)), Some(P::AsanReports));
+        assert_eq!(plan(Instrumentation::Gprof, all(true)), Some(P::GprofProfile));
+        assert_eq!(plan(Instrumentation::Coverage, all(true)), Some(P::Coverage));
     }
 
     /// Verifies: SRS-FUNC-005, SRS-INST-001
     #[test]
     fn instrumentation_this_runner_cannot_provide_is_refused() {
-        let err = |i, build, valgrind| {
-            format!("{:#}", instrumentation_plan(&i, build, valgrind).expect_err("refused"))
-        };
-        assert!(err(Instrumentation::Valgrind, true, false).contains("no Valgrind image"));
-        assert!(err(Instrumentation::Asan, false, true).contains("'asan'"));
-        assert!(err(Instrumentation::Gprof, false, true).contains("'gprof'"));
+        let all = RunnerTools { build_mode: true, valgrind: true, coverage: true };
+        let err = |i, tools| format!("{:#}", instrumentation_plan(&i, tools).expect_err("refused"));
+        let prebuilt = RunnerTools { build_mode: false, ..all };
+        assert!(
+            err(Instrumentation::Valgrind, RunnerTools { valgrind: false, ..all })
+                .contains("no Valgrind image")
+        );
+        assert!(err(Instrumentation::Asan, prebuilt).contains("'asan'"));
+        assert!(err(Instrumentation::Gprof, prebuilt).contains("'gprof'"));
+        assert!(err(Instrumentation::Coverage, prebuilt).contains("'coverage'"));
+        assert!(
+            err(Instrumentation::Coverage, RunnerTools { coverage: false, ..all })
+                .contains("no coverage image")
+        );
     }
 
     /// Verifies: SRS-FUNC-005, SRS-INST-001
