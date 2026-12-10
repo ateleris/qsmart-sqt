@@ -1458,23 +1458,30 @@ components:
           nullable: true
           description: |
             Total warnings from static analysers (cppcheck, clang-tidy, etc.).
-            Collected once per session; null if no static analyser is configured.
+            The analysis depends only on the binary and its source, not on the
+            job: a Runner may analyse each binary once and report the same
+            value in every job with that binary. Null if no static analyser
+            is configured or the analysis failed.
           example: 1
 
         static.critical_issues:
           type: integer
           nullable: true
           description: |
-            Count of CRITICAL-severity SonarQube issues.
-            Null if SonarQube is not configured or unreachable.
+            Count of CRITICAL-severity SonarQube issues. Like
+            `static.warnings`, measured once per binary and reported in every
+            job with that binary. Null if SonarQube is not configured or
+            unreachable.
           example: 0
 
         static.major_issues:
           type: integer
           nullable: true
           description: |
-            Count of MAJOR-severity SonarQube issues.
-            Null if SonarQube is not configured or unreachable.
+            Count of MAJOR-severity SonarQube issues. Like
+            `static.warnings`, measured once per binary and reported in every
+            job with that binary. Null if SonarQube is not configured or
+            unreachable.
           example: 3
 
         binary.size_kb:

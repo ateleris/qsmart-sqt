@@ -17,6 +17,7 @@ use crate::{
     config::{BinaryConfig, BuildConfig, ToolConfig},
     docker::{self, DockerRun, shell_quote},
     tools::{
+        analysis_cache::{self, AnalysisCache},
         asan, binary_size, coverage, gprof, output_capture, repetition, run_binary, sonarqube,
         static_analysis, valgrind,
     },
@@ -39,7 +40,16 @@ pub struct DockerExecutor {
     hardware: HardwareInfo,
     target_id: String,
     toolchain_versions: std::collections::HashMap<String, String>,
+    /// `static.warnings` per binary: analysed once, reused by every job (#105).
+    static_cache: AnalysisCache<i64>,
+    /// `SonarQube`'s `(critical, major)` counts per binary (#105).
+    sonar_cache: AnalysisCache<(i64, i64)>,
 }
+
+/// Bound on one static analysis run. The analysis runs once per binary and
+/// is not part of a job's execution, so it has its own bound instead of the
+/// job's `timeout_secs` (#105).
+const STATIC_ANALYSIS_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// Per-job state produced by `prepare` and consumed by the `run`/`teardown`
 /// phases. Exposed as `<DockerExecutor as LifecycleBackend>::Prepared`.
@@ -80,7 +90,23 @@ impl DockerExecutor {
         target_id: String,
         toolchain_versions: std::collections::HashMap<String, String>,
     ) -> Self {
-        Self { binary_config, build_config, tool_config, hardware, target_id, toolchain_versions }
+        Self {
+            binary_config,
+            build_config,
+            tool_config,
+            hardware,
+            target_id,
+            toolchain_versions,
+            static_cache: AnalysisCache::default(),
+            sonar_cache: AnalysisCache::default(),
+        }
+    }
+
+    /// The file whose directory static analysis checks, and whose content
+    /// keys the per-binary analyses: the main program's source in build mode,
+    /// else the pre-built binary (its directory holds the sources).
+    fn analysed_file(&self) -> &str {
+        self.build_config.as_ref().map_or(&self.binary_config.path, |b| &b.source)
     }
 
     /// Compile the main program source against the ML-L engine shared library.
@@ -374,6 +400,16 @@ impl LifecycleBackend for DockerExecutor {
             }
         };
 
+        // --- Per-binary analyses: once per binary, then reused (#105) -------
+        let analysed_file = self.analysed_file();
+        let analysis_key = match analysis_cache::file_key(Path::new(analysed_file)) {
+            Ok(key) => Some(key),
+            Err(e) => {
+                tracing::warn!("cannot key the per-binary analyses, running them uncached: {e:#}");
+                None
+            }
+        };
+
         // --- Optional: SonarQube ---------------------------------------------
         let sonar_issues =
             if let (Some(url), Some(token)) = (&config.sonar_url, &config.sonar_token) {
@@ -382,8 +418,10 @@ impl LifecycleBackend for DockerExecutor {
                     .and_then(|n| n.to_str())
                     .unwrap_or(&binary_config.path);
 
-                tracing::info!(url = %url, project_key = %project_key, "querying sonarqube");
-                match sonarqube::collect(url, token, project_key) {
+                match self.sonar_cache.get_or_run(analysis_key.as_deref(), || {
+                    tracing::info!(url = %url, project_key = %project_key, "querying sonarqube");
+                    sonarqube::collect(url, token, project_key)
+                }) {
                     Ok((critical, major)) => {
                         tracing::info!(critical, major, "sonarqube complete");
                         Some((critical, major))
@@ -399,13 +437,10 @@ impl LifecycleBackend for DockerExecutor {
 
         // --- Optional: static analysis ---------------------------------------
         let static_warnings = if let Some(ref image) = config.static_image {
-            tracing::info!(image = %image, "running static analysis");
-            match static_analysis::collect(
-                image,
-                &binary_config.path,
-                workspace,
-                time_left(deadline),
-            ) {
+            match self.static_cache.get_or_run(analysis_key.as_deref(), || {
+                tracing::info!(image = %image, file = %analysed_file, "running static analysis");
+                static_analysis::collect(image, analysed_file, workspace, STATIC_ANALYSIS_TIMEOUT)
+            }) {
                 Ok(warnings) => {
                     tracing::info!(warnings, "static_analysis complete");
                     Some(warnings)

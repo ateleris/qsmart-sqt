@@ -1073,6 +1073,14 @@ without a Valgrind image; `asan` or `gprof` without a build step) is refused at
 submission with 400 `VALIDATION_ERROR`. Coverage, static analysis and SonarQube
 run whenever they are configured, whatever the value.
 
+Static analysis and SonarQube depend only on the binary and its source, so the
+reference Runner runs them once per binary and reuses the result in every later
+job (`tools::analysis_cache`). The key is the SHA-256 of the main program's
+source in build mode, or of the pre-built binary otherwise; an edited source or
+a rebuilt binary is analysed again, and a failed analysis is retried by the next
+job. Static analysis checks the directory of that file and has its own bound
+(10 min), not the job's `timeout_secs`.
+
 For `asan` the reference Runner compiles with `-fsanitize-recover=address
 -static-libasan` (the run image needs no libasan) and runs with
 `ASAN_OPTIONS=halt_on_error=0:log_path=<workspace>/asan`, so a run continues
