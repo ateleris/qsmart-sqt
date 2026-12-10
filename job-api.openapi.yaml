@@ -781,15 +781,27 @@ components:
         - `none`: No instrumentation. Lowest overhead; used for accuracy and
           throughput/latency benchmarks.
         - `asan`: AddressSanitizer. Detects memory errors (buffer overflows,
-          use-after-free). Disables `memory.leaks_bytes` (incompatible with
-          Valgrind).
+          use-after-free). `memory.leaks_bytes` is null (Valgrind is not run).
         - `valgrind`: Valgrind memcheck. Reports `memory.leaks_bytes`. Higher
           overhead than ASan; more complete leak analysis.
         - `gprof`: GNU profiler. Generates a flat call-graph profile; does not
           affect memory metrics.
 
-        When instrumentation is active, timing and throughput metrics reflect
-        instrumented (slower) execution and should not be compared to
+        `memory.leaks_bytes` is reported only for `valgrind`; for every other
+        value it is null, because no leak measurement was made.
+
+        Coverage and static analysis are not instrumentations in this sense:
+        a Runner reports them when it has the tool, whatever the value.
+
+        A Runner that cannot provide the requested value (for example, no
+        Valgrind available, or `asan` / `gprof` for a pre-built binary it
+        cannot rebuild) refuses the job at submission with 400
+        `VALIDATION_ERROR`. It does not run the job without the
+        instrumentation. A Runner knows its tools from its own configuration,
+        so it can decide this before queueing the job.
+
+        When instrumentation is active, timing and throughput metrics may
+        reflect instrumented (slower) execution and should not be compared to
         un-instrumented baselines.
       enum:
         - none
@@ -1272,9 +1284,9 @@ components:
           type: integer
           nullable: true
           description: |
-            Total bytes leaked according to Valgrind memcheck or ASan.
+            Total bytes leaked according to Valgrind memcheck.
             0 = no leaks detected.
-            Null if `instrumentation` is `none` or `gprof`.
+            Reported only when `instrumentation` is `valgrind`; null otherwise.
           example: 0
 
         cpu.avg_normalized_pct:

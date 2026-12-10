@@ -203,6 +203,15 @@ impl LifecycleBackend for DockerExecutor {
         }
     }
 
+    fn check_request(&self, request: &JobRequest) -> Result<()> {
+        instrumentation_plan(
+            &request.instrumentation,
+            self.build_config.is_some(),
+            self.tool_config.valgrind_image.is_some(),
+        )
+        .map(|_| ())
+    }
+
     /// Phase 1: resolve the binary to run (compile in build mode, else use the
     /// pre-built one) and the input path for this job.
     fn prepare(&self, ctx: &JobContext) -> Result<Self::Prepared> {
@@ -267,8 +276,15 @@ impl LifecycleBackend for DockerExecutor {
             "run_binary complete"
         );
 
-        // --- Optional: valgrind ----------------------------------------------
-        let leaks_bytes = if let Some(ref image) = config.valgrind_image {
+        // --- Valgrind, only when the job asks for it -------------------------
+        let plan = instrumentation_plan(
+            &ctx.request.instrumentation,
+            self.build_config.is_some(),
+            config.valgrind_image.is_some(),
+        )?;
+        let leaks_bytes = if plan.run_valgrind
+            && let Some(ref image) = config.valgrind_image
+        {
             tracing::info!(image = %image, "running valgrind");
             match valgrind::collect(image, binary_config, workspace, time_left(deadline)) {
                 Ok(leaks) => {
@@ -548,6 +564,59 @@ fn normalize_cpu_pct(raw_pct: Option<f64>, cpus: u32) -> Option<f64> {
     })
 }
 
+/// What the reference Runner does for one `instrumentation` value.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InstrumentationPlan {
+    /// Run the binary under Valgrind memcheck and report `memory.leaks_bytes`.
+    pub run_valgrind: bool,
+}
+
+/// The one place that maps `instrumentation` to what the reference Runner
+/// runs and reports (#54). Coverage, static analysis and `SonarQube` are not
+/// instrumentations of the measured binary; they run whenever their tool is
+/// configured, whatever the value.
+///
+/// | Value | Needs | Runs | `memory.leaks_bytes` |
+/// |---|---|---|---|
+/// | `none` | - | timed runs of the binary as built with `-O2` | null |
+/// | `valgrind` | a Valgrind image | timed runs, then one run under memcheck | memcheck's figure |
+/// | `asan` | build mode (compiled with `-fsanitize=address`) | timed runs of the `ASan` binary | null |
+/// | `gprof` | build mode (compiled with `-pg`) | timed runs of the profiled binary | null |
+///
+/// # Errors
+///
+/// Returns an error when this Runner cannot provide the value: `asan` or
+/// `gprof` without a build step (a pre-built binary cannot be instrumented
+/// here), `valgrind` without a Valgrind image. The job is then refused at
+/// submission with 400 `VALIDATION_ERROR`.
+pub fn instrumentation_plan(
+    instrumentation: &Instrumentation,
+    build_mode: bool,
+    valgrind_configured: bool,
+) -> Result<InstrumentationPlan> {
+    match instrumentation {
+        Instrumentation::None => Ok(InstrumentationPlan { run_valgrind: false }),
+        Instrumentation::Valgrind if valgrind_configured => {
+            Ok(InstrumentationPlan { run_valgrind: true })
+        }
+        Instrumentation::Valgrind => anyhow::bail!(
+            "instrumentation 'valgrind' is not available: this Runner has no Valgrind image \
+             (tools.valgrind.image)"
+        ),
+        Instrumentation::Asan | Instrumentation::Gprof if build_mode => {
+            Ok(InstrumentationPlan { run_valgrind: false })
+        }
+        Instrumentation::Asan | Instrumentation::Gprof => anyhow::bail!(
+            "instrumentation '{}' is not available: this Runner runs a pre-built binary and has \
+             no build step to compile it with that instrumentation",
+            serde_json::to_value(instrumentation)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default()
+        ),
+    }
+}
+
 /// Return compiler flags for the requested instrumentation mode.
 fn instrumentation_flags(instrumentation: &Instrumentation) -> &'static [&'static str] {
     match instrumentation {
@@ -691,6 +760,35 @@ mod tests {
         })
         .expect_err("a run that cannot execute fails the job");
         assert!(format!("{err:#}").contains("measured run 2 of 3"), "{err:#}");
+    }
+
+    /// Verifies: SRS-FUNC-005, SRS-INST-001
+    #[test]
+    fn valgrind_runs_only_when_the_job_asks_for_it() {
+        let plan = |i, build, valgrind| instrumentation_plan(&i, build, valgrind).ok();
+        let valgrind = Some(InstrumentationPlan { run_valgrind: true });
+        let no_valgrind = Some(InstrumentationPlan { run_valgrind: false });
+        for build in [false, true] {
+            assert_eq!(
+                plan(Instrumentation::None, build, true),
+                no_valgrind,
+                "none, build {build}"
+            );
+            assert_eq!(plan(Instrumentation::Valgrind, build, true), valgrind, "build {build}");
+        }
+        assert_eq!(plan(Instrumentation::Asan, true, true), no_valgrind);
+        assert_eq!(plan(Instrumentation::Gprof, true, true), no_valgrind);
+    }
+
+    /// Verifies: SRS-FUNC-005, SRS-INST-001
+    #[test]
+    fn instrumentation_this_runner_cannot_provide_is_refused() {
+        let err = |i, build, valgrind| {
+            format!("{:#}", instrumentation_plan(&i, build, valgrind).expect_err("refused"))
+        };
+        assert!(err(Instrumentation::Valgrind, true, false).contains("no Valgrind image"));
+        assert!(err(Instrumentation::Asan, false, true).contains("'asan'"));
+        assert!(err(Instrumentation::Gprof, false, true).contains("'gprof'"));
     }
 
     /// Verifies: SRS-FUNC-005, SRS-INST-001

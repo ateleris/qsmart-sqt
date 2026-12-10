@@ -428,7 +428,7 @@ docker:
     run:
       image: sqt-run:latest           # required for run jobs; image used to execute the binary
     valgrind:
-      image: sqt-valgrind:latest      # optional; enables memory.leaks_bytes
+      image: sqt-valgrind:latest      # optional; enables instrumentation: valgrind (memory.leaks_bytes)
     coverage:
       image: sqt-coverage:latest      # optional; enables coverage.line_pct
     sonarqube:
@@ -1059,12 +1059,18 @@ Each job runs in one of two modes, set by the `mode` field. The workload type is
 | Value | Tool | Effect |
 |---|---|---|
 | `none` (default) | - | No overhead; use for benchmarks and accuracy runs |
-| `asan` | AddressSanitizer | Memory error detection (buffer overflows, UAF) |
-| `valgrind` | Valgrind memcheck | Leak detection; populates `memory.leaks_bytes` |
-| `gprof` | GNU profiler | Call-graph profiling; does not affect memory metrics |
+| `asan` | AddressSanitizer | Memory error detection (buffer overflows, UAF); build mode only |
+| `valgrind` | Valgrind memcheck | Leak detection; the only value that populates `memory.leaks_bytes` |
+| `gprof` | GNU profiler | Call-graph profiling; build mode only; does not affect memory metrics |
 
-Only one instrumentation option may be active per job. Timing metrics reflect
+Only one instrumentation option may be active per job. Timing metrics may reflect
 instrumented execution when active and should not be compared to bare baselines.
+
+The reference Runner maps each value to its tools in one place,
+`executor::docker::instrumentation_plan`. A value it cannot provide (`valgrind`
+without a Valgrind image; `asan` or `gprof` without a build step) is refused at
+submission with 400 `VALIDATION_ERROR`. Coverage, static analysis and SonarQube
+run whenever they are configured, whatever the value.
 
 ### 5.5 API Endpoints
 

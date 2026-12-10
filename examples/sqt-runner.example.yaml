@@ -37,7 +37,7 @@ docker:
   tools:
     run:                             # required for run jobs; Docker image to execute the binary
       image: ubuntu:latest
-    # valgrind:                      # optional; enables memory.leaks_bytes metric
+    # valgrind:                      # optional; enables instrumentation: valgrind (memory.leaks_bytes)
     #   image: sqt-valgrind:latest
     # coverage:                      # optional; enables coverage.line_pct metric
     #   image: sqt-coverage:latest

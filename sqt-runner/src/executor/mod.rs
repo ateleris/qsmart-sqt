@@ -73,7 +73,8 @@ pub struct BackendDescriptor {
 ///
 /// 2. **Execute** - the binary (pre-built or freshly compiled) is invoked and
 ///    metrics are collected through the configured tool chain (Valgrind,
-///    lcov, cppcheck, `SonarQube`, ...).
+///    lcov, cppcheck, `SonarQube`, ...). Valgrind runs only for
+///    `instrumentation: valgrind`; see [`docker::instrumentation_plan`].
 ///
 /// The trait is intentionally backend-agnostic: the HTTP/queue/store layer
 /// only ever calls these methods, so a non-Docker backend (e.g. an on-target
@@ -89,6 +90,12 @@ pub trait ExecutionBackend: Send + Sync {
     /// Docker backend: the daemon is up, configured images exist, the binary
     /// is executable inside the run image). Returning `Err` aborts startup.
     fn preflight(&self) -> Result<()>;
+
+    /// Check at submission that this backend can run the job as requested,
+    /// e.g. that it can provide the requested `instrumentation`. An error is
+    /// returned to the client as 400 `VALIDATION_ERROR` and the job is not
+    /// queued, so a run never silently lacks a requested measurement (#54).
+    fn check_request(&self, request: &JobRequest) -> Result<()>;
 
     /// Run a single job and return the collected metrics plus captured output.
     ///
@@ -168,6 +175,12 @@ pub trait LifecycleBackend: Send + Sync {
     /// See [`ExecutionBackend::describe`].
     fn describe(&self) -> BackendDescriptor;
 
+    /// See [`ExecutionBackend::check_request`]. Defaults to accepting every
+    /// request; a backend that cannot provide every instrumentation overrides it.
+    fn check_request(&self, _request: &JobRequest) -> Result<()> {
+        Ok(())
+    }
+
     /// Phase 1: provision artifacts for the job (compile, flash, stage input).
     fn prepare(&self, ctx: &JobContext) -> Result<Self::Prepared>;
 
@@ -199,6 +212,10 @@ impl<T: LifecycleBackend> ExecutionBackend for T {
 
     fn describe(&self) -> BackendDescriptor {
         LifecycleBackend::describe(self)
+    }
+
+    fn check_request(&self, request: &JobRequest) -> Result<()> {
+        LifecycleBackend::check_request(self, request)
     }
 
     fn remove_workspace(&self, workspace: &Path) -> Result<()> {
