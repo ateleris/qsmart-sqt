@@ -75,6 +75,7 @@ async fn spawn(mock: Arc<Mock>) -> String {
                     target_id: "test-x86".into(),
                     os: "linux".into(),
                     toolchain_versions: HashMap::new(),
+                    max_concurrent_jobs: None,
                 })
             }),
         )

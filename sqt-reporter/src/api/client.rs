@@ -869,6 +869,7 @@ mod tests {
             target_id: "test-target".to_owned(),
             os: "linux".to_owned(),
             toolchain_versions: std::collections::HashMap::new(),
+            max_concurrent_jobs: None,
         }
     }
 

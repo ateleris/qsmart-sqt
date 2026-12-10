@@ -21,9 +21,13 @@ info:
     - **What instrumentation** to attach (`instrumentation`: none / asan / valgrind / gprof)
     - **Which measurement mode** to use (`mode`: latency or throughput)
 
-    The Runner executes one job at a time. Submitted jobs queue up; the client
-    receives a `job_id` and `queue_position` immediately and polls until the job
-    completes. The server returns everything it can measure in a fixed schema;
+    A Runner may execute jobs one at a time or several at the same time; the
+    client must not assume either. A Runner may declare how many it executes
+    at the same time in `max_concurrent_jobs` of `GET /api/v1/version`. Jobs
+    beyond that queue in submission order; the client receives a `job_id` and
+    `queue_position` immediately and polls until the job completes. The
+    reference Runner executes one job at a time, so that the measurements of
+    one job are not disturbed by another. The server returns everything it can measure in a fixed schema;
     fields that are unavailable are `null`. The SQT Reporter treats a null metric
     as a failed constraint when a spec references it.
 
@@ -38,17 +42,52 @@ info:
     | `regression` | Tabular / feature vectors | Scalar predictions |
     | `time_series_forecasting` | Time series sequences | Forecast sequences |
 
-    Large outputs (e.g. segmentation masks) are handled specially: only one
-    sample run output is transferred. For all other workloads, all run outputs
-    are transferred so that SQT Reporter can compute accuracy metrics
-    (accuracy, IoU, F1, L2, etc.) client-side.
+    For every workload, including segmentation, the Runner executes all
+    repetitions but transfers the output batch once: one result per input
+    item (see `JobOutput`). SQT Reporter computes the accuracy metrics
+    (accuracy, precision, recall, F1, IoU) client-side from it.
 
     ## Measurement Modes
 
     - **`latency`** (default): each inference is timed individually.
-      The response includes p50 / p95 / p99 latency percentiles.
+      The response includes p50 / p95 / p99 latency percentiles when enough
+      repetitions were run (p50 needs at least 2, p95 at least 20, p99 at
+      least 100; otherwise the percentile is null).
     - **`throughput`**: the backend batches repetitions to maximise pipeline
       utilisation. The response includes throughput in items per second.
+
+    ## Transport and Security
+
+    - **TLS.** The contract is carried over TLS (HTTPS) (SRS-IF-010, ADD
+      EI-1). The client verifies the Runner's server certificate, against the
+      system trust store or a CA certificate configured for the Runner.
+    - **Loopback exception.** Plain HTTP is permitted only to a Runner on the
+      local host (`localhost` or a loopback address). The client does not
+      send the bearer token over plain HTTP to any other host.
+    - **Authentication.** Every contract operation requires the bearer token
+      (`Authorization: Bearer <token>`, SRS-IF-006). The token is opaque. The
+      only operation without it is `GET /api/v1/health`, a monitoring
+      endpoint that returns no qualification data.
+    - **No mutual TLS.** The client authenticates with the bearer token, not
+      with a client certificate.
+
+    ## Session Sequence
+
+    A qualification run (a "session") calls the contract operations in this
+    order. The sequence is an obligation on the **client**:
+
+    1. `GET /api/v1/version`: **first, required.** The client checks
+       `api_version` against the major versions it supports and stops on a
+       mismatch, before any other operation (SRS-IF-008).
+    2. `GET /api/v1/docs`: required before the first job submission. It
+       establishes the requirement baseline (SRS-FUNC-018).
+    3. `POST /api/v1/jobs` and `GET /api/v1/jobs/{job_id}`: any number of
+       times.
+
+    HTTP carries no session state, so a Runner does not enforce the sequence:
+    it answers every authenticated request on its own and does not refuse a
+    job because no version enquiry came first. `GET /api/v1/health` is outside
+    the sequence; it is for monitoring, not part of a session.
 
     ## Polling Pattern
 
@@ -68,13 +107,23 @@ info:
     regardless of whether the target is a CPU, GPU, or FPGA. The `hardware`
     descriptor in the response provides the raw core count and hardware type
     for users who want to reconstruct per-core figures.
-  version: "1.0.0"
+  # `api_version` in VersionResponse is the major.minor part of this version;
+  # the patch part marks documentation-only changes.
+  version: "1.1.0"
   contact:
     name: Ateleris
 
 servers:
-  - url: http://localhost:8080
-    description: Local development / default
+  - url: https://{host}:{port}
+    description: >
+      Example only. The address of a Runner is deployment-specific and not
+      part of the contract. The contract is carried over TLS (SRS-IF-010);
+      plain HTTP is permitted only to a Runner on the local host (loopback).
+    variables:
+      host:
+        default: localhost
+      port:
+        default: "3000"
 
 security:
   - bearerAuth: []
@@ -129,6 +178,12 @@ paths:
         This endpoint does **not** require a Bearer token. Monitoring probes
         must be able to reach it without qualification credentials. Restrict
         access at the network layer if needed.
+
+        `/health` is a monitoring endpoint, not a contract operation in the
+        sense of SRS-IF-001 / SRS-IF-006: SQT Reporter does not call it during
+        a qualification run, and it returns no qualification data (no job,
+        metric, requirement or document content). The bearer token is
+        therefore not required here, while it is on every contract operation.
       tags: [Health]
       security: []
       responses:
@@ -193,10 +248,10 @@ paths:
       operationId: getVersion
       summary: Get Runner version and API compatibility info
       description: |
-        Called by SQT Reporter before any job submission to verify the Runner's
-        API version is within the set declared by the Reporter binary
-        (SRS-IF-008). An incompatible version causes an immediate non-zero exit
-        before any job is submitted.
+        The first call of every session (see "Session Sequence"). SQT Reporter
+        verifies that the Runner's API version is within the set declared by
+        the Reporter binary (SRS-IF-008). An incompatible version causes an
+        immediate non-zero exit before any other operation.
 
         The fields `runner_version`, `target_id`, `os`, and
         `toolchain_versions` are stamped into every qualification report for
@@ -210,14 +265,15 @@ paths:
               schema:
                 $ref: "#/components/schemas/VersionResponse"
               example:
-                api_version: "1.0"
+                api_version: "1.1"
                 runner_version: "1.2.3"
                 target_id: "x86_64-linux"
-                os: "Ubuntu 22.04"
+                os: "linux"
                 toolchain_versions:
                   gcc: "12.3.0"
                   valgrind: "3.21.0"
                   lcov: "1.16"
+                max_concurrent_jobs: 1
         "401":
           $ref: "#/components/responses/Unauthorized"
         "500":
@@ -285,7 +341,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/JobAccepted"
               example:
-                job_id: "job-abc123"
+                job_id: "3f2b8c1e-7d4a-4e91-9b6f-2a5c8d0e1f47"
                 status: "accepted"
                 queue_position: 1
                 created_at: "2026-03-06T10:00:00Z"
@@ -329,7 +385,7 @@ paths:
                 image_classification_complete:
                   summary: Image classification job - complete
                   value:
-                    job_id: "job-abc123"
+                    job_id: "3f2b8c1e-7d4a-4e91-9b6f-2a5c8d0e1f47"
                     use_case: "image_classification"
                     mode: "latency"
                     repetitions: 10
@@ -431,75 +487,48 @@ paths:
       summary: Get requirements documents in StrictDoc format
       description: |
         Returns the requirements documents managed by the server, in StrictDoc
-        text format. This is the first call SQT Reporter makes in every
-        qualification session. The returned documents serve as the **canonical
-        requirement baseline** - the complete set of requirements the server
-        is responsible for, and against which the qualification report is
-        measured.
+        text format, and their supporting attachments. SQT Reporter calls it
+        right after `GET /api/v1/version` and before the first job submission
+        (see "Session Sequence"). The returned documents are the **canonical
+        requirement baseline**: the complete set of requirements the server is
+        responsible for, and against which the qualification report is
+        measured (SRS-FUNC-018).
 
-        ## Session start flow
+        ## What a Runner provides
 
-        1. Fetch `GET /api/v1/docs`.
-        2. Parse each `.sdoc` document; extract every `[REQUIREMENT]` block.
-        3. Split requirements by `VERIFICATION` field:
+        - `documents`: one entry per StrictDoc (`.sdoc`) document, with the
+          full raw StrictDoc text in `content` (UTF-8). May be empty.
+        - `attachments`: one entry per other file (PDFs, spreadsheets, ...),
+          base64-encoded in `data`, with its MIME type. May be empty.
 
-        | Verification method(s) | SQT treatment |
+        The reference Runner scans its configured docs directory: `.sdoc`
+        files go into `documents`, everything else into `attachments`.
+
+        ## What the client reads
+
+        SQT Reporter parses every `[REQUIREMENT]` and `[COMPOSITE_REQUIREMENT]`
+        block of `documents` and reads these fields:
+
+        | Field | Use |
         |---|---|
-        | Does **not** include `Test` (e.g. `Inspection`, `Review`, `Analysis`) | Mark **compliant** - server's authority accepted; no job submitted |
-        | Includes `Test` **and** a matching `.test.yaml` spec exists | Evaluate via qualification jobs; pass/fail from metric constraints |
-        | Includes `Test` but **no** matching `.test.yaml` spec exists | Flag as **UNCOVERED** - qualification gap reported |
+        | `UID` | Requirement identifier; a block without one is ignored |
+        | `TITLE`, `STATUS` | Recorded in the report |
+        | `VERIFICATION_METHOD` (or, in older documents, `VERIFICATION`) | Comma-separated verification methods, e.g. `Test` or `Review_of_Design, Inspection`. If a block has both fields, `VERIFICATION_METHOD` is used. |
 
-        An `UNCOVERED` requirement is treated as a failed qualification: the
-        report records it with status `uncovered` and the session exits with a
-        non-zero code. This ensures that adding a testable requirement to the
-        server's `.sdoc` files without a corresponding SQT spec is immediately
-        visible rather than silently ignored.
+        A requirement whose methods include `Test` is verified by
+        qualification jobs and must be covered by a test specification on the
+        client side; if none covers it, the run fails. A requirement with
+        only other methods is recorded as compliant on the server's authority;
+        no job is submitted for it. A requirement without a verification
+        method is reported as unclassified.
 
-        ## Test specifications (`.test.yaml`)
+        Attachments are not parsed; SQT Reporter writes them verbatim into the
+        Qualification Data Package.
 
-        For every `VERIFICATION: Test` requirement, SQT Reporter expects a
-        sidecar file that encodes the testable constraints in machine-readable
-        form. Example for `REQ-ML-L-003` ("inference in < 100 ms"):
-
-        ```yaml
-        requirement_uid: REQ-ML-L-003
-        constraints:
-          - metric: time.avg_ms
-            op: lte
-            value: 100
-          - metric: memory.peak_rss_kb
-            op: lte
-            value: 2048
-          - metric: return_code
-            op: eq
-            value: 0
-        ```
-
-        The `metric` names correspond directly to keys in the
-        `JobStatusResponse.metrics` object returned by `GET /api/v1/jobs/{id}`.
-        SQT Reporter submits a qualification job, waits for completion, then evaluates
-        each constraint against the returned metric value.
-
-        ## Non-testable requirements
-
-        Requirements whose `VERIFICATION` field contains only non-`Test`
-        methods (e.g. `Inspection, Review`) are marked compliant on the
-        server's authority. The qualification report records them with
-        `evidence_source: server_declaration` and lists the declared
-        verification methods. No job is submitted for these.
-
-        ## Response format
-
-        The response contains two arrays:
-
-        - `documents`: one entry per `.sdoc` file. Each carries the full raw
-          StrictDoc text; SQT Reporter parses it client-side. May be empty.
-        - `attachments`: one entry per non-StrictDoc file (PDFs, spreadsheets,
-          etc.). Contents are base64-encoded. SQT Reporter writes these verbatim
-          into the QDP without parsing. May be empty.
-
-        The server scans its configured docs directory: `.sdoc` files go into
-        `documents`; everything else goes into `attachments`.
+        How SQT Reporter maps requirements to test specifications, and the
+        format of those specifications, is client configuration, not part of
+        this contract: a Runner never sees them. They are described in the
+        SQT Software User Manual (SUM).
       tags: [Docs]
       responses:
         "200":
@@ -522,14 +551,14 @@ paths:
                       STATUS: Active
                       TITLE: Inference latency requirement
                       STATEMENT: The ML-L shall execute inference in less than 100ms on GR740 @ 250MHz.
-                      VERIFICATION: Test
+                      VERIFICATION_METHOD: Test
 
                       [REQUIREMENT]
                       UID: REQ-ML-L-NFR-001
                       STATUS: Active
                       TITLE: ECSS compliance
                       STATEMENT: The ML-L shall be developed and qualified according to ECSS-E-ST-40C and ECSS-Q-ST-80C.
-                      VERIFICATION: Inspection, Review
+                      VERIFICATION_METHOD: Review_of_Design, Inspection
                 attachments:
                   - filename: "validation-test-results.pdf"
                     content_type: "application/pdf"
@@ -549,9 +578,12 @@ components:
     bearerAuth:
       type: http
       scheme: bearer
-      bearerFormat: JWT
       description: |
-        Bearer token for the job API server. Pass via the `Authorization: Bearer <token>` header.
+        Bearer token for the job API server. Pass via the
+        `Authorization: Bearer <token>` header. The token is opaque: the
+        client sends it as configured and does not interpret it. It is
+        required on every contract operation; `/api/v1/health` is the only
+        operation without it.
 
   parameters:
     JobId:
@@ -561,7 +593,7 @@ components:
       description: Unique job identifier as returned by POST /api/v1/jobs.
       schema:
         type: string
-        example: "job-abc123"
+        example: "3f2b8c1e-7d4a-4e91-9b6f-2a5c8d0e1f47"
 
 
   responses:
@@ -617,7 +649,7 @@ components:
           example:
             error:
               code: "NOT_FOUND"
-              message: "Job not found: job-abc123"
+              message: "Job not found: 3f2b8c1e-7d4a-4e91-9b6f-2a5c8d0e1f47"
               timestamp: "2026-03-06T10:00:00Z"
 
     InternalError:
@@ -718,20 +750,46 @@ components:
         api_version:
           type: string
           description: |
-            API major.minor version string. SQT Reporter checks this against its
-            declared supported version set; mismatches cause immediate exit.
-          example: "1.0"
+            Contract version as `major.minor`: the major and minor parts of
+            this document's `info.version`. The patch part of `info.version`
+            marks changes to the documentation only (wording, examples) and is
+            not reported.
+
+            SQT Reporter checks the major part against the major versions it
+            supports and exits before submitting any job on a mismatch
+            (SRS-IF-008).
+
+            Compatibility rule (SRS-DATA-001, SRS-IF-008): within one major
+            version, changes are additive only: new operations, new optional
+            request fields, new optional response fields. Removing or renaming
+            a field, changing its type or meaning, or making a request field
+            required needs a new major version. Response objects are closed:
+            the client rejects a response with a field it does not know
+            (SRS-IF-007). A new optional response field is therefore
+            introduced together with a client release that knows it.
+          example: "1.1"
         runner_version:
           type: string
           description: Crate version of the Runner binary (from `CARGO_PKG_VERSION`).
           example: "1.2.3"
         target_id:
           type: string
-          description: Hardware target identifier configured in the Runner.
+          description: |
+            Identifier of the target hardware the binary under test runs on,
+            as configured in the Runner. This is the target hardware
+            identifier recorded in the report (SRS-DATA-003).
+            `hardware.model` in each job response is a human-readable name of
+            the same hardware, not a second identifier.
           example: "x86_64-linux"
         os:
           type: string
-          description: Operating system name on the Runner host.
+          description: |
+            Operating system (or runtime) of the target the binary under test
+            runs on. This is the target OS identifier recorded in the report
+            (SRS-DATA-003). For a Runner that executes the binary on its own
+            host, as the reference Runner does, this is the host OS. For a
+            Runner that drives separate target hardware, it is the target's OS
+            (e.g. `RTEMS 6`), not the OS of the machine the Runner runs on.
           example: "linux"
         toolchain_versions:
           type: object
@@ -745,6 +803,17 @@ components:
             gcc: "12.3.0"
             valgrind: "3.21.0"
             lcov: "1.16"
+        max_concurrent_jobs:
+          type: integer
+          minimum: 1
+          description: |
+            Optional. How many jobs this Runner executes at the same time;
+            further jobs queue in submission order. SQT Reporter keeps no more
+            jobs in flight than this (and no more than its own configured
+            bound, SRS-PERF-002), so that jobs do not wait in the Runner's
+            queue. Absent: the Runner makes no statement, and the client uses
+            its configured bound. The reference Runner declares `1`.
+          example: 1
 
     # -------------------------------------------------------------------------
     # Enumerations
@@ -886,9 +955,8 @@ components:
           minItems: 1
           description: |
             List of images to run inference on, base64-encoded. Each image
-            is one inference call. For `pixel_segmentation`, the response
-            returns only one sample mask - all images are still executed
-            for consistency checking and metric collection.
+            is one inference call. The response carries one result per
+            image, for `pixel_segmentation` too (see `JobOutput`).
 
             For large batches (hundreds or thousands of images), the request
             body will be correspondingly large. Ensure the server's HTTP
@@ -1046,7 +1114,7 @@ components:
         job_id:
           type: string
           description: Unique job identifier for subsequent polling.
-          example: "job-abc123"
+          example: "3f2b8c1e-7d4a-4e91-9b6f-2a5c8d0e1f47"
         status:
           type: string
           enum: [accepted]
@@ -1056,8 +1124,9 @@ components:
           minimum: 1
           description: |
             Position in the execution queue. `1` means the job will execute
-            next (or is already executing if status transitions to `running`
-            before the client polls). Higher values mean more jobs are ahead.
+            next, as soon as an execution slot is free, or is already
+            executing (on a Runner with a free slot, a job starts right away
+            and its position is `1`). Higher values mean more jobs are ahead.
           example: 1
         created_at:
           type: string
@@ -1070,7 +1139,7 @@ components:
       properties:
         job_id:
           type: string
-          example: "job-abc123"
+          example: "3f2b8c1e-7d4a-4e91-9b6f-2a5c8d0e1f47"
         use_case:
           $ref: "#/components/schemas/WorkloadType"
         mode:
@@ -1146,7 +1215,11 @@ components:
         type:
           type: string
           enum: [cpu, gpu, fpga, npu, other]
-          description: Primary compute element type.
+          description: |
+            Type of the compute element that executes the inference. On a
+            target with an accelerator, the host processor is described in
+            `model` and the accelerator in `accelerator_model`. `other`
+            covers element kinds not in the list; `model` then names it.
           example: "cpu"
         model:
           type: string
@@ -1186,7 +1259,9 @@ components:
           description: |
             Operating system or runtime environment on the target.
             Examples: `"RTEMS 6"`, `"Linux 6.8"`, `"baremetal"`, `"FreeRTOS 11"`.
-            Null if not determinable.
+            Null if not determinable. Describes the same target as
+            `os` in `GET /api/v1/version` and may be more specific (e.g. with
+            a kernel version); the report records the `/version` value.
           example: "RTEMS 6"
 
     # -------------------------------------------------------------------------
@@ -1225,7 +1300,11 @@ components:
           type: number
           format: double
           nullable: true
-          description: Average wall-clock execution time per repetition, in milliseconds.
+          description: |
+            Average wall-clock execution time per measured repetition, in
+            milliseconds: the binary's own execution time, without the
+            Runner's harness overhead (e.g. container start-up), which is
+            reported separately in `harness.docker_overhead_ms`.
           example: 87.3
 
         time.latency_p50_ms:
@@ -1260,8 +1339,13 @@ components:
           format: double
           nullable: true
           description: |
-            Throughput in inferences per second. Populated in `throughput`
-            mode only. Null in `latency` mode.
+            Throughput in inferences per second, populated in `throughput`
+            mode only (null in `latency` mode):
+
+                time.throughput_fps = (measured repetitions × output items
+                                       per repetition) / total measured seconds
+
+            Warm-up repetitions are not counted.
           example: null
 
         memory.avg_rss_kb:
@@ -1469,8 +1553,9 @@ components:
         `result_consistent` records whether every repetition produced
         bit-identical results.
 
-        SQT Reporter uses `outputs` to compute accuracy metrics (accuracy, F1,
-        IoU, L2, etc.) client-side against reference labels attached to the spec.
+        SQT Reporter uses `outputs` to compute accuracy metrics (accuracy,
+        precision, recall, F1, IoU) client-side against reference labels
+        attached to the spec.
 
         Output schema per entry depends on `type`:
         - `classification_labels`: `{label: string, confidence: number}`
@@ -1518,10 +1603,11 @@ components:
       type: string
       enum: [accepted, running, complete, failed]
       description: |
-        The Runner executes one job at a time. Jobs queue up in submission
-        order; `queue_position` indicates where a job sits in the queue.
+        Jobs beyond what a Runner executes at the same time queue up in
+        submission order; `queue_position` indicates where a job sits in the
+        queue.
 
-        - `accepted`: Job is queued, waiting for the current job to finish.
+        - `accepted`: Job is queued, waiting for an execution slot.
           `queue_position` is non-null and reflects the job's place in line.
         - `running`: Job is currently executing (repetitions in progress).
           `queue_position` is null.

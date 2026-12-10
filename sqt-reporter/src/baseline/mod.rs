@@ -23,12 +23,14 @@ pub struct Requirement {
     pub title: String,
     /// Requirement status (`STATUS:`), as written in the document.
     pub status: String,
-    /// Verification methods from the `VERIFICATION:` field.
+    /// Verification methods from the `VERIFICATION_METHOD:` field (the
+    /// project's `StrictDoc` grammar) or the older `VERIFICATION:` field.
+    /// When a block has both, `VERIFICATION_METHOD` wins.
     pub verification_methods: Vec<String>,
 }
 
 impl Requirement {
-    /// True if VERIFICATION contains "Test" (case-insensitive).
+    /// True if the verification methods include "Test" (case-insensitive).
     pub fn is_testable(&self) -> bool {
         self.verification_methods.iter().any(|m| m.trim().eq_ignore_ascii_case("test"))
     }
@@ -187,6 +189,8 @@ pub fn parse_requirements(docs: &DocsResponse) -> RequirementSet {
 fn parse_document(content: &str) -> Vec<Requirement> {
     let mut requirements = Vec::new();
     let mut in_requirement = false;
+    // Whether the current block had a VERIFICATION_METHOD field.
+    let mut has_method_field = false;
     let mut current = Requirement {
         uid: String::new(),
         title: String::new(),
@@ -208,6 +212,7 @@ fn parse_document(content: &str) -> Vec<Requirement> {
                 verification_methods: Vec::new(),
             };
             in_requirement = true;
+            has_method_field = false;
             continue;
         }
 
@@ -236,9 +241,13 @@ fn parse_document(content: &str) -> Vec<Requirement> {
             current.title = val.trim().to_string();
         } else if let Some(val) = trimmed.strip_prefix("STATUS:") {
             current.status = val.trim().to_string();
-        } else if let Some(val) = trimmed.strip_prefix("VERIFICATION:") {
-            current.verification_methods =
-                val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        } else if let Some(val) = trimmed.strip_prefix("VERIFICATION_METHOD:") {
+            current.verification_methods = split_methods(val);
+            has_method_field = true;
+        } else if let Some(val) = trimmed.strip_prefix("VERIFICATION:")
+            && !has_method_field
+        {
+            current.verification_methods = split_methods(val);
         }
     }
 
@@ -247,6 +256,11 @@ fn parse_document(content: &str) -> Vec<Requirement> {
     }
 
     requirements
+}
+
+/// The comma-separated values of a verification field.
+fn split_methods(val: &str) -> Vec<String> {
+    val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 
 /// Check that every testable requirement has a matching spec.
@@ -341,6 +355,43 @@ STATUS: Draft
         // REQ-004 has no VERIFICATION — unclassified
         assert_eq!(set.unclassified.len(), 1);
         assert_eq!(set.unclassified[0].uid, "REQ-004");
+    }
+
+    /// Verifies: SRS-FUNC-018
+    #[test]
+    fn verification_method_field_of_the_project_grammar_is_read() {
+        let docs = make_docs(
+            "[DOCUMENT]
+TITLE: SRS
+
+[REQUIREMENT]
+UID: SRS-A
+VERIFICATION_METHOD: Test
+
+[REQUIREMENT]
+UID: SRS-B
+VERIFICATION_METHOD: Review_of_Design, Inspection
+
+[REQUIREMENT]
+UID: SRS-C
+VERIFICATION: Analysis
+VERIFICATION_METHOD: Test
+
+[REQUIREMENT]
+UID: SRS-D
+VERIFICATION_METHOD: Test
+VERIFICATION: Analysis
+",
+        );
+        let set = parse_requirements(&docs);
+        let uids = |rs: &[Requirement]| rs.iter().map(|r| r.uid.clone()).collect::<Vec<_>>();
+        assert_eq!(uids(&set.testable), ["SRS-A", "SRS-C", "SRS-D"], "VERIFICATION_METHOD wins");
+        assert_eq!(uids(&set.compliant_by_declaration), ["SRS-B"]);
+        assert!(set.unclassified.is_empty());
+        assert_eq!(
+            set.compliant_by_declaration[0].verification_methods,
+            ["Review_of_Design", "Inspection"]
+        );
     }
 
     /// Verifies: SRS-FUNC-018
