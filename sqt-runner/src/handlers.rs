@@ -8,7 +8,7 @@ use std::{path::PathBuf, sync::Arc};
 use anyhow::Context as _;
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, State, rejection::JsonRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -57,13 +57,18 @@ pub struct AppState {
 // ---------------------------------------------------------------------------
 
 /// `POST /api/v1/jobs`: queue a job and return 202 with its id. The job
-/// runs in the background once the jobs before it have finished. A request
-/// whose `repetitions` is not between 1 and [`MAX_REPETITIONS`], or whose
-/// `warmup_repetitions` exceeds it, is refused with 400 `VALIDATION_ERROR`.
+/// runs in the background once the jobs before it have finished.
+///
+/// Every refused request gets an `ErrorResponse` (SRS-REL-003): a body over
+/// the size limit is refused with 413 `PAYLOAD_TOO_LARGE`; malformed JSON, a
+/// wrong content type, a missing or unknown field value, a `repetitions`
+/// outside 1..=[`MAX_REPETITIONS`], a `warmup_repetitions` above it and a
+/// `timeout_secs` of 0 are refused with 400 `VALIDATION_ERROR`.
 pub async fn create_job(
     State(state): State<AppState>,
-    Json(req): Json<JobRequest>,
+    body: Result<Json<JobRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<JobAccepted>), (StatusCode, Json<ErrorResponse>)> {
+    let Json(req) = body.map_err(|r| reject_body(&r))?;
     validate_request(&req)?;
     let job_id = Uuid::new_v4().to_string();
 
@@ -200,35 +205,49 @@ async fn remove_workspace(
     }
 }
 
+/// Turn a request body that could not be read as a `JobRequest` into an
+/// `ErrorResponse`, instead of axum's plain-text rejection.
+fn reject_body(rejection: &JsonRejection) -> (StatusCode, Json<ErrorResponse>) {
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        refuse(StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::PayloadTooLarge, rejection.body_text())
+    } else {
+        refuse(StatusCode::BAD_REQUEST, ErrorCode::ValidationError, rejection.body_text())
+    }
+}
+
 /// Refuse a job request outside the contract's bounds and the Runner's limits.
 fn validate_request(req: &JobRequest) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
-    let problem = if (1..=MAX_REPETITIONS).contains(&req.repetitions) {
-        req.warmup_repetitions
-            .filter(|&w| w > MAX_REPETITIONS)
-            .map(|w| format!("warmup_repetitions must be at most {MAX_REPETITIONS}, got {w}"))
-    } else {
+    let problem = if !(1..=MAX_REPETITIONS).contains(&req.repetitions) {
         Some(format!(
             "repetitions must be between 1 and {MAX_REPETITIONS}, got {}",
             req.repetitions
         ))
+    } else if let Some(w) = req.warmup_repetitions.filter(|&w| w > MAX_REPETITIONS) {
+        Some(format!("warmup_repetitions must be at most {MAX_REPETITIONS}, got {w}"))
+    } else if req.timeout_secs == Some(0) {
+        Some("timeout_secs must be at least 1, got 0".to_string())
+    } else {
+        None
     };
     match problem {
         None => Ok(()),
-        Some(message) => {
-            tracing::warn!("POST /api/v1/jobs - rejected: {message}");
-            Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: ApiErrorBody {
-                        code: ErrorCode::ValidationError,
-                        message,
-                        details: None,
-                        timestamp: crate::now_iso(),
-                    },
-                }),
-            ))
-        }
+        Some(message) => Err(refuse(StatusCode::BAD_REQUEST, ErrorCode::ValidationError, message)),
     }
+}
+
+/// A refused job submission: logged, and answered with an `ErrorResponse`.
+fn refuse(
+    status: StatusCode,
+    code: ErrorCode,
+    message: String,
+) -> (StatusCode, Json<ErrorResponse>) {
+    tracing::warn!("POST /api/v1/jobs - rejected ({code}): {message}");
+    (
+        status,
+        Json(ErrorResponse {
+            error: ApiErrorBody { code, message, details: None, timestamp: crate::now_iso() },
+        }),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -593,6 +612,20 @@ mod tests {
             .with_state(state)
     }
 
+    async fn post_jobs(
+        app: Router,
+        content_type: &str,
+        body: String,
+    ) -> axum::http::Response<axum::body::Body> {
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/jobs")
+            .header("content-type", content_type)
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        app.oneshot(req).await.unwrap()
+    }
+
     async fn body_json(body: axum::body::Body) -> serde_json::Value {
         let bytes = body.collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
@@ -734,6 +767,52 @@ mod tests {
             let json = body_json(resp.into_body()).await;
             assert_eq!(json["error"]["code"], "VALIDATION_ERROR", "{body}");
         }
+    }
+
+    /// Verifies: SRS-INST-001, SRS-IF-002
+    #[tokio::test]
+    async fn post_job_with_a_zero_timeout_returns_400() {
+        let body = serde_json::json!({ "use_case": "regression", "timeout_secs": 0 });
+        let resp = post_jobs(test_app(None), "application/json", body.to_string()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let json = body_json(resp.into_body()).await;
+        assert_eq!(json["error"]["code"], "VALIDATION_ERROR");
+        assert!(json["error"]["message"].as_str().unwrap().contains("timeout_secs"));
+    }
+
+    /// Verifies: SRS-REL-003, SRS-IF-002
+    #[tokio::test]
+    async fn unreadable_job_requests_return_a_validation_error_response() {
+        for (content_type, body) in [
+            // Unknown enum value
+            ("application/json", r#"{"use_case":"depth_estimation"}"#),
+            // Missing required field
+            ("application/json", r#"{"repetitions":3}"#),
+            // Wrong type
+            ("application/json", r#"{"use_case":"regression","repetitions":"ten"}"#),
+            // Malformed JSON
+            ("application/json", r#"{"use_case":"#),
+            // Wrong content type
+            ("text/plain", r#"{"use_case":"regression"}"#),
+        ] {
+            let resp = post_jobs(test_app(None), content_type, body.to_string()).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{body}");
+            let json = body_json(resp.into_body()).await;
+            assert_eq!(json["error"]["code"], "VALIDATION_ERROR", "{body}");
+            assert!(!json["error"]["message"].as_str().unwrap().is_empty(), "{body}");
+        }
+    }
+
+    /// Verifies: SRS-REL-003, SRS-IF-002
+    #[tokio::test]
+    async fn oversized_job_request_returns_413_payload_too_large() {
+        // Over axum's default body limit of 2 MiB.
+        let filler = "x".repeat(3 * 1024 * 1024);
+        let body = serde_json::json!({ "use_case": "regression", "input": filler });
+        let resp = post_jobs(test_app(None), "application/json", body.to_string()).await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let json = body_json(resp.into_body()).await;
+        assert_eq!(json["error"]["code"], "PAYLOAD_TOO_LARGE");
     }
 
     /// Verifies: SRS-INST-001
