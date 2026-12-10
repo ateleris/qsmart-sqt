@@ -1497,7 +1497,8 @@ components:
           format: double
           nullable: true
           description: |
-            Branch coverage percentage (0–100). Only for `instrumentation: coverage`; null otherwise.
+            Branch coverage percentage (0–100). Only for `instrumentation: coverage`; null otherwise,
+            and when the program has no branches.
           example: 72.1
 
         coverage.function_pct:

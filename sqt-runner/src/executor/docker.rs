@@ -73,7 +73,7 @@ pub struct RawRun {
     /// The binary's measured runs, combined.
     primary: repetition::Repeated,
     leaks_bytes: Option<i64>,
-    coverage_line_pct: Option<f64>,
+    coverage: Option<coverage::Coverage>,
     binary_size_kb: Option<f64>,
     /// `(critical, major)` issue counts from `SonarQube`, if queried.
     sonar_issues: Option<(i64, i64)>,
@@ -368,7 +368,7 @@ impl LifecycleBackend for DockerExecutor {
         };
 
         // --- Coverage of the gcov-built binary --------------------------------
-        let coverage_line_pct = if plan == InstrumentationPlan::Coverage
+        let coverage = if plan == InstrumentationPlan::Coverage
             && let Some(ref image) = config.coverage_image
         {
             tracing::info!(image = %image, "running lcov coverage");
@@ -383,7 +383,7 @@ impl LifecycleBackend for DockerExecutor {
                     TOOL_TIMEOUT,
                 ),
             )?
-            .inspect(|pct| tracing::info!(line_pct = pct, "coverage complete"))
+            .inspect(|c| tracing::info!(line_pct = c.line_pct, "coverage complete"))
         } else {
             None
         };
@@ -458,7 +458,7 @@ impl LifecycleBackend for DockerExecutor {
         Ok(RawRun {
             primary,
             leaks_bytes,
-            coverage_line_pct,
+            coverage,
             binary_size_kb,
             sonar_issues,
             static_warnings,
@@ -504,7 +504,11 @@ impl LifecycleBackend for DockerExecutor {
                 .asan_findings
                 .as_ref()
                 .map(|f| i64::try_from(f.len()).unwrap_or(i64::MAX)),
-            coverage_line_pct: raw.coverage_line_pct,
+            coverage_line_pct: raw.coverage.map(|c| c.line_pct),
+            coverage_lines_covered: raw.coverage.map(|c| c.lines_covered),
+            coverage_lines_total: raw.coverage.map(|c| c.lines_total),
+            coverage_function_pct: raw.coverage.and_then(|c| c.function_pct),
+            coverage_branch_pct: raw.coverage.and_then(|c| c.branch_pct),
             binary_size_kb: raw.binary_size_kb,
             harness_docker_overhead_ms: raw.primary.docker_overhead_ms,
             static_critical_issues,

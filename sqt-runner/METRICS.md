@@ -1,0 +1,89 @@
+# How the reference Runner measures each metric
+
+For each `JobMetrics` field of `job-api.openapi.yaml`, this page lists how the
+reference Runner (`sqt-runner`, Docker backend) measures it: the tool, the
+instrumentation, the point of measurement, and when the field is `null`
+(draft SRS-FUNC-025, #74). The contract fixes each metric's name and unit;
+this page fixes the method. Other Runners, e.g. on target hardware, document
+their own.
+
+## General rules
+
+- **Runs.** A job runs the binary `warmup_repetitions` times unmeasured, then
+  `repetitions` times measured, each run in a fresh container of the run
+  image (`docker.tools.run.image`). The figures of the timed runs are
+  combined over the measured runs only.
+- **All runs or none.** A figure is reported only when every measured run
+  produced it. One run without it makes the field `null`, so a constraint on
+  it fails instead of resting on part of the runs (SRS-REL-002).
+- **A failed tool is `null`, never `0`.** A tool that cannot measure leaves
+  its field `null`. If the tool of the job's own `instrumentation` fails after
+  a successful run of the binary, the job ends `failed` with `TOOL_ERROR`
+  instead.
+- **Instrumented figures come from instrumented jobs only.** The timed runs of
+  a job with `instrumentation: none` use the binary as built with `-O2`. Leak,
+  ASan and coverage figures are reported only by a job with that
+  instrumentation, and timing figures of such a job are those of the
+  instrumented binary.
+- **`timed_out`, `failed`, `cancelled`.** A job that does not complete reports
+  no figures at all.
+
+## Execution
+
+| Metric | Method | `null` when |
+|---|---|---|
+| `return_code` | Exit code of the last measured run, as the run container reports it. | The container reported no exit code. |
+| `time.avg_ms` | Mean over the measured runs of GNU time's (`/usr/bin/time -v`, inside the run container) "Elapsed (wall clock) time" of the binary, so container start-up is excluded. Resolution 10 ms. Without GNU time in the image, the outer `docker run` wall clock is used instead, which includes container start-up. | Never for a completed job. |
+| `time.latency_p50_ms` / `_p95_ms` / `_p99_ms` | Nearest-rank percentiles of the runs' elapsed times (as for `time.avg_ms`). | `mode: throughput`, or fewer than 2 / 20 / 100 measured runs. |
+| `time.throughput_fps` | Inference results of all measured runs divided by their total elapsed time. The results of a run are the length of the JSON array the binary writes to stdout, else 1. | `mode: latency`. |
+| `time.startup_ms` | Not measured. The Runner sees the process from outside; telling start-up from inference needs a boundary the main program reports, which the contract does not define yet. | Always. |
+| `time.first_inference_ms` | Not measured, for the same reason. | Always. |
+| `harness.docker_overhead_ms` | Mean over the runs of the outer `docker run` wall clock minus the binary's own elapsed time. Diagnostic only. | GNU time is missing from the run image. |
+
+## Memory and CPU
+
+| Metric | Method | `null` when |
+|---|---|---|
+| `memory.peak_rss_kb` | Highest GNU time "Maximum resident set size" of any measured run. | GNU time is missing from the run image. |
+| `memory.avg_rss_kb` | Not measured. GNU time's "Average resident set size" is always 0 on Linux, where the kernel does not account it, so it would be a false figure. | Always. |
+| `cpu.avg_normalized_pct` | Mean over the runs of GNU time's "Percent of CPU this job got", divided by the CPU count, capped at 100. The CPU count is `hardware.cores` from the configuration, else that of the Docker daemon's host, else the CPUs available to the Runner. | GNU time is missing from the run image. |
+| `memory.leaks_bytes` | `instrumentation: valgrind` only. After the timed runs, one run of the binary under Valgrind memcheck (`--leak-check=full`, XML report) in the Valgrind image; the sum of `leakedbytes` over the report's leak records. Bytes still reachable at exit are not leaks. | Another instrumentation. |
+| `memory.asan_errors` | `instrumentation: asan` only (build mode). The binary is built with `-fsanitize=address -fsanitize-recover=address` and runs with `halt_on_error=0`; the number of distinct errors in the ASan and LeakSanitizer reports of all runs, listed in `asan_findings`. | Another instrumentation. |
+| `memory.heap_allocations` | Not measured. Valgrind's XML report, which the leak figure comes from, does not include the heap summary; measuring it would take a second Valgrind run. | Always. |
+| `memory.stack_kb` | Not measured. It needs a stack tool (Valgrind massif with `--stacks=yes`) or static stack analysis; meaningful mostly on targets with fixed stacks. | Always. |
+
+## Coverage
+
+All `instrumentation: coverage` only, which needs build mode and a coverage
+image (`docker.tools.coverage.image`). The binary is built with
+`--coverage -g -O0`; after the timed runs, lcov (`--capture`, with branch data)
+reads the gcov data of all runs and `lcov --summary` gives the figures.
+
+| Metric | Method | `null` when |
+|---|---|---|
+| `coverage.line_pct` | `lines` rate of the summary. | Another instrumentation. |
+| `coverage.lines_covered` / `coverage.lines_total` | `N of M lines` of the same summary line. | Another instrumentation. |
+| `coverage.function_pct` | `functions` rate of the summary. | Another instrumentation, or lcov found no function data. |
+| `coverage.branch_pct` | `branches` rate of the summary. | Another instrumentation, or the program has no branches. |
+
+## Static analysis and the binary
+
+These depend on the binary, not on the job: each is measured once per
+analysed file (the source in build mode, else the binary, by its content) and
+reported in every job with it, whatever the instrumentation.
+
+| Metric | Method | `null` when |
+|---|---|---|
+| `static.warnings` | Findings of `cppcheck --enable=warning` over the source directory (build mode) or the binary's directory, in the static-analysis image. | No static-analysis image is configured, or cppcheck found no source to check or failed. |
+| `static.critical_issues` / `static.major_issues` | Unresolved `CRITICAL` / `MAJOR` issues of the project named after the binary, from the SonarQube API (`api/issues/search`). The analysis itself is not run by the Runner. | SonarQube is not configured or not reachable. |
+| `binary.size_kb` | Size of the binary file on disk, in KiB. | The file cannot be read. |
+
+## Target hardware only
+
+| Metric | Method | `null` when |
+|---|---|---|
+| `power.avg_watts` / `power.peak_watts` | Not measured: a container on an x86 host has no power monitor of the target. | Always. |
+| `hardware.temperature_celsius` | Not measured: no target sensor. | Always. |
+
+These fields stay in the contract for Runners on target hardware, where they
+can be measured.

@@ -743,6 +743,12 @@ is loaded.
 
 These names correspond directly to keys in the `JobStatusResponse.metrics` object returned by the Runner (see `job-api.openapi.yaml`). The Runner collects and fills them; the Reporter evaluates constraints by looking up each key in the returned map.
 
+How the reference Runner measures each one, and when it reports `null`, is in
+[`sqt-runner/METRICS.md`](sqt-runner/METRICS.md) (draft SRS-FUNC-025, #74). It does not
+measure `time.startup_ms`, `time.first_inference_ms`, `memory.avg_rss_kb`,
+`memory.heap_allocations`, `memory.stack_kb`, `power.*` and `hardware.temperature_celsius`;
+they stay in the contract for Runners that can (#61).
+
 **Memory Metrics**
 
 | Metric key | Unit | Description |
