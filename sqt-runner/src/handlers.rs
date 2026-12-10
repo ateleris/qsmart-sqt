@@ -62,14 +62,16 @@ pub struct AppState {
 /// Every refused request gets an `ErrorResponse` (SRS-REL-003): a body over
 /// the size limit is refused with 413 `PAYLOAD_TOO_LARGE`; malformed JSON, a
 /// wrong content type, a missing or unknown field value, a `repetitions`
-/// outside 1..=[`MAX_REPETITIONS`], a `warmup_repetitions` above it and a
-/// `timeout_secs` of 0 are refused with 400 `VALIDATION_ERROR`.
+/// outside 1..=[`MAX_REPETITIONS`], a `warmup_repetitions` above it, a
+/// `timeout_secs` of 0 and a request the backend cannot run as asked (e.g. an
+/// `instrumentation` it has no tool for) are refused with 400
+/// `VALIDATION_ERROR`.
 pub async fn create_job(
     State(state): State<AppState>,
     body: Result<Json<JobRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<JobAccepted>), (StatusCode, Json<ErrorResponse>)> {
     let Json(req) = body.map_err(|r| reject_body(&r))?;
-    validate_request(&req)?;
+    validate_request(&req, state.executor.as_ref())?;
     let job_id = Uuid::new_v4().to_string();
 
     // The job's place in the queue is taken under the store's write lock, so
@@ -215,8 +217,12 @@ fn reject_body(rejection: &JsonRejection) -> (StatusCode, Json<ErrorResponse>) {
     }
 }
 
-/// Refuse a job request outside the contract's bounds and the Runner's limits.
-fn validate_request(req: &JobRequest) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+/// Refuse a job request outside the contract's bounds and the Runner's
+/// limits, or one the backend cannot run as asked.
+fn validate_request(
+    req: &JobRequest,
+    executor: &dyn ExecutionBackend,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
     let problem = if !(1..=MAX_REPETITIONS).contains(&req.repetitions) {
         Some(format!(
             "repetitions must be between 1 and {MAX_REPETITIONS}, got {}",
@@ -227,7 +233,7 @@ fn validate_request(req: &JobRequest) -> Result<(), (StatusCode, Json<ErrorRespo
     } else if req.timeout_secs == Some(0) {
         Some("timeout_secs must be at least 1, got 0".to_string())
     } else {
-        None
+        executor.check_request(req).err().map(|e| format!("{e:#}"))
     };
     match problem {
         None => Ok(()),
@@ -591,13 +597,47 @@ mod tests {
         }
     }
 
+    /// A backend that refuses every request at submission, as the Docker
+    /// backend does for an instrumentation it cannot provide.
+    struct RefusingExecutor;
+    impl LifecycleBackend for RefusingExecutor {
+        type Prepared = ();
+        type RawRun = ();
+
+        fn preflight(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn describe(&self) -> BackendDescriptor {
+            LifecycleBackend::describe(&StubExecutor)
+        }
+        fn check_request(&self, _request: &JobRequest) -> anyhow::Result<()> {
+            anyhow::bail!("instrumentation 'valgrind' is not available")
+        }
+        fn prepare(&self, _ctx: &JobContext) -> anyhow::Result<()> {
+            unreachable!("a refused job is never run")
+        }
+        fn run(&self, _ctx: &JobContext, _prepared: &()) -> anyhow::Result<()> {
+            unreachable!("a refused job is never run")
+        }
+        fn collect(&self, _ctx: &JobContext, _raw: ()) -> anyhow::Result<ExecutionOutcome> {
+            unreachable!("a refused job is never run")
+        }
+    }
+
     fn test_app(docs_dir: Option<std::path::PathBuf>) -> Router {
+        test_app_with(docs_dir, Arc::new(StubExecutor))
+    }
+
+    fn test_app_with(
+        docs_dir: Option<std::path::PathBuf>,
+        executor: Arc<dyn ExecutionBackend>,
+    ) -> Router {
         let state = AppState {
             store: store::new_store(),
             workspace: std::path::PathBuf::from("/tmp"),
             keep_job_workspaces: true,
             max_finished_jobs: 1000,
-            executor: Arc::new(StubExecutor),
+            executor,
             job_semaphore: Arc::new(Semaphore::new(1)),
             docs_dir,
             runner_version: "0.0.0-test".to_string(),
@@ -801,6 +841,18 @@ mod tests {
             assert_eq!(json["error"]["code"], "VALIDATION_ERROR", "{body}");
             assert!(!json["error"]["message"].as_str().unwrap().is_empty(), "{body}");
         }
+    }
+
+    /// Verifies: SRS-IF-002, SRS-FUNC-005
+    #[tokio::test]
+    async fn job_the_backend_cannot_run_as_asked_is_refused_at_submission() {
+        let app = test_app_with(None, Arc::new(RefusingExecutor));
+        let body = serde_json::json!({ "use_case": "regression", "instrumentation": "valgrind" });
+        let resp = post_jobs(app, "application/json", body.to_string()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let json = body_json(resp.into_body()).await;
+        assert_eq!(json["error"]["code"], "VALIDATION_ERROR");
+        assert!(json["error"]["message"].as_str().unwrap().contains("valgrind"));
     }
 
     /// Verifies: SRS-REL-003, SRS-IF-002
