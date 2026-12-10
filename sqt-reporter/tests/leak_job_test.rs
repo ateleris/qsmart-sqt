@@ -4,7 +4,9 @@
 //! The Valgrind job for `memory.leaks_bytes` (#90) against a mock Runner: a
 //! specification with a leak constraint gets a second job with
 //! `instrumentation: valgrind`, submitted only after its primary job ran
-//! successfully, and the leak constraint is evaluated on that job alone.
+//! successfully, and the leak constraint is evaluated on that job alone. Also
+//! a job that times out on the Runner (#68), which is a failed outcome, not an
+//! infrastructure error.
 
 use std::sync::{Arc, Mutex};
 
@@ -32,94 +34,125 @@ struct Behaviour {
     valgrind_fails: bool,
     /// `memory.leaks_bytes` reported by the Valgrind job.
     leaked_bytes: i64,
+    /// The primary job ends as `timed_out`.
+    primary_times_out: bool,
+    /// The Valgrind job ends as `timed_out`.
+    valgrind_times_out: bool,
 }
 
-const OK: Behaviour = Behaviour { primary_return_code: 0, valgrind_fails: false, leaked_bytes: 0 };
+const OK: Behaviour = Behaviour {
+    primary_return_code: 0,
+    valgrind_fails: false,
+    leaked_bytes: 0,
+    primary_times_out: false,
+    valgrind_times_out: false,
+};
 
 /// A mock Runner. The job id is `primary` or `valgrind`, after the request's
 /// instrumentation. The primary job reports 999 leaked bytes, so a test can
 /// tell which job a leak figure came from (a real Runner reports null there).
 async fn spawn_runner(submitted: Submitted, behaviour: Behaviour) -> String {
-    let app = Router::new()
-        .route(
-            "/api/v1/version",
-            get(|| async {
-                Json(VersionResponse {
-                    api_version: "1.2".into(),
-                    runner_version: "0.1.0-test".into(),
-                    target_id: "test-x86".into(),
-                    os: "linux".into(),
-                    toolchain_versions: std::collections::HashMap::new(),
-                    max_concurrent_jobs: Some(1),
-                })
-            }),
-        )
-        .route(
-            "/api/v1/docs",
-            get(|| async { Json(DocsResponse { documents: vec![], attachments: vec![] }) }),
-        )
-        .route(
-            "/api/v1/jobs",
-            post(move |Json(request): Json<JobRequest>| {
-                let submitted = submitted.clone();
-                async move {
-                    let id = if request.instrumentation == Instrumentation::Valgrind {
-                        "valgrind"
-                    } else {
-                        "primary"
-                    };
-                    submitted.lock().unwrap().push(request);
-                    Json(JobAccepted {
-                        job_id: id.to_owned(),
-                        status: sqt_types::AcceptedStatus::Accepted,
-                        queue_position: 1,
-                        created_at: "2026-01-01T00:00:00Z".into(),
+    let app =
+        Router::new()
+            .route(
+                "/api/v1/version",
+                get(|| async {
+                    Json(VersionResponse {
+                        api_version: "1.3".into(),
+                        runner_version: "0.1.0-test".into(),
+                        target_id: "test-x86".into(),
+                        os: "linux".into(),
+                        toolchain_versions: std::collections::HashMap::new(),
+                        max_concurrent_jobs: Some(1),
                     })
-                }
-            }),
-        )
-        .route(
-            "/api/v1/jobs/{job_id}",
-            get(move |Path(job_id): Path<String>| async move {
-                let valgrind = job_id == "valgrind";
-                let failed = valgrind && behaviour.valgrind_fails;
-                let metrics = if valgrind {
-                    JobMetrics {
-                        return_code: Some(0),
-                        memory_leaks_bytes: Some(behaviour.leaked_bytes),
-                        ..Default::default()
+                }),
+            )
+            .route(
+                "/api/v1/docs",
+                get(|| async { Json(DocsResponse { documents: vec![], attachments: vec![] }) }),
+            )
+            .route(
+                "/api/v1/jobs",
+                post(move |Json(request): Json<JobRequest>| {
+                    let submitted = submitted.clone();
+                    async move {
+                        let id = if request.instrumentation == Instrumentation::Valgrind {
+                            "valgrind"
+                        } else {
+                            "primary"
+                        };
+                        submitted.lock().unwrap().push(request);
+                        Json(JobAccepted {
+                            job_id: id.to_owned(),
+                            status: sqt_types::AcceptedStatus::Accepted,
+                            queue_position: 1,
+                            created_at: "2026-01-01T00:00:00Z".into(),
+                        })
                     }
-                } else {
-                    JobMetrics {
-                        return_code: Some(behaviour.primary_return_code),
-                        memory_leaks_bytes: Some(999),
-                        ..Default::default()
-                    }
-                };
-                Json(JobStatusResponse {
-                    job_id,
-                    use_case: sqt_types::WorkloadType::Regression,
-                    mode: MeasurementMode::Latency,
-                    repetitions: 1,
-                    status: if failed { JobStatus::Failed } else { JobStatus::Complete },
-                    queue_position: None,
-                    created_at: "2026-01-01T00:00:00Z".into(),
-                    started_at: Some("2026-01-01T00:00:01Z".into()),
-                    completed_at: Some("2026-01-01T00:00:02Z".into()),
-                    error: failed.then(|| "valgrind container exited unexpectedly".into()),
-                    tags: None,
-                    hardware: None,
-                    metrics: if failed { JobMetrics::default() } else { metrics },
-                    output: None,
-                    asan_findings: None,
-                    profile: None,
-                })
-            }),
-        );
+                }),
+            )
+            .route(
+                "/api/v1/jobs/{job_id}",
+                get(move |Path(job_id): Path<String>| async move {
+                    Json(job_status(job_id, behaviour))
+                }),
+            );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     format!("http://{addr}")
+}
+
+/// The mock's answer for `job_id`, after `behaviour`.
+fn job_status(job_id: String, behaviour: Behaviour) -> JobStatusResponse {
+    let valgrind = job_id == "valgrind";
+    let failed = valgrind && behaviour.valgrind_fails;
+    let timed_out =
+        if valgrind { behaviour.valgrind_times_out } else { behaviour.primary_times_out };
+    let status = if failed {
+        JobStatus::Failed
+    } else if timed_out {
+        JobStatus::TimedOut
+    } else {
+        JobStatus::Complete
+    };
+    let metrics = if valgrind {
+        JobMetrics {
+            return_code: Some(0),
+            memory_leaks_bytes: Some(behaviour.leaked_bytes),
+            ..Default::default()
+        }
+    } else {
+        JobMetrics {
+            return_code: Some(behaviour.primary_return_code),
+            memory_leaks_bytes: Some(999),
+            ..Default::default()
+        }
+    };
+    JobStatusResponse {
+        job_id,
+        use_case: sqt_types::WorkloadType::Regression,
+        mode: MeasurementMode::Latency,
+        repetitions: 1,
+        status: status.clone(),
+        queue_position: None,
+        created_at: "2026-01-01T00:00:00Z".into(),
+        started_at: Some("2026-01-01T00:00:01Z".into()),
+        completed_at: Some("2026-01-01T00:00:02Z".into()),
+        error: match status {
+            JobStatus::Failed => Some("valgrind container exited unexpectedly".into()),
+            JobStatus::TimedOut => {
+                Some("timeout of 30s exceeded during measured run 1 of 1".into())
+            }
+            _ => None,
+        },
+        tags: None,
+        hardware: None,
+        metrics: if status == JobStatus::Complete { metrics } else { JobMetrics::default() },
+        output: None,
+        asan_findings: None,
+        profile: None,
+    }
 }
 
 /// Load `spec_yaml` with a config pointing at `url`, run the session and
@@ -238,4 +271,39 @@ async fn spec_without_a_leak_constraint_gets_no_valgrind_job() {
 
     assert_eq!(instrumentations(&submitted), [Instrumentation::None]);
     assert_eq!(result.outcome, specs::OutcomeKind::Pass);
+}
+
+/// Verifies: SRS-PERF-004, SRS-OPS-006
+#[tokio::test]
+async fn a_job_that_timed_out_fails_its_constraints_and_is_no_infra_error() {
+    let submitted = Submitted::default();
+    let url = spawn_runner(submitted.clone(), Behaviour { primary_times_out: true, ..OK }).await;
+
+    let result = run(&url, LEAK_SPEC).await;
+
+    assert_eq!(result.outcome, specs::OutcomeKind::Fail, "a qualification outcome (#68)");
+    assert_eq!(
+        instrumentations(&submitted),
+        [Instrumentation::None],
+        "no Valgrind job after a primary job that timed out"
+    );
+    let rc = &result.outcomes[0];
+    assert!(!rc.passed);
+    assert!(rc.message.contains("timed out on the Runner"), "{}", rc.message);
+    assert!(rc.message.contains("timeout of 30s exceeded"), "the Runner's error: {}", rc.message);
+    assert!(!leak_outcome(&result).passed);
+}
+
+/// Verifies: SRS-PERF-004, SRS-OPS-006
+#[tokio::test]
+async fn a_valgrind_job_that_timed_out_fails_the_leak_constraint() {
+    let submitted = Submitted::default();
+    let url = spawn_runner(submitted.clone(), Behaviour { valgrind_times_out: true, ..OK }).await;
+
+    let result = run(&url, LEAK_SPEC).await;
+
+    assert_eq!(result.outcome, specs::OutcomeKind::Fail);
+    assert!(result.outcomes[0].passed, "the primary job's return code is still evaluated");
+    let leak = leak_outcome(&result);
+    assert!(leak.message.contains("Valgrind job timed out"), "{}", leak.message);
 }

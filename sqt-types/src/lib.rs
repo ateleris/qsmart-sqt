@@ -67,9 +67,10 @@ pub enum MeasurementMode {
     Throughput,
 }
 
-/// State of a job on the Runner. `Complete` and `Failed` are terminal.
+/// State of a job on the Runner. `Complete`, `TimedOut` and `Failed` are
+/// terminal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum JobStatus {
     /// Queued behind the job that is running.
     Accepted,
@@ -77,6 +78,10 @@ pub enum JobStatus {
     Running,
     /// All repetitions finished; metrics and outputs are final.
     Complete,
+    /// The binary's runs exceeded `timeout_secs` and were stopped: an
+    /// ordinary run outcome, not an infrastructure failure (#68). `error`
+    /// says what timed out; metrics hold what was measured before.
+    TimedOut,
     /// Infrastructure failure: the job could not run. `error` says why.
     Failed,
 }
@@ -84,7 +89,7 @@ pub enum JobStatus {
 impl JobStatus {
     /// Whether the job has reached a final state, so polling can stop (SRS-IF-003).
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Complete | Self::Failed)
+        matches!(self, Self::Complete | Self::TimedOut | Self::Failed)
     }
 }
 
@@ -114,8 +119,10 @@ pub struct JobRequest {
     /// Calls made before measurement starts; their results are discarded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warmup_repetitions: Option<u32>,
-    /// Upper bound in seconds for the whole job, warm-up included; the Runner
-    /// fails the job when it is exceeded. `None` lets the Runner choose.
+    /// Upper bound in seconds for the binary's runs, warm-up included; when
+    /// it is exceeded the job ends `timed_out`. Building the binary and the
+    /// measurement tools have bounds of the Runner's own. `None` lets the
+    /// Runner choose.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
     /// Free key-value metadata, echoed back in the job status.
@@ -727,6 +734,7 @@ mod tests {
     fn job_status_is_terminal() {
         assert!(JobStatus::Complete.is_terminal());
         assert!(JobStatus::Failed.is_terminal());
+        assert!(JobStatus::TimedOut.is_terminal());
         assert!(!JobStatus::Accepted.is_terminal());
         assert!(!JobStatus::Running.is_terminal());
     }
@@ -892,6 +900,7 @@ mod tests {
             (JobStatus::Running, "\"running\""),
             (JobStatus::Complete, "\"complete\""),
             (JobStatus::Failed, "\"failed\""),
+            (JobStatus::TimedOut, "\"timed_out\""),
         ];
         for (variant, wire) in cases {
             assert_eq!(&serde_json::to_string(variant).unwrap(), wire, "{variant:?}");
@@ -1076,6 +1085,7 @@ mod tests {
         // wait_for_job branches on Failed vs Complete separately.
         // Complete → return Ok; Failed → bail! with error message.
         assert!(JobStatus::Failed.is_terminal());
+        assert!(JobStatus::TimedOut.is_terminal());
         assert!(JobStatus::Complete.is_terminal());
         assert_ne!(JobStatus::Failed, JobStatus::Complete);
         assert!(!JobStatus::Accepted.is_terminal());

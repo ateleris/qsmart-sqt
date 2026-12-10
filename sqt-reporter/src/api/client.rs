@@ -80,6 +80,8 @@ pub struct ClientOptions {
     pub poll_interval_max_secs: u64,
     /// Upper bound on one HTTP request, body included.
     pub request_timeout_secs: u64,
+    /// Upper bound on a job's wait in the Runner's queue (#68).
+    pub queue_timeout_secs: u64,
 }
 
 impl Default for ClientOptions {
@@ -90,6 +92,7 @@ impl Default for ClientOptions {
             poll_interval_initial_secs: 1,
             poll_interval_max_secs: 30,
             request_timeout_secs: 30,
+            queue_timeout_secs: 3600,
         }
     }
 }
@@ -102,6 +105,7 @@ impl From<&crate::config::RunnerConfig> for ClientOptions {
             poll_interval_initial_secs: r.poll_interval_initial_secs,
             poll_interval_max_secs: r.poll_interval_max_secs,
             request_timeout_secs: r.request_timeout_secs,
+            queue_timeout_secs: r.queue_timeout_secs,
         }
     }
 }
@@ -574,12 +578,17 @@ impl ApiClient {
         Ok(resp)
     }
 
-    /// Poll until the job reaches a terminal state, `complete` or `failed`, and
-    /// return that final response (SRS-IF-003).
+    /// Poll until the job reaches a terminal state, `complete`, `timed_out` or
+    /// `failed`, and return that final response (SRS-IF-003).
     ///
-    /// A `failed` job is returned, not turned into an error, so the caller can
-    /// record it as a Runner-side failure with the Runner's `error` text
-    /// (SRS-OPS-006, SRS-REL-003) rather than as a transport error.
+    /// A `failed` or `timed_out` job is returned, not turned into an error, so
+    /// the caller can record it as a Runner-side failure or a timeout with the
+    /// Runner's `error` text (SRS-OPS-006, SRS-REL-003) rather than as a
+    /// transport error.
+    ///
+    /// Time in the Runner's queue is counted apart from execution (#68): the
+    /// job may stay `accepted` for `queue_timeout_secs`, and once it is seen
+    /// running it has `timeout` to finish.
     ///
     /// Uses exponential backoff between polls, configured by
     /// `poll_interval_initial_secs` (×2 per poll) up to `poll_interval_max_secs`
@@ -587,12 +596,14 @@ impl ApiClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if a poll request fails or `timeout` is exceeded before
-    /// the job reaches a terminal state.
+    /// Returns an error if a poll request fails, or the job stays queued
+    /// longer than `queue_timeout_secs` or runs longer than `timeout`.
     pub async fn wait_for_job(&self, job_id: &str, timeout: Duration) -> Result<JobStatusResponse> {
         // Clamp to a sane floor so a misconfigured 0 can't busy-loop.
         let max_delay = Duration::from_secs(self.options.poll_interval_max_secs.max(1));
-        let deadline = Instant::now() + timeout;
+        let queue_timeout = Duration::from_secs(self.options.queue_timeout_secs);
+        let queue_deadline = Instant::now() + queue_timeout;
+        let mut run_deadline = None;
         let mut delay =
             Duration::from_secs(self.options.poll_interval_initial_secs.max(1)).min(max_delay);
 
@@ -600,13 +611,18 @@ impl ApiClient {
             let resp = self.get_job_status(job_id).await?;
             tracing::debug!(job_id, status = ?resp.status, "polled job status");
 
-            if matches!(resp.status, JobStatus::Complete | JobStatus::Failed) {
+            if resp.status.is_terminal() {
                 return Ok(resp);
             }
 
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if resp.status == JobStatus::Accepted {
+                if now >= queue_deadline {
+                    bail!("job {job_id} still queued on the Runner after {queue_timeout:.1?}");
+                }
+            } else if now >= *run_deadline.get_or_insert(now + timeout) {
                 bail!(
-                    "job {job_id} timed out after {timeout:.1?} — last status: {:?}",
+                    "job {job_id} did not finish within {timeout:.1?} of starting — last status: {:?}",
                     resp.status
                 );
             }
@@ -813,6 +829,7 @@ mod tests {
             poll_interval_initial_secs: 3,
             poll_interval_max_secs: 45,
             request_timeout_secs: 7,
+            queue_timeout_secs: 3600,
         };
         let client = ApiClient::new("http://localhost:9999", Some("tok"), options)
             .expect("client should build");

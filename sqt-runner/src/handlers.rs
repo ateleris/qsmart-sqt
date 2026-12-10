@@ -143,36 +143,7 @@ pub async fn create_job(
 
         let mut s = store.write().await;
         if let Some(job) = s.get_mut(&id) {
-            job.completed_at = Some(crate::now_iso());
-            match result {
-                Ok(Ok(outcome)) => {
-                    job.status = JobStatus::Complete;
-                    tracing::info!(
-                        job_id = %id,
-                        return_code = ?outcome.metrics.return_code,
-                        time_ms = ?outcome.metrics.time_avg_ms,
-                        peak_rss_kb = ?outcome.metrics.memory_peak_rss_kb,
-                        cpu_pct = ?outcome.metrics.cpu_avg_normalized_pct,
-                        binary_size_kb = ?outcome.metrics.binary_size_kb,
-                        has_output = outcome.output.is_some(),
-                        "job complete"
-                    );
-                    job.metrics = Some(outcome.metrics);
-                    job.output = outcome.output;
-                    job.asan_findings = outcome.asan_findings;
-                    job.profile = outcome.profile;
-                }
-                Ok(Err(e)) => {
-                    job.status = JobStatus::Failed;
-                    tracing::error!(job_id = %id, error = %e, "job failed");
-                    job.error = Some(format!("{e:#}"));
-                }
-                Err(e) => {
-                    job.status = JobStatus::Failed;
-                    tracing::error!(job_id = %id, error = %e, "job panicked");
-                    job.error = Some(format!("task panicked: {e}"));
-                }
-            }
+            record_result(job, result);
         }
         let evicted = store::evict_finished(&mut s, max_finished);
         if evicted > 0 {
@@ -191,6 +162,52 @@ pub async fn create_job(
         StatusCode::ACCEPTED,
         Json(JobAccepted { job_id, status: AcceptedStatus::Accepted, queue_position, created_at }),
     ))
+}
+
+/// Store the outcome of a job's execution in its state: `complete` with the
+/// metrics, `timed_out` (#68) or `failed` with the error.
+fn record_result(
+    job: &mut store::JobState,
+    result: Result<anyhow::Result<crate::executor::ExecutionOutcome>, tokio::task::JoinError>,
+) {
+    let id = job.id.clone();
+    job.completed_at = Some(crate::now_iso());
+    match result {
+        Ok(Ok(outcome)) => {
+            job.status = JobStatus::Complete;
+            tracing::info!(
+                job_id = %id,
+                return_code = ?outcome.metrics.return_code,
+                time_ms = ?outcome.metrics.time_avg_ms,
+                peak_rss_kb = ?outcome.metrics.memory_peak_rss_kb,
+                cpu_pct = ?outcome.metrics.cpu_avg_normalized_pct,
+                binary_size_kb = ?outcome.metrics.binary_size_kb,
+                has_output = outcome.output.is_some(),
+                "job complete"
+            );
+            job.metrics = Some(outcome.metrics);
+            job.output = outcome.output;
+            job.asan_findings = outcome.asan_findings;
+            job.profile = outcome.profile;
+        }
+        // The binary outlasted `timeout_secs`: a run outcome, not an
+        // infrastructure failure (#68). Nothing was measured.
+        Ok(Err(e)) if crate::executor::is_timeout(&e) => {
+            job.status = JobStatus::TimedOut;
+            tracing::warn!(job_id = %id, error = %format!("{e:#}"), "job timed out");
+            job.error = Some(format!("{e:#}"));
+        }
+        Ok(Err(e)) => {
+            job.status = JobStatus::Failed;
+            tracing::error!(job_id = %id, error = %e, "job failed");
+            job.error = Some(format!("{e:#}"));
+        }
+        Err(e) => {
+            job.status = JobStatus::Failed;
+            tracing::error!(job_id = %id, error = %e, "job panicked");
+            job.error = Some(format!("task panicked: {e}"));
+        }
+    }
 }
 
 /// Remove a finished job's working directory. The metrics and output are in
@@ -367,7 +384,7 @@ pub async fn get_job(
 pub async fn get_version(State(state): State<AppState>) -> Json<VersionResponse> {
     let descriptor = state.executor.describe();
     Json(VersionResponse {
-        api_version: "1.2".to_string(),
+        api_version: "1.3".to_string(),
         runner_version: state.runner_version.clone(),
         target_id: descriptor.target_id,
         os: state.os.clone(),
@@ -639,6 +656,39 @@ mod tests {
         }
         fn collect(&self, _ctx: &JobContext, _raw: ()) -> anyhow::Result<ExecutionOutcome> {
             unreachable!("a refused job is never run")
+        }
+    }
+
+    /// A backend whose binary outlasts the job's timeout, and one whose job
+    /// breaks: the first ends `timed_out`, the second `failed` (#68).
+    struct EndingExecutor {
+        timeout: bool,
+    }
+    impl LifecycleBackend for EndingExecutor {
+        type Prepared = ();
+        type RawRun = ();
+
+        fn preflight(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn describe(&self) -> BackendDescriptor {
+            LifecycleBackend::describe(&StubExecutor)
+        }
+        fn prepare(&self, _ctx: &JobContext) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn run(&self, _ctx: &JobContext, _prepared: &()) -> anyhow::Result<()> {
+            if self.timeout {
+                Err(anyhow::Error::new(crate::executor::TimedOut(
+                    "timeout of 1s exceeded during measured run 1 of 1".into(),
+                ))
+                .context("running the binary"))
+            } else {
+                anyhow::bail!("no run image configured")
+            }
+        }
+        fn collect(&self, _ctx: &JobContext, _raw: ()) -> anyhow::Result<ExecutionOutcome> {
+            unreachable!("run ended the job")
         }
     }
 
@@ -1110,7 +1160,7 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         let json = body_json(resp.into_body()).await;
-        assert_eq!(json["api_version"], "1.2");
+        assert_eq!(json["api_version"], "1.3");
     }
 
     /// Verifies: SRS-INST-001
@@ -1273,18 +1323,33 @@ mod tests {
     /// Wait until every job in the store has finished.
     async fn until_all_finished(state: &AppState) {
         for _ in 0..200 {
-            let done = state
-                .store
-                .read()
-                .await
-                .values()
-                .all(|j| matches!(j.status, JobStatus::Complete | JobStatus::Failed));
+            let done = state.store.read().await.values().all(|j| j.status.is_terminal());
             if done {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("jobs did not finish");
+    }
+
+    /// Verifies: SRS-PERF-004, SRS-OPS-006
+    #[tokio::test]
+    async fn a_timeout_ends_the_job_timed_out_and_a_breakdown_failed() {
+        for (timeout, status, error) in [
+            (true, "timed_out", "timeout of 1s exceeded"),
+            (false, "failed", "no run image configured"),
+        ] {
+            let mut state = queue_state(std::path::PathBuf::from("/tmp"), true, 1000, 1);
+            state.executor = Arc::new(EndingExecutor { timeout });
+            let app = jobs_app(state.clone());
+            let id = submit(&app).await["job_id"].as_str().unwrap().to_string();
+            until_all_finished(&state).await;
+            let (_, json) = status_of(&app, &id).await;
+            assert_eq!(json["status"], status, "{json}");
+            assert!(json["error"].as_str().unwrap().contains(error), "{json}");
+            assert!(json["completed_at"].is_string(), "{json}");
+            assert!(json["metrics"]["time.avg_ms"].is_null(), "nothing measured: {json}");
+        }
     }
 
     /// Verifies: SRS-INST-001

@@ -375,6 +375,7 @@ runner:
   retry_max: 3                       # transient-error retry ceiling (SRS-FUNC-020)
   retry_backoff_initial_secs: 1      # initial retry backoff (SRS-FUNC-020)
   request_timeout_secs: 30           # bound on one HTTP request, body included
+  queue_timeout_secs: 3600           # bound on a job's wait in the Runner's queue
   poll_interval_initial_secs: 1      # first polling interval (SRS-PERF-003)
   poll_interval_max_secs: 30         # polling backoff cap (SRS-PERF-003)
 
@@ -1078,8 +1079,16 @@ reference Runner runs them once per binary and reuses the result in every later
 job (`tools::analysis_cache`). The key is the SHA-256 of the main program's
 source in build mode, or of the pre-built binary otherwise; an edited source or
 a rebuilt binary is analysed again, and a failed analysis is retried by the next
-job. Static analysis checks the directory of that file and has its own bound
-(10 min), not the job's `timeout_secs`.
+job. Static analysis checks the directory of that file.
+
+A job's `timeout_secs` bounds only the binary's runs, warm-up included (#68);
+without it the reference Runner uses 60 s. Building the binary has its own
+bound (`build.compile_timeout_secs`), and every measurement tool (Valgrind,
+coverage, the ASan reports, gprof, static analysis) has one of 10 min, so a
+slow tool cannot make the ML-L look too slow. When the runs exceed the bound,
+the container is killed and the job ends `timed_out` with no figures of the
+runs: a number of runs was asked for, and a figure over fewer would not be
+the one requested.
 
 For `asan` the reference Runner compiles with `-fsanitize-recover=address
 -static-libasan` (the run image needs no libasan) and runs with
@@ -1227,12 +1236,18 @@ pending `input` decision (§5.1). The code today sends a server-side path string
 }
 ```
 
-**Status values**: `accepted` | `running` | `complete` | `failed`
+**Status values**: `accepted` | `running` | `complete` | `timed_out` | `failed`
 
-**Terminal states**: `complete` and `failed`. SQT stops polling when the job reaches a
-terminal state. A `complete` job may have `null` metric fields - those indicate
-unavailable tools, not infrastructure failure. A `failed` status means the job could not
-run at all; the `error` field provides a description.
+**Terminal states**: `complete`, `timed_out` and `failed`. SQT stops polling when the job
+reaches a terminal state. A `complete` job may have `null` metric fields - those indicate
+unavailable tools, not infrastructure failure. A `timed_out` job's runs exceeded
+`timeout_secs`: an ordinary run outcome (ADD SDD-SEC-004), which SQT records as FAIL of
+every constraint without a figure, not as INFRA_ERROR. A `failed` status means the job
+could not run at all; the `error` field provides a description.
+
+SQT counts a job's time in the Runner's queue apart from its execution: it waits up to
+`runner.queue_timeout_secs` (default 3600) while the job is `accepted`, and from the
+first poll that sees it started, up to its timeout plus 60 s.
 
 #### 5.5.3 Health Check
 
@@ -1768,6 +1783,7 @@ external interfaces for the Orchestrator; there are no others (SRS-RES-002):
 │    ← status: "accepted" (queue_position: 1)                      │
 │    ← status: "running"                                           │
 │    ← status: "complete"  { metrics: { ... }, output: { ... } }  │
+│    ← status: "timed_out" → FAIL the constraints; continue        │
 │    ← status: "failed"    → record as INFRA_ERROR; continue       │
 │    (SRS-OPS-006: infrastructure failures do not abort the run)   │
 └────────────────────────────┬─────────────────────────────────────┘

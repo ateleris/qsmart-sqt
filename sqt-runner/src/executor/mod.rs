@@ -23,6 +23,28 @@ pub struct ExecutionOutcome {
     pub profile: Option<Profile>,
 }
 
+/// Bound on the binary's runs when the request gives no `timeout_secs`.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// The binary's runs exceeded the job's `timeout_secs` (#68). A backend
+/// returns it, possibly wrapped in context, from `run`; the job then ends
+/// `timed_out`, an ordinary run outcome, instead of `failed`.
+#[derive(Debug)]
+pub struct TimedOut(pub String);
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TimedOut {}
+
+/// Whether `error` is, or was caused by, a [`TimedOut`].
+pub fn is_timeout(error: &anyhow::Error) -> bool {
+    error.chain().any(<dyn std::error::Error>::is::<TimedOut>)
+}
+
 /// Backend-agnostic bundle of everything a backend needs to run one job.
 ///
 /// Constructed by the caller (the runner core) and passed to every per-job
@@ -33,7 +55,9 @@ pub struct JobContext<'a> {
     pub request: &'a JobRequest,
     /// Per-job scratch directory, already created by the caller.
     pub workspace: &'a Path,
-    /// Wall-clock budget for the job's execution.
+    /// Wall-clock budget for the binary's runs, warm-up included
+    /// (`timeout_secs`, else [`DEFAULT_TIMEOUT`]). Building the binary and
+    /// the measurement tools have bounds of their own.
     pub timeout: Duration,
 }
 
@@ -227,7 +251,7 @@ impl<T: LifecycleBackend> ExecutionBackend for T {
     }
 
     fn execute(&self, request: &JobRequest, workspace: &Path) -> Result<ExecutionOutcome> {
-        let timeout = Duration::from_secs(request.timeout_secs.unwrap_or(60));
+        let timeout = request.timeout_secs.map_or(DEFAULT_TIMEOUT, Duration::from_secs);
         let ctx = JobContext { request, workspace, timeout };
 
         let prepared = self.prepare(&ctx)?;

@@ -65,6 +65,11 @@ pub struct RunnerConfig {
     /// Upper bound on one HTTP request to the Runner, body included.
     #[serde(default = "default_request_timeout_secs")]
     pub request_timeout_secs: u64,
+    /// Upper bound in seconds on the time a job may wait in the Runner's
+    /// queue before it starts; counted apart from its execution, which the
+    /// job's timeout bounds (#68). At least 1, default 3600.
+    #[serde(default = "default_queue_timeout_secs")]
+    pub queue_timeout_secs: u64,
     /// PEM file with the CA certificate(s) to trust, in addition to the
     /// public roots, when verifying an `https://` Runner's certificate: for a
     /// Runner whose certificate comes from a private CA (SRS-IF-010). Relative
@@ -93,6 +98,9 @@ fn default_poll_interval_max_secs() -> u64 {
 }
 fn default_request_timeout_secs() -> u64 {
     30
+}
+fn default_queue_timeout_secs() -> u64 {
+    3600
 }
 
 /// Upper bound on `runner.retry_max`: bounded retry (SRS-FUNC-020).
@@ -128,6 +136,9 @@ impl RunnerConfig {
         }
         if self.poll_interval_initial_secs == 0 {
             bail!("runner.poll_interval_initial_secs must be at least 1");
+        }
+        if self.queue_timeout_secs == 0 {
+            bail!("runner.queue_timeout_secs must be at least 1");
         }
         if self.poll_interval_max_secs < self.poll_interval_initial_secs {
             bail!(

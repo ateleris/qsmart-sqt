@@ -106,11 +106,8 @@ pub fn queue_position(jobs: &HashMap<String, JobState>, id: &str) -> Option<u32>
 /// `keep`, so the store does not grow without bound (backlog F-M5). Jobs that
 /// are waiting or running are never dropped. Returns how many were dropped.
 pub fn evict_finished(jobs: &mut HashMap<String, JobState>, keep: usize) -> usize {
-    let mut finished: Vec<(u64, String)> = jobs
-        .values()
-        .filter(|j| matches!(j.status, JobStatus::Complete | JobStatus::Failed))
-        .map(|j| (j.seq, j.id.clone()))
-        .collect();
+    let mut finished: Vec<(u64, String)> =
+        jobs.values().filter(|j| j.status.is_terminal()).map(|j| (j.seq, j.id.clone())).collect();
     if finished.len() <= keep {
         return 0;
     }

@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result};
 use sqt_types::{AsanFinding, HardwareInfo, Instrumentation, JobMetrics, JobRequest, Profile};
 
-use super::{BackendDescriptor, ExecutionOutcome, JobContext, LifecycleBackend};
+use super::{BackendDescriptor, ExecutionOutcome, JobContext, LifecycleBackend, TimedOut};
 use crate::{
     config::{BinaryConfig, BuildConfig, ToolConfig},
     docker::{self, DockerRun, shell_quote},
@@ -46,10 +46,11 @@ pub struct DockerExecutor {
     sonar_cache: AnalysisCache<(i64, i64)>,
 }
 
-/// Bound on one static analysis run. The analysis runs once per binary and
-/// is not part of a job's execution, so it has its own bound instead of the
-/// job's `timeout_secs` (#105).
-const STATIC_ANALYSIS_TIMEOUT: Duration = Duration::from_mins(10);
+/// Bound on each measurement tool: Valgrind, coverage, the `ASan` reports,
+/// gprof and static analysis. A job's `timeout_secs` bounds only the
+/// binary's runs (#68), so that a slow tool cannot make the ML-L look too
+/// slow; static analysis runs once per binary anyway (#105).
+const TOOL_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// Per-job state produced by `prepare` and consumed by the `run`/`teardown`
 /// phases. Exposed as `<DockerExecutor as LifecycleBackend>::Prepared`.
@@ -282,9 +283,9 @@ impl LifecycleBackend for DockerExecutor {
         let binary_config = &prepared.binary_config;
         let input = prepared.input.as_deref();
         let workspace = ctx.workspace;
-        // One deadline for the whole job, binary runs and tools alike, as the
-        // contract defines `timeout_secs`. Each step gets what is left; a tool
-        // that finds no time left fails and its metric is reported as missing.
+        // `timeout_secs` bounds the binary's runs, warm-up included (#68);
+        // each run gets what is left. The tools after them have their own
+        // bound, `TOOL_TIMEOUT`.
         let deadline = Instant::now() + ctx.timeout;
 
         // --- Execution metrics -----------------------------------------------
@@ -321,7 +322,7 @@ impl LifecycleBackend for DockerExecutor {
             && let Some(ref image) = config.valgrind_image
         {
             tracing::info!(image = %image, "running valgrind");
-            match valgrind::collect(image, binary_config, workspace, time_left(deadline)) {
+            match valgrind::collect(image, binary_config, workspace, TOOL_TIMEOUT) {
                 Ok(leaks) => {
                     tracing::info!(leaked_bytes = leaks, "valgrind complete");
                     #[expect(
@@ -341,7 +342,7 @@ impl LifecycleBackend for DockerExecutor {
 
         // --- ASan reports and gprof profile, for those instrumentations ------
         let asan_findings = if plan.read_asan_reports {
-            match asan::collect(run_image, workspace, time_left(deadline)) {
+            match asan::collect(run_image, workspace, TOOL_TIMEOUT) {
                 Ok(findings) => {
                     tracing::info!(errors = findings.len(), "ASan reports read");
                     Some(findings)
@@ -358,8 +359,7 @@ impl LifecycleBackend for DockerExecutor {
             && let Some(ref build) = self.build_config
         {
             tracing::info!(image = %build.image, "reading the gprof profile");
-            match gprof::collect(&build.image, &binary_config.path, workspace, time_left(deadline))
-            {
+            match gprof::collect(&build.image, &binary_config.path, workspace, TOOL_TIMEOUT) {
                 Ok(profile) => Some(profile),
                 Err(e) => {
                     tracing::warn!("gprof failed, the job reports no profile: {e:#}");
@@ -373,7 +373,7 @@ impl LifecycleBackend for DockerExecutor {
         // --- Optional: coverage ----------------------------------------------
         let coverage_line_pct = if let Some(ref image) = config.coverage_image {
             tracing::info!(image = %image, "running lcov coverage");
-            match coverage::collect(image, &binary_config.path, workspace, time_left(deadline)) {
+            match coverage::collect(image, &binary_config.path, workspace, TOOL_TIMEOUT) {
                 Ok(pct) => {
                     tracing::info!(line_pct = pct, "coverage complete");
                     Some(pct)
@@ -439,7 +439,7 @@ impl LifecycleBackend for DockerExecutor {
         let static_warnings = if let Some(ref image) = config.static_image {
             match self.static_cache.get_or_run(analysis_key.as_deref(), || {
                 tracing::info!(image = %image, file = %analysed_file, "running static analysis");
-                static_analysis::collect(image, analysed_file, workspace, STATIC_ANALYSIS_TIMEOUT)
+                static_analysis::collect(image, analysed_file, workspace, TOOL_TIMEOUT)
             }) {
                 Ok(warnings) => {
                     tracing::info!(warnings, "static_analysis complete");
@@ -568,9 +568,11 @@ fn time_left(deadline: Instant) -> Duration {
 /// `warmup_repetitions` of the request).
 ///
 /// All runs stay within the job's `deadline`; each run gets what is left of
-/// it. A run that fails to execute, or the deadline passing, fails the whole
-/// job even when earlier runs completed: the job asked for a number of runs,
-/// and a figure over fewer would not be the one requested. Only the first
+/// it. The deadline passing, before a run or during one, ends the job with
+/// [`TimedOut`], an ordinary run outcome (#68); a run that fails to execute
+/// fails the whole job. Either way no figure is reported even when earlier
+/// runs completed: the job asked for a number of runs, and a figure over
+/// fewer would not be the one requested. Only the first
 /// run's output is kept; every later one is compared with it on the spot, so
 /// memory does not grow with the number of runs.
 fn run_repeated(
@@ -584,22 +586,32 @@ fn run_repeated(
     let budget = |what: &str, i: u32, of: u32| {
         let left = time_left(deadline);
         if left.is_zero() {
-            anyhow::bail!(
-                "job timeout of {:?} exceeded before {what} run {i} of {of}",
-                ctx.timeout
-            );
+            return Err(anyhow::Error::new(TimedOut(format!(
+                "timeout of {}s exceeded before {what} run {i} of {of}",
+                ctx.timeout.as_secs()
+            ))));
         }
         Ok(left)
     };
+    // A run that fails once the deadline has passed was stopped by it.
+    let timed_out = |e: anyhow::Error, what: &str, i: u32, of: u32| {
+        if time_left(deadline).is_zero() {
+            anyhow::Error::new(TimedOut(format!(
+                "timeout of {}s exceeded during {what} run {i} of {of}: {e:#}",
+                ctx.timeout.as_secs()
+            )))
+        } else {
+            e.context(format!("{what} run {i} of {of}"))
+        }
+    };
     for i in 1..=warmup {
-        run_once(budget("warm-up", i, warmup)?)
-            .with_context(|| format!("warm-up run {i} of {warmup}"))?;
+        run_once(budget("warm-up", i, warmup)?).map_err(|e| timed_out(e, "warm-up", i, warmup))?;
     }
     let mut runs: Vec<run_binary::RunBinaryOutput> = Vec::new();
     let mut outputs_identical = true;
     for i in 1..=repetitions {
         let mut run = run_once(budget("measured", i, repetitions)?)
-            .with_context(|| format!("measured run {i} of {repetitions}"))?;
+            .map_err(|e| timed_out(e, "measured", i, repetitions))?;
         if let Some(first) = runs.first() {
             outputs_identical &= run.stdout == first.stdout;
             run.stdout = Vec::new();
@@ -815,7 +827,8 @@ mod tests {
             Ok(fake_run(20.0, ""))
         })
         .expect_err("five 20 ms runs cannot fit in 50 ms");
-        assert!(format!("{err:#}").contains("timeout"), "{err:#}");
+        assert!(super::super::is_timeout(&err), "a timeout, not a failure: {err:#}");
+        assert!(format!("{err:#}").contains("timeout of 0s exceeded"), "{err:#}");
         assert!(budgets.windows(2).all(|w| w[1] < w[0]), "each run gets what is left");
         assert!(budgets.len() < 6, "the job stops once the budget is spent");
     }
@@ -865,6 +878,24 @@ mod tests {
         })
         .expect_err("a run that cannot execute fails the job");
         assert!(format!("{err:#}").contains("measured run 2 of 3"), "{err:#}");
+        assert!(!super::super::is_timeout(&err), "a failure, not a timeout");
+    }
+
+    /// Verifies: SRS-PERF-004, SRS-INST-001
+    #[test]
+    fn a_run_stopped_by_the_deadline_is_a_timeout() {
+        let req = request(2, None, MeasurementMode::Latency);
+        let workspace = std::env::temp_dir();
+        let ctx =
+            JobContext { request: &req, workspace: &workspace, timeout: Duration::from_millis(30) };
+        let err = run_repeated(&ctx, Instant::now() + ctx.timeout, |budget| {
+            // As run_container does: the container is killed when its budget ends.
+            std::thread::sleep(budget);
+            anyhow::bail!("docker container 'sqt-1' timed out after {:.1}s", budget.as_secs_f64())
+        })
+        .expect_err("the first run outlasts the timeout");
+        assert!(super::super::is_timeout(&err), "{err:#}");
+        assert!(format!("{err:#}").contains("during measured run 1 of 2"), "{err:#}");
     }
 
     /// Verifies: SRS-FUNC-005, SRS-INST-001

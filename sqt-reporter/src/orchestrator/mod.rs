@@ -767,6 +767,18 @@ async fn session(
                 }
             }
 
+            // A job whose binary outlasted its timeout measured nothing of its
+            // runs. That is a qualification outcome (#68, ADD SDD-SEC-004):
+            // each constraint without a figure fails, naming the timeout,
+            // instead of the spec becoming an INFRA_ERROR.
+            let timed_out = (response.status == JobStatus::TimedOut).then(|| {
+                format!(
+                    "not measured: the job timed out on the Runner ({})",
+                    response.error.as_deref().unwrap_or("no details")
+                )
+            });
+            let unavailable = |default: &str| timed_out.clone().unwrap_or_else(|| default.into());
+
             // Capture result_consistent from the job output (SRS-REL-004).
             // Records true/false when the output block is present, or "null" when absent.
             let result_consistent_str = match response.output.as_ref().map(|o| o.result_consistent)
@@ -832,11 +844,11 @@ async fn session(
                             }
                             None => failing_outcome(
                                 name,
-                                client_side_metric_unavailable_reason(
+                                &unavailable(client_side_metric_unavailable_reason(
                                     response.output.is_some(),
                                     spec.reference_outputs.is_some(),
                                     spec.precision_reference.is_some(),
-                                ),
+                                )),
                             ),
                         };
                     }
@@ -861,6 +873,13 @@ async fn session(
                                     .insert("instrumentation".into(), "valgrind".into());
                                 outcome
                             }
+                            None if leak_response.status == JobStatus::TimedOut => failing_outcome(
+                                name,
+                                &format!(
+                                    "not measured: the Valgrind job timed out on the Runner ({})",
+                                    leak_response.error.as_deref().unwrap_or("no details")
+                                ),
+                            ),
                             None => {
                                 failing_outcome(name, "metric unavailable from the Valgrind job")
                             }
@@ -880,7 +899,7 @@ async fn session(
                                 .insert("result_consistent".into(), result_consistent_str.clone());
                             outcome
                         }
-                        None => failing_outcome(name, "metric unavailable"),
+                        None => failing_outcome(name, &unavailable("metric unavailable")),
                     }
                 })
                 .chain(spec.unreconcilable.iter().map(|u| failing_outcome(&u.metric, &u.reason)))
@@ -1254,6 +1273,7 @@ mod tests {
                 poll_interval_initial_secs: 1,
                 poll_interval_max_secs: 1,
                 request_timeout_secs: 30,
+                queue_timeout_secs: 3600,
             },
         )
         .expect("client builds");
