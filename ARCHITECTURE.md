@@ -214,7 +214,7 @@ SQT Reporter                            SQT Runner
    If empty → proceed with project-declared specs + emit diagnostic.
 
 3. Parse Strictdoc requirements from fetched docs; partition by
-   VERIFICATION (SRS-FUNC-018): non-Test → compliant by Runner
+   VERIFICATION_METHOD (SRS-FUNC-018): non-Test → compliant by Runner
    declaration, no further evaluation; Test → needs a registered spec
 
 4. Match registered specs to Test requirements by UID (SRS-MAINT-002)
@@ -535,7 +535,7 @@ RATIONALE: >>>
 Space processors like GR740 (quad-core Leon4) require efficient
 utilization of all available cores to meet performance requirements.
 <<<
-VERIFICATION: Test
+VERIFICATION_METHOD: Test
 RELATIONS:
 - TYPE: Parent
   VALUE: SYS-REQ-001
@@ -546,7 +546,7 @@ STATUS: Active
 TITLE: Model format support
 STATEMENT: The ML-L shall load and execute models in the model format of its declared API profile.
 RATIONALE: The API and the model format are selected in the ML Space Profile, not by the SQT.
-VERIFICATION: Test, Inspection
+VERIFICATION_METHOD: Test, Inspection
 RELATIONS:
 - TYPE: Parent
   VALUE: SYS-REQ-002
@@ -559,7 +559,7 @@ STATEMENT: >>>
 The ML-L shall execute inference on a ResNet-50 model with input size 224x224
 in less than 100ms on GR740 @ 250MHz.
 <<<
-VERIFICATION: Test
+VERIFICATION_METHOD: Test
 COMMENT: >>>
 This requirement is verified through performance benchmarking on target hardware.
 <<<
@@ -569,7 +569,7 @@ UID: REQ-ML-L-004
 STATUS: Active
 TITLE: Memory footprint
 STATEMENT: The ML-L runtime shall consume no more than 2MB of RAM during inference execution.
-VERIFICATION: Test, Analysis
+VERIFICATION_METHOD: Test, Analysis
 RELATIONS:
 - TYPE: Parent
   VALUE: SYS-REQ-005
@@ -582,14 +582,14 @@ UID: REQ-ML-L-NFR-001
 STATUS: Active
 TITLE: ECSS compliance
 STATEMENT: The ML-L shall be developed and qualified according to ECSS-E-ST-40C and ECSS-Q-ST-80C.
-VERIFICATION: Inspection, Review
+VERIFICATION_METHOD: Review_of_Design, Inspection
 
 [REQUIREMENT]
 UID: REQ-ML-L-NFR-002
 STATUS: Active
 TITLE: Code coverage
 STATEMENT: Unit test coverage shall achieve minimum 80% line coverage and 75% function coverage.
-VERIFICATION: Test
+VERIFICATION_METHOD: Test
 ```
 
 ### 4.2 Requirements Parsing Strategy
@@ -605,13 +605,13 @@ pub struct Requirement {
     pub uid: String,
     pub title: String,
     pub status: String,
-    pub verification_methods: Vec<String>,   // from the comma-separated VERIFICATION field
+    pub verification_methods: Vec<String>,   // from VERIFICATION_METHOD (or the older VERIFICATION) field
 }
 
 pub struct RequirementSet {
-    pub testable: Vec<Requirement>,                 // VERIFICATION contains "Test"
+    pub testable: Vec<Requirement>,                 // verification method includes "Test"
     pub compliant_by_declaration: Vec<Requirement>, // other methods only
-    pub unclassified: Vec<Requirement>,             // no VERIFICATION field
+    pub unclassified: Vec<Requirement>,             // no verification method field
 }
 ```
 

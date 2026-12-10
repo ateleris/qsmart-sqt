@@ -182,7 +182,10 @@ async fn main() {
     if let Some(ref docs) = server_config.docs {
         tracing::info!("docs directory: {}", docs.directory.display());
     } else {
-        tracing::info!("docs directory: not configured (GET /api/v1/docs will return 404)");
+        tracing::info!(
+            "docs directory: not configured (GET /api/v1/docs returns empty document and \
+             attachment lists)"
+        );
     }
 
     let tools = &server_config.docker.tools;

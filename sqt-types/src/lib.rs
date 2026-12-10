@@ -468,9 +468,13 @@ pub struct VersionResponse {
     pub api_version: String,
     /// Crate version of the runner binary (from `CARGO_PKG_VERSION`).
     pub runner_version: String,
-    /// Hardware target identifier configured in the runner, e.g. `"gr740-leon4"`.
+    /// Identifier of the target hardware the binary under test runs on, as
+    /// configured in the runner, e.g. `"gr740-leon4"`. The report's target
+    /// hardware identifier (SRS-DATA-003).
     pub target_id: String,
-    /// Operating system name, e.g. `"linux"` or `"macos"`.
+    /// Operating system of the target the binary under test runs on, e.g.
+    /// `"linux"` or `"RTEMS 6"`. The report's target OS identifier
+    /// (SRS-DATA-003); for the reference Runner, the host OS.
     pub os: String,
     /// Versions of key tools available on the runner, e.g. `{"onnxruntime": "1.17"}`.
     pub toolchain_versions: std::collections::HashMap<String, String>,
