@@ -56,6 +56,21 @@ info:
     - **`throughput`**: the backend batches repetitions to maximise pipeline
       utilisation. The response includes throughput in items per second.
 
+    ## Transport and Security
+
+    - **TLS.** The contract is carried over TLS (HTTPS) (SRS-IF-010, ADD
+      EI-1). The client verifies the Runner's server certificate, against the
+      system trust store or a CA certificate configured for the Runner.
+    - **Loopback exception.** Plain HTTP is permitted only to a Runner on the
+      local host (`localhost` or a loopback address). The client does not
+      send the bearer token over plain HTTP to any other host.
+    - **Authentication.** Every contract operation requires the bearer token
+      (`Authorization: Bearer <token>`, SRS-IF-006). The token is opaque. The
+      only operation without it is `GET /api/v1/health`, a monitoring
+      endpoint that returns no qualification data.
+    - **No mutual TLS.** The client authenticates with the bearer token, not
+      with a client certificate.
+
     ## Session Sequence
 
     A qualification run (a "session") calls the contract operations in this
@@ -99,8 +114,16 @@ info:
     name: Ateleris
 
 servers:
-  - url: http://localhost:8080
-    description: Local development / default
+  - url: https://{host}:{port}
+    description: >
+      Example only. The address of a Runner is deployment-specific and not
+      part of the contract. The contract is carried over TLS (SRS-IF-010);
+      plain HTTP is permitted only to a Runner on the local host (loopback).
+    variables:
+      host:
+        default: localhost
+      port:
+        default: "3000"
 
 security:
   - bearerAuth: []
