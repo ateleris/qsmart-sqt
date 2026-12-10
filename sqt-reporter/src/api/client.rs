@@ -844,6 +844,8 @@ mod tests {
             hardware: None,
             metrics: sqt_types::JobMetrics::default(),
             output: None,
+            asan_findings: None,
+            profile: None,
         }
     }
 

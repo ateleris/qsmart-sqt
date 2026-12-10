@@ -60,6 +60,8 @@ fn status(job_id: &str, status: JobStatus) -> JobStatusResponse {
             JobMetrics::default()
         },
         output: None,
+        asan_findings: None,
+        profile: None,
     }
 }
 

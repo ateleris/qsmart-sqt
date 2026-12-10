@@ -68,6 +68,8 @@ fn completed_job() -> JobStatusResponse {
             ..Default::default()
         },
         output: None,
+        asan_findings: None,
+        profile: None,
     }
 }
 

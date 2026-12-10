@@ -10,15 +10,15 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use sqt_types::{HardwareInfo, Instrumentation, JobMetrics, JobRequest};
+use sqt_types::{AsanFinding, HardwareInfo, Instrumentation, JobMetrics, JobRequest, Profile};
 
 use super::{BackendDescriptor, ExecutionOutcome, JobContext, LifecycleBackend};
 use crate::{
     config::{BinaryConfig, BuildConfig, ToolConfig},
     docker::{self, DockerRun, shell_quote},
     tools::{
-        binary_size, coverage, output_capture, repetition, run_binary, sonarqube, static_analysis,
-        valgrind,
+        asan, binary_size, coverage, gprof, output_capture, repetition, run_binary, sonarqube,
+        static_analysis, valgrind,
     },
 };
 
@@ -64,6 +64,10 @@ pub struct RawRun {
     /// `(critical, major)` issue counts from `SonarQube`, if queried.
     sonar_issues: Option<(i64, i64)>,
     static_warnings: Option<i64>,
+    /// The distinct `ASan` errors, for an `asan` job whose reports were read.
+    asan_findings: Option<Vec<AsanFinding>>,
+    /// The gprof profile of a `gprof` job.
+    profile: Option<Profile>,
 }
 
 impl DockerExecutor {
@@ -223,6 +227,11 @@ impl LifecycleBackend for DockerExecutor {
             bc.env
                 .entry("LD_LIBRARY_PATH".to_string())
                 .or_insert_with(|| ctx.workspace.display().to_string());
+            if ctx.request.instrumentation == Instrumentation::Asan {
+                // Keep running after an error and write the reports to the
+                // workspace, where `run` reads them.
+                bc.env.insert("ASAN_OPTIONS".to_string(), asan::options(ctx.workspace));
+            }
             bc
         } else {
             self.binary_config.clone()
@@ -297,6 +306,37 @@ impl LifecycleBackend for DockerExecutor {
                 }
                 Err(e) => {
                     tracing::warn!("valgrind failed, skipping memory.leaks_bytes: {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        // --- ASan reports and gprof profile, for those instrumentations ------
+        let asan_findings = if plan.read_asan_reports {
+            match asan::collect(run_image, workspace, time_left(deadline)) {
+                Ok(findings) => {
+                    tracing::info!(errors = findings.len(), "ASan reports read");
+                    Some(findings)
+                }
+                Err(e) => {
+                    tracing::warn!("ASan reports unreadable, skipping memory.asan_errors: {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let profile = if plan.read_gprof_profile
+            && let Some(ref build) = self.build_config
+        {
+            tracing::info!(image = %build.image, "reading the gprof profile");
+            match gprof::collect(&build.image, &binary_config.path, workspace, time_left(deadline))
+            {
+                Ok(profile) => Some(profile),
+                Err(e) => {
+                    tracing::warn!("gprof failed, the job reports no profile: {e:#}");
                     None
                 }
             }
@@ -386,6 +426,8 @@ impl LifecycleBackend for DockerExecutor {
             binary_size_kb,
             sonar_issues,
             static_warnings,
+            asan_findings,
+            profile,
         })
     }
 
@@ -422,6 +464,10 @@ impl LifecycleBackend for DockerExecutor {
                 cpu_count(self.hardware.cores, docker::daemon_cpu_count(), local_cpu_count()),
             ),
             memory_leaks_bytes: raw.leaks_bytes,
+            memory_asan_errors: raw
+                .asan_findings
+                .as_ref()
+                .map(|f| i64::try_from(f.len()).unwrap_or(i64::MAX)),
             coverage_line_pct: raw.coverage_line_pct,
             binary_size_kb: raw.binary_size_kb,
             harness_docker_overhead_ms: raw.primary.docker_overhead_ms,
@@ -431,7 +477,12 @@ impl LifecycleBackend for DockerExecutor {
             ..Default::default()
         };
 
-        Ok(ExecutionOutcome { metrics, output })
+        Ok(ExecutionOutcome {
+            metrics,
+            output,
+            asan_findings: raw.asan_findings,
+            profile: raw.profile,
+        })
     }
 
     /// Tool containers run as root and leave root-owned files in the job's
@@ -565,10 +616,21 @@ fn normalize_cpu_pct(raw_pct: Option<f64>, cpus: u32) -> Option<f64> {
 }
 
 /// What the reference Runner does for one `instrumentation` value.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstrumentationPlan {
     /// Run the binary under Valgrind memcheck and report `memory.leaks_bytes`.
     pub run_valgrind: bool,
+    /// Read the `ASan` reports of the runs and report `memory.asan_errors`
+    /// and `asan_findings`.
+    pub read_asan_reports: bool,
+    /// Read the gprof profile of the last run and report it as `profile`.
+    pub read_gprof_profile: bool,
+}
+
+impl InstrumentationPlan {
+    /// Only the timed runs: nothing beyond them is run or read.
+    const TIMED_RUNS: Self =
+        Self { run_valgrind: false, read_asan_reports: false, read_gprof_profile: false };
 }
 
 /// The one place that maps `instrumentation` to what the reference Runner
@@ -576,12 +638,12 @@ pub struct InstrumentationPlan {
 /// instrumentations of the measured binary; they run whenever their tool is
 /// configured, whatever the value.
 ///
-/// | Value | Needs | Runs | `memory.leaks_bytes` |
+/// | Value | Needs | Runs | Reports beyond the timed runs |
 /// |---|---|---|---|
-/// | `none` | - | timed runs of the binary as built with `-O2` | null |
-/// | `valgrind` | a Valgrind image | timed runs, then one run under memcheck | memcheck's figure |
-/// | `asan` | build mode (compiled with `-fsanitize=address`) | timed runs of the `ASan` binary | null |
-/// | `gprof` | build mode (compiled with `-pg`) | timed runs of the profiled binary | null |
+/// | `none` | - | timed runs of the binary as built with `-O2` | - |
+/// | `valgrind` | a Valgrind image | timed runs, then one run under memcheck | `memory.leaks_bytes` |
+/// | `asan` | build mode (compiled with `-fsanitize=address`) | timed runs of the `ASan` binary | `memory.asan_errors`, `asan_findings` |
+/// | `gprof` | build mode (compiled with `-pg`) | timed runs of the profiled binary | `profile` (of the last run) |
 ///
 /// # Errors
 ///
@@ -595,16 +657,19 @@ pub fn instrumentation_plan(
     valgrind_configured: bool,
 ) -> Result<InstrumentationPlan> {
     match instrumentation {
-        Instrumentation::None => Ok(InstrumentationPlan { run_valgrind: false }),
+        Instrumentation::None => Ok(InstrumentationPlan::TIMED_RUNS),
         Instrumentation::Valgrind if valgrind_configured => {
-            Ok(InstrumentationPlan { run_valgrind: true })
+            Ok(InstrumentationPlan { run_valgrind: true, ..InstrumentationPlan::TIMED_RUNS })
         }
         Instrumentation::Valgrind => anyhow::bail!(
             "instrumentation 'valgrind' is not available: this Runner has no Valgrind image \
              (tools.valgrind.image)"
         ),
-        Instrumentation::Asan | Instrumentation::Gprof if build_mode => {
-            Ok(InstrumentationPlan { run_valgrind: false })
+        Instrumentation::Asan if build_mode => {
+            Ok(InstrumentationPlan { read_asan_reports: true, ..InstrumentationPlan::TIMED_RUNS })
+        }
+        Instrumentation::Gprof if build_mode => {
+            Ok(InstrumentationPlan { read_gprof_profile: true, ..InstrumentationPlan::TIMED_RUNS })
         }
         Instrumentation::Asan | Instrumentation::Gprof => anyhow::bail!(
             "instrumentation '{}' is not available: this Runner runs a pre-built binary and has \
@@ -621,7 +686,12 @@ pub fn instrumentation_plan(
 fn instrumentation_flags(instrumentation: &Instrumentation) -> &'static [&'static str] {
     match instrumentation {
         Instrumentation::None => &["-O2"],
-        Instrumentation::Asan => &["-fsanitize=address", "-g", "-O1"],
+        // Recoverable, so that with `halt_on_error=0` a run reports every
+        // error, not only the first; `-static-libasan` links the runtime in,
+        // so the run image needs no libasan (GCC, the default compiler).
+        Instrumentation::Asan => {
+            &["-fsanitize=address", "-fsanitize-recover=address", "-static-libasan", "-g", "-O1"]
+        }
         Instrumentation::Valgrind => &["-g", "-O1"],
         Instrumentation::Gprof => &["-pg", "-g", "-O2"],
     }
@@ -764,20 +834,32 @@ mod tests {
 
     /// Verifies: SRS-FUNC-005, SRS-INST-001
     #[test]
-    fn valgrind_runs_only_when_the_job_asks_for_it() {
+    fn each_instrumentation_runs_and_reads_only_its_own_tool() {
         let plan = |i, build, valgrind| instrumentation_plan(&i, build, valgrind).ok();
-        let valgrind = Some(InstrumentationPlan { run_valgrind: true });
-        let no_valgrind = Some(InstrumentationPlan { run_valgrind: false });
+        let timed = InstrumentationPlan::TIMED_RUNS;
+        let valgrind = Some(InstrumentationPlan { run_valgrind: true, ..timed });
         for build in [false, true] {
             assert_eq!(
                 plan(Instrumentation::None, build, true),
-                no_valgrind,
+                Some(InstrumentationPlan::TIMED_RUNS),
                 "none, build {build}"
             );
             assert_eq!(plan(Instrumentation::Valgrind, build, true), valgrind, "build {build}");
         }
-        assert_eq!(plan(Instrumentation::Asan, true, true), no_valgrind);
-        assert_eq!(plan(Instrumentation::Gprof, true, true), no_valgrind);
+        assert_eq!(
+            plan(Instrumentation::Asan, true, true),
+            Some(InstrumentationPlan {
+                read_asan_reports: true,
+                ..InstrumentationPlan::TIMED_RUNS
+            })
+        );
+        assert_eq!(
+            plan(Instrumentation::Gprof, true, true),
+            Some(InstrumentationPlan {
+                read_gprof_profile: true,
+                ..InstrumentationPlan::TIMED_RUNS
+            })
+        );
     }
 
     /// Verifies: SRS-FUNC-005, SRS-INST-001

@@ -6,7 +6,7 @@
 use std::{collections::HashMap, path::Path, time::Duration};
 
 use anyhow::{Context, Result};
-use sqt_types::{HardwareInfo, JobMetrics, JobOutput, JobRequest};
+use sqt_types::{AsanFinding, HardwareInfo, JobMetrics, JobOutput, JobRequest, Profile};
 
 pub mod docker;
 
@@ -17,6 +17,10 @@ pub struct ExecutionOutcome {
     pub metrics: JobMetrics,
     /// The binary's inference output, if it produced any.
     pub output: Option<JobOutput>,
+    /// The distinct `ASan` errors of an `asan` job.
+    pub asan_findings: Option<Vec<AsanFinding>>,
+    /// The profile of a `gprof` job.
+    pub profile: Option<Profile>,
 }
 
 /// Backend-agnostic bundle of everything a backend needs to run one job.

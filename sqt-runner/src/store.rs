@@ -12,7 +12,10 @@ use std::{
     },
 };
 
-use sqt_types::{JobMetrics, JobOutput, JobRequest, JobStatus, MeasurementMode, WorkloadType};
+use sqt_types::{
+    AsanFinding, JobMetrics, JobOutput, JobRequest, JobStatus, MeasurementMode, Profile,
+    WorkloadType,
+};
 use tokio::sync::RwLock;
 
 /// Gives every accepted job its place in the order of submission.
@@ -47,6 +50,10 @@ pub struct JobState {
     pub metrics: Option<JobMetrics>,
     /// Inference output, once the job has run.
     pub output: Option<JobOutput>,
+    /// The distinct `ASan` errors of an `asan` job, once it has run.
+    pub asan_findings: Option<Vec<AsanFinding>>,
+    /// The profile of a `gprof` job, once it has run.
+    pub profile: Option<Profile>,
 }
 
 impl JobState {
@@ -66,6 +73,8 @@ impl JobState {
             error: None,
             metrics: None,
             output: None,
+            asan_findings: None,
+            profile: None,
         }
     }
 }
