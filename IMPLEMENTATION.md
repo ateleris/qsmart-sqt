@@ -85,7 +85,10 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   settings) into jobs; submits and polls the
   jobs concurrently, holding a `max_concurrent_jobs` permit from submit to
   completion (SRS-PERF-001/002), then evaluates; INFRA_ERROR outcome category,
-  including a failed submit, that does not abort the run (SRS-OPS-006); on a first SIGTERM/Ctrl-C it stops
+  including a failed submit, that does not abort the run (SRS-OPS-006); after a
+  successful primary job, one tooling job per instrumentation a spec needs
+  (valgrind, asan, gprof, coverage), and NOT_SUPPORTED for one the Runner
+  refuses at submission (400 VALIDATION_ERROR); on a first SIGTERM/Ctrl-C it stops
   submitting and awaits the jobs already running, which are evaluated; a second
   signal stops waiting; the partial run is persisted and the exit status is 2
   (SRS-OPS-008). A run that stops before evaluation (incompatible contract

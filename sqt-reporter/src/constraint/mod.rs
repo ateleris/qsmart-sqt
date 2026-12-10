@@ -128,6 +128,14 @@ pub enum Constraint {
         /// Threshold as a count.
         count: i64,
     },
+    /// Distinct errors `AddressSanitizer` found; measured by an `asan` job.
+    /// Wire name: `memory.asan_errors`.
+    MemoryAsanErrors {
+        /// Comparison operator.
+        op: Op,
+        /// Threshold as a count.
+        count: i64,
+    },
 
     // -- CPU ------------------------------------------------------------------
     /// Normalised CPU utilisation 0–100 % (wire name: `cpu.avg_normalized_pct`).
@@ -367,6 +375,7 @@ impl Constraint {
             "memory.leaks_bytes" => Self::MemoryLeaks { op, bytes: value },
             "memory.stack_kb" => Self::MemoryStackKb { op, kb: value },
             "memory.heap_allocations" => Self::MemoryHeapAllocations { op, count: value as i64 },
+            "memory.asan_errors" => Self::MemoryAsanErrors { op, count: value as i64 },
             "cpu.avg_normalized_pct" => Self::CpuAvgNormalizedPct { op, pct: value },
             "coverage.line_pct" => Self::CoverageLinePct { op, pct: value },
             "coverage.branch_pct" => Self::CoverageBranchPct { op, pct: value },
@@ -403,6 +412,7 @@ impl Constraint {
             Self::MemoryLeaks { .. } => "memory.leaks_bytes",
             Self::MemoryStackKb { .. } => "memory.stack_kb",
             Self::MemoryHeapAllocations { .. } => "memory.heap_allocations",
+            Self::MemoryAsanErrors { .. } => "memory.asan_errors",
             Self::CpuAvgNormalizedPct { .. } => "cpu.avg_normalized_pct",
             Self::CoverageLinePct { .. } => "coverage.line_pct",
             Self::CoverageBranchPct { .. } => "coverage.branch_pct",
@@ -472,6 +482,7 @@ impl Constraint {
             | Self::MemoryLeaks { op, .. }
             | Self::MemoryStackKb { op, .. }
             | Self::MemoryHeapAllocations { op, .. }
+            | Self::MemoryAsanErrors { op, .. }
             | Self::CpuAvgNormalizedPct { op, .. }
             | Self::CoverageLinePct { op, .. }
             | Self::CoverageBranchPct { op, .. }
@@ -500,7 +511,9 @@ impl Constraint {
             | Self::StaticWarnings { value, .. }
             | Self::StaticCriticalIssues { value, .. }
             | Self::StaticMajorIssues { value, .. } => *value as f64,
-            Self::MemoryHeapAllocations { count, .. } => *count as f64,
+            Self::MemoryHeapAllocations { count, .. } | Self::MemoryAsanErrors { count, .. } => {
+                *count as f64
+            }
             Self::ExecutionTime { ms, .. }
             | Self::TimeLatencyP50Ms { ms, .. }
             | Self::TimeLatencyP95Ms { ms, .. }
@@ -679,6 +692,7 @@ mod tests {
             ("memory.leaks_bytes", 0.0),
             ("memory.stack_kb", 64.0),
             ("memory.heap_allocations", 0.0),
+            ("memory.asan_errors", 0.0),
             ("cpu.avg_normalized_pct", 80.0),
             ("coverage.line_pct", 85.0),
             ("coverage.branch_pct", 70.0),

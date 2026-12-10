@@ -180,77 +180,233 @@ struct JobOutcome {
     /// Per-group server timeout (seconds), threaded back for evidence/reporting.
     timeout_secs: u64,
     result: Result<sqt_types::JobStatusResponse>,
-    /// The group's Valgrind job, if it has one and it was started (#90).
-    leak_job: Option<LeakJob>,
+    /// The group's tooling jobs that were started, in order (#90, #103).
+    tooling: Vec<ToolingJob>,
 }
 
-/// The follow-up job that measures `memory.leaks_bytes` (#90).
-struct LeakJob {
+/// A job that measures the group's workload with an instrumentation, after
+/// its primary job (#90, #103): the primary job measures only the
+/// uninstrumented binary, since an instrumented run is never representative.
+struct ToolingJob {
+    instrumentation: Instrumentation,
     /// `Some` once the Runner accepted the job.
     job_id: Option<String>,
     result: Result<sqt_types::JobStatusResponse>,
 }
 
 /// One group's work for [`submit_and_poll_all`]: the key, the primary job
-/// request, its timeout in seconds, and the Valgrind job request if a spec of
-/// the group has a `memory.leaks_bytes` constraint.
-type GroupItem = (GroupKey, JobRequest, u64, Option<JobRequest>);
+/// request, its timeout in seconds, and the tooling job requests its specs
+/// need, in the order they run.
+type GroupItem = (GroupKey, JobRequest, u64, Vec<JobRequest>);
 
-/// The metric only a Valgrind job reports (contract: `instrumentation`).
-const LEAKS_METRIC: &str = "memory.leaks_bytes";
+/// The tooling instrumentations, in the order their jobs run.
+const TOOLING: [Instrumentation; 4] = [
+    Instrumentation::Valgrind,
+    Instrumentation::Asan,
+    Instrumentation::Gprof,
+    Instrumentation::Coverage,
+];
 
-/// True if any spec of a group constrains `memory.leaks_bytes`.
-fn needs_leak_job(specs: &[&TestSpec]) -> bool {
-    specs.iter().any(|s| s.constraints.iter().any(|c| c.metric_name() == LEAKS_METRIC))
-}
-
-/// The Valgrind job of a group: the primary request with `instrumentation:
-/// valgrind`, run once. Its timing is never evaluated, so no warm-up and a
-/// single repetition suffice; memcheck measures the leaks in its own run.
-fn leak_job_request(primary: &JobRequest) -> JobRequest {
-    JobRequest {
-        instrumentation: Instrumentation::Valgrind,
-        repetitions: 1,
-        warmup_repetitions: Some(0),
-        ..primary.clone()
+/// The instrumentation whose job alone reports `metric` (contract:
+/// `Instrumentation`), or `None` for a metric of the primary job.
+fn instrumentation_of(metric: &str) -> Option<Instrumentation> {
+    match metric {
+        "memory.leaks_bytes" => Some(Instrumentation::Valgrind),
+        "memory.asan_errors" => Some(Instrumentation::Asan),
+        m if m.starts_with("coverage.") => Some(Instrumentation::Coverage),
+        _ => None,
     }
 }
 
-/// The Valgrind job runs only after the primary job ran successfully: it
+/// How the tooling job of `instrumentation` is named in messages.
+fn tool_name(instrumentation: &Instrumentation) -> &'static str {
+    match instrumentation {
+        Instrumentation::None => "primary",
+        Instrumentation::Valgrind => "Valgrind",
+        Instrumentation::Asan => "ASan",
+        Instrumentation::Gprof => "gprof",
+        Instrumentation::Coverage => "coverage",
+    }
+}
+
+/// The tooling instrumentations `spec` needs: those its constraints' metrics
+/// come from and those it requests, in [`TOOLING`] order.
+fn spec_instrumentations(spec: &TestSpec) -> Vec<Instrumentation> {
+    TOOLING
+        .into_iter()
+        .filter(|i| {
+            spec.instrumentation.contains(i)
+                || spec
+                    .constraints
+                    .iter()
+                    .any(|c| instrumentation_of(c.metric_name()).as_ref() == Some(i))
+        })
+        .collect()
+}
+
+/// The tooling instrumentations any spec of a group needs, in [`TOOLING`] order.
+fn group_instrumentations(specs: &[&TestSpec]) -> Vec<Instrumentation> {
+    let needed: Vec<Instrumentation> =
+        specs.iter().flat_map(|s| spec_instrumentations(s)).collect();
+    TOOLING.into_iter().filter(|i| needed.contains(i)).collect()
+}
+
+/// A tooling job: the primary request with `instrumentation`, run once. Its
+/// timing is never evaluated, so no warm-up and a single repetition suffice.
+fn tooling_job_request(primary: &JobRequest, instrumentation: Instrumentation) -> JobRequest {
+    JobRequest { instrumentation, repetitions: 1, warmup_repetitions: Some(0), ..primary.clone() }
+}
+
+/// The tooling jobs run only after the primary job ran successfully: it
 /// completed and the binary exited with 0. Otherwise the binary does not
-/// work, a leak figure would mean nothing, and the spec fails on the primary
-/// job already.
+/// work, an instrumented figure would mean nothing, and the spec fails on the
+/// primary job already.
 fn primary_succeeded(result: &Result<sqt_types::JobStatusResponse>) -> bool {
     matches!(result, Ok(r) if r.status == JobStatus::Complete && r.metrics.return_code == Some(0))
 }
 
-/// Submit and poll a group's Valgrind job. A termination signal before the
+/// Submit and poll one tooling job. A termination signal before the
 /// submission skips it; a second one stops the polling.
-async fn run_leak_job(
+async fn run_tooling_job(
     client: &ApiClient,
     request: &JobRequest,
     timeout_secs: u64,
     shutdown: &CancellationToken,
     abort: &CancellationToken,
-) -> LeakJob {
+) -> ToolingJob {
+    let instrumentation = request.instrumentation.clone();
+    let tool = tool_name(&instrumentation);
     if shutdown.is_cancelled() {
-        return LeakJob {
+        return ToolingJob {
+            instrumentation,
             job_id: None,
-            result: Err(anyhow::anyhow!("shutdown received before the Valgrind job was submitted")),
+            result: Err(anyhow::anyhow!("shutdown received before the {tool} job was submitted")),
         };
     }
     let job_id = match client.submit_job(request).await {
         Ok(id) => id,
-        Err(e) => return LeakJob { job_id: None, result: Err(e) },
+        Err(e) => return ToolingJob { instrumentation, job_id: None, result: Err(e) },
     };
-    tracing::info!(use_case = ?request.use_case, job_id = %job_id, "submitted Valgrind job");
+    tracing::info!(use_case = ?request.use_case, job_id = %job_id, "submitted {tool} job");
     let poll_timeout = Duration::from_secs(timeout_secs + 60);
     let result = tokio::select! {
         res = client.wait_for_job(&job_id, poll_timeout) => res,
         () = abort.cancelled() =>
             Err(anyhow::anyhow!("second shutdown signal received while waiting for job {job_id}")),
     };
-    LeakJob { job_id: Some(job_id), result }
+    ToolingJob { instrumentation, job_id: Some(job_id), result }
+}
+
+/// A tooling job that broke: its submission or polling failed for another
+/// reason than the Runner refusing the instrumentation, or it ended `failed`.
+/// Returns the error code and message; the spec is then an `INFRA_ERROR`, as
+/// for the primary job.
+fn tooling_failure(job: &ToolingJob) -> Option<(&'static str, String)> {
+    match &job.result {
+        Err(e) if crate::api::client::validation_refusal(e).is_some() => None,
+        Err(e) => Some(("TRANSPORT_ERROR", e.to_string())),
+        Ok(r) if r.status == JobStatus::Failed => Some((
+            "RUNNER_JOB_FAILED",
+            r.error.clone().unwrap_or_else(|| "job failed with no error details".into()),
+        )),
+        Ok(_) => None,
+    }
+}
+
+/// The outcome of `constraint`, whose metric only the tooling job of
+/// `instrumentation` reports. `job` is `None` when the job never ran.
+fn tooling_outcome(
+    constraint: &crate::constraint::Constraint,
+    instrumentation: &Instrumentation,
+    job: Option<&ToolingJob>,
+) -> ConstraintOutcome {
+    let name = constraint.metric_name();
+    let tool = tool_name(instrumentation);
+    let Some(job) = job else {
+        return failing_outcome(
+            name,
+            &format!(
+                "not measured: the {tool} job runs only after the primary job succeeded \
+                 (completed with return code 0)"
+            ),
+        );
+    };
+    let response = match &job.result {
+        Ok(r) => r,
+        Err(e) => {
+            return match crate::api::client::validation_refusal(e) {
+                Some(reason) => ConstraintOutcome::not_supported(
+                    name,
+                    &format!("the Runner refused the {tool} job: {reason}"),
+                ),
+                None => failing_outcome(name, &e.to_string()),
+            };
+        }
+    };
+    match response.metrics.get(name) {
+        Some(value) => {
+            let mut outcome = evaluate(value, constraint);
+            if let Some(id) = &job.job_id {
+                outcome.evidence.insert("job_id".into(), id.clone());
+            }
+            outcome.evidence.insert(
+                "instrumentation".into(),
+                crate::report::instrumentation_name(instrumentation),
+            );
+            outcome
+        }
+        None if response.status == JobStatus::TimedOut => failing_outcome(
+            name,
+            &format!(
+                "not measured: the {tool} job timed out on the Runner ({})",
+                response.error.as_deref().unwrap_or("no details")
+            ),
+        ),
+        None => failing_outcome(name, &format!("metric unavailable from the {tool} job")),
+    }
+}
+
+/// The outcome of an instrumentation a spec requests for its evidence (#103):
+/// passed once its job completed, whose response is then evidence.
+fn requested_outcome(
+    instrumentation: &Instrumentation,
+    job: Option<&ToolingJob>,
+) -> ConstraintOutcome {
+    let name = format!("instrumentation.{}", crate::report::instrumentation_name(instrumentation));
+    let tool = tool_name(instrumentation);
+    let Some(job) = job else {
+        return failing_outcome(
+            &name,
+            &format!(
+                "not run: the {tool} job runs only after the primary job succeeded \
+                 (completed with return code 0)"
+            ),
+        );
+    };
+    match &job.result {
+        Err(e) => match crate::api::client::validation_refusal(e) {
+            Some(reason) => ConstraintOutcome::not_supported(
+                &name,
+                &format!("the Runner refused the {tool} job: {reason}"),
+            ),
+            None => failing_outcome(&name, &e.to_string()),
+        },
+        Ok(r) if r.status == JobStatus::Complete => ConstraintOutcome {
+            passed: true,
+            actual: f64::NAN,
+            expected: f64::NAN,
+            message: format!("{name}: the {tool} job completed; its response is evidence: PASS"),
+            evidence: job.job_id.iter().map(|id| ("job_id".to_string(), id.clone())).collect(),
+        },
+        Ok(r) => failing_outcome(
+            &name,
+            &format!(
+                "the {tool} job ended {:?} ({})",
+                r.status,
+                r.error.as_deref().unwrap_or("no details")
+            ),
+        ),
+    }
 }
 
 /// How many jobs to keep in flight: the configured bound (SRS-PERF-002),
@@ -375,9 +531,9 @@ pub fn blocked_run(
 /// by its job timeout (SRS-PERF-004). `abort` (a second signal) also stops the
 /// polling at once.
 ///
-/// A group with a Valgrind job runs it after its primary job, under the same
-/// permit, and only if the primary job succeeded (#90): a pipeline, so a
-/// binary that does not run costs no Valgrind run.
+/// A group's tooling jobs run one after the other after its primary job,
+/// under the same permit, and only if the primary job succeeded (#90, #103):
+/// a pipeline, so a binary that does not run costs no instrumented run.
 ///
 /// Returns one [`JobOutcome`] per group; individual submit/poll failures are
 /// carried in `result` rather than aborting the whole session.
@@ -388,7 +544,7 @@ async fn submit_and_poll_all(
     abort: &CancellationToken,
     group_items: &[GroupItem],
 ) -> Vec<JobOutcome> {
-    let tasks = group_items.iter().map(|(key, request, timeout_secs, leak_request)| {
+    let tasks = group_items.iter().map(|(key, request, timeout_secs, tooling_requests)| {
         let semaphore = Arc::clone(semaphore);
         let timeout_secs = *timeout_secs;
         async move {
@@ -399,7 +555,7 @@ async fn submit_and_poll_all(
                     job_id: None,
                     timeout_secs,
                     result: Err(anyhow::anyhow!("concurrency semaphore closed")),
-                    leak_job: None,
+                    tooling: Vec::new(),
                 };
             };
             if shutdown.is_cancelled() {
@@ -408,7 +564,7 @@ async fn submit_and_poll_all(
                     job_id: None,
                     timeout_secs,
                     result: Err(anyhow::anyhow!("shutdown received before submit")),
-                    leak_job: None,
+                    tooling: Vec::new(),
                 };
             }
             let job_id = match client.submit_job(request).await {
@@ -419,7 +575,7 @@ async fn submit_and_poll_all(
                         job_id: None,
                         timeout_secs,
                         result: Err(e),
-                        leak_job: None,
+                        tooling: Vec::new(),
                     };
                 }
             };
@@ -431,13 +587,16 @@ async fn submit_and_poll_all(
                 () = abort.cancelled() =>
                     Err(anyhow::anyhow!("second shutdown signal received while waiting for job {job_id}")),
             };
-            let leak_job = match leak_request {
-                Some(leak_request) if primary_succeeded(&result) => Some(
-                    run_leak_job(client, leak_request, timeout_secs, shutdown, abort).await,
-                ),
-                _ => None,
-            };
-            JobOutcome { key: key.clone(), job_id: Some(job_id), timeout_secs, result, leak_job }
+            let mut tooling = Vec::new();
+            if primary_succeeded(&result) {
+                for tooling_request in tooling_requests {
+                    tooling.push(
+                        run_tooling_job(client, tooling_request, timeout_secs, shutdown, abort)
+                            .await,
+                    );
+                }
+            }
+            JobOutcome { key: key.clone(), job_id: Some(job_id), timeout_secs, result, tooling }
         }
     });
     futures::future::join_all(tasks).await
@@ -633,8 +792,11 @@ async fn session(
             let (workload_type, input, measurement) = key;
             let request = build_job_request(workload_type, input.as_ref(), measurement, group);
             let timeout_secs = request.timeout_secs.unwrap_or(30);
-            let leak_request = needs_leak_job(group).then(|| leak_job_request(&request));
-            (key.clone(), request, timeout_secs, leak_request)
+            let tooling = group_instrumentations(group)
+                .into_iter()
+                .map(|i| tooling_job_request(&request, i))
+                .collect();
+            (key.clone(), request, timeout_secs, tooling)
         })
         .collect();
 
@@ -664,19 +826,21 @@ async fn session(
     // evaluation below expects.
     let mut job_ids: HashMap<GroupKey, (String, u64)> = HashMap::new();
     let mut job_responses: HashMap<GroupKey, Result<sqt_types::JobStatusResponse>> = HashMap::new();
-    let mut leak_jobs: HashMap<GroupKey, LeakJob> = HashMap::new();
+    let mut tooling_jobs: HashMap<GroupKey, Vec<ToolingJob>> = HashMap::new();
     for mut outcome in outcomes {
-        if let Some(leak_job) = outcome.leak_job.take() {
-            match &leak_job.result {
+        let tooling = std::mem::take(&mut outcome.tooling);
+        for job in &tooling {
+            let tool = tool_name(&job.instrumentation);
+            match &job.result {
                 Ok(resp) => {
-                    tracing::info!(job_id = ?leak_job.job_id, status = ?resp.status, "Valgrind job finished");
+                    tracing::info!(job_id = ?job.job_id, status = ?resp.status, "{tool} job finished");
                 }
                 Err(e) => {
-                    tracing::warn!(job_id = ?leak_job.job_id, error = %e, "Valgrind job submit/poll failed");
+                    tracing::warn!(job_id = ?job.job_id, error = %e, "{tool} job submit/poll failed");
                 }
             }
-            leak_jobs.insert(outcome.key.clone(), leak_job);
         }
+        tooling_jobs.insert(outcome.key.clone(), tooling);
         if let Some(ref job_id) = outcome.job_id {
             job_ids.insert(outcome.key.clone(), (job_id.clone(), outcome.timeout_secs));
         }
@@ -740,29 +904,24 @@ async fn session(
                 return SpecResult::infra_error(spec.clone(), msg, evidence);
             }
 
-            // The Valgrind job of a spec with a leak constraint (#90). Its
-            // infrastructure failure makes the spec an INFRA_ERROR, like the
-            // primary job's would.
-            let leak_job = leak_jobs.get(&key);
-            if let Some(leak_job) = leak_job {
-                let job_id = leak_job.job_id.as_deref();
-                let failure = match &leak_job.result {
-                    Err(e) => Some(("TRANSPORT_ERROR", e.to_string())),
-                    Ok(r) if r.status == JobStatus::Failed => Some((
-                        "RUNNER_JOB_FAILED",
-                        r.error
-                            .clone()
-                            .unwrap_or_else(|| "job failed with no error details".into()),
-                    )),
-                    Ok(_) => None,
-                };
-                if let Some((code, message)) = failure
-                    && spec.constraints.iter().any(|c| c.metric_name() == LEAKS_METRIC)
-                {
-                    let mut evidence = infra_error_evidence(&message, job_id);
+            // The tooling jobs of the spec (#90, #103). One that broke makes
+            // the spec an INFRA_ERROR, like the primary job would; one the
+            // Runner refused makes what it measures NOT_SUPPORTED, below.
+            let tooling = tooling_jobs.get(&key);
+            let tooling_job = |i: &Instrumentation| {
+                tooling.and_then(|jobs| jobs.iter().find(|j| &j.instrumentation == i))
+            };
+            for instrumentation in spec_instrumentations(spec) {
+                let Some(job) = tooling_job(&instrumentation) else { continue };
+                if let Some((code, message)) = tooling_failure(job) {
+                    let tool = tool_name(&instrumentation);
+                    let mut evidence = infra_error_evidence(&message, job.job_id.as_deref());
                     evidence.insert("error_code".to_string(), code.to_string());
-                    evidence.insert("instrumentation".to_string(), "valgrind".to_string());
-                    let msg = format!("{code} (Valgrind job for {LEAKS_METRIC}): {message}");
+                    evidence.insert(
+                        "instrumentation".to_string(),
+                        crate::report::instrumentation_name(&instrumentation),
+                    );
+                    let msg = format!("{code} ({tool} job): {message}");
                     return SpecResult::infra_error(spec.clone(), msg, evidence);
                 }
             }
@@ -852,38 +1011,15 @@ async fn session(
                             ),
                         };
                     }
-                    // memory.leaks_bytes comes from the Valgrind job (#90); a
-                    // primary job that did not succeed started none.
-                    if name == LEAKS_METRIC {
-                        let Some(LeakJob { job_id, result: Ok(leak_response) }) = leak_job else {
-                            return failing_outcome(
-                                name,
-                                "not measured: the Valgrind job runs only after the primary job \
-                                 succeeded (completed with return code 0)",
-                            );
-                        };
-                        return match leak_response.metrics.get(name) {
-                            Some(value) => {
-                                let mut outcome = evaluate(value, constraint);
-                                if let Some(id) = job_id {
-                                    outcome.evidence.insert("job_id".into(), id.clone());
-                                }
-                                outcome
-                                    .evidence
-                                    .insert("instrumentation".into(), "valgrind".into());
-                                outcome
-                            }
-                            None if leak_response.status == JobStatus::TimedOut => failing_outcome(
-                                name,
-                                &format!(
-                                    "not measured: the Valgrind job timed out on the Runner ({})",
-                                    leak_response.error.as_deref().unwrap_or("no details")
-                                ),
-                            ),
-                            None => {
-                                failing_outcome(name, "metric unavailable from the Valgrind job")
-                            }
-                        };
+                    // A metric only a tooling job reports comes from that job
+                    // (#90, #103); a primary job that did not succeed started
+                    // none.
+                    if let Some(instrumentation) = instrumentation_of(name) {
+                        return tooling_outcome(
+                            constraint,
+                            &instrumentation,
+                            tooling_job(&instrumentation),
+                        );
                     }
                     let maybe_value = response.metrics.get(name);
                     match maybe_value {
@@ -903,6 +1039,7 @@ async fn session(
                     }
                 })
                 .chain(spec.unreconcilable.iter().map(|u| failing_outcome(&u.metric, &u.reason)))
+                .chain(spec.instrumentation.iter().map(|i| requested_outcome(i, tooling_job(i))))
                 .collect();
             SpecResult::new(spec.clone(), outcomes)
         })
@@ -915,10 +1052,14 @@ async fn session(
         {
             result.evidence.push(id.clone());
         }
-        if let Some(LeakJob { job_id: Some(job_id), .. }) = leak_jobs.get(&key)
-            && let Some(id) = response_evidence.get(job_id)
-        {
-            result.evidence.push(id.clone());
+        let needed = spec_instrumentations(&result.spec);
+        for job in tooling_jobs.get(&key).into_iter().flatten() {
+            if needed.contains(&job.instrumentation)
+                && let Some(job_id) = &job.job_id
+                && let Some(id) = response_evidence.get(job_id)
+            {
+                result.evidence.push(id.clone());
+            }
         }
     }
 
@@ -951,7 +1092,7 @@ mod tests {
 
     use super::{
         GroupItem, build_job_request, client_side_metric_unavailable_reason, failing_outcome,
-        group_key, jobs_in_flight, leak_job_request, submit_and_poll_all,
+        group_key, jobs_in_flight, submit_and_poll_all, tooling_job_request,
     };
     use crate::{
         constraint::{Constraint, Op, evaluator::evaluate},
@@ -1293,7 +1434,7 @@ mod tests {
                     timeout_secs: Some(30),
                     tags: None,
                 };
-                ((WorkloadType::Regression, input, Measurement::default()), request, 30, None)
+                ((WorkloadType::Regression, input, Measurement::default()), request, 30, Vec::new())
             })
             .collect();
 
@@ -1319,7 +1460,7 @@ mod tests {
             timeout_secs: Some(120),
             tags: None,
         };
-        let leak = leak_job_request(&primary);
+        let leak = tooling_job_request(&primary, sqt_types::Instrumentation::Valgrind);
         assert_eq!(leak.instrumentation, sqt_types::Instrumentation::Valgrind);
         assert_eq!((leak.repetitions, leak.warmup_repetitions), (1, Some(0)));
         assert_eq!(leak.use_case, primary.use_case);

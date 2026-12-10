@@ -1,18 +1,22 @@
 // SPDX-FileCopyrightText: 2026 Ateleris GmbH
 // SPDX-License-Identifier: ESA-PL-permissive-2.4
 
-//! The Valgrind job for `memory.leaks_bytes` (#90) against a mock Runner: a
-//! specification with a leak constraint gets a second job with
-//! `instrumentation: valgrind`, submitted only after its primary job ran
-//! successfully, and the leak constraint is evaluated on that job alone. Also
-//! a job that times out on the Runner (#68), which is a failed outcome, not an
-//! infrastructure error.
+//! Tooling jobs against a mock Runner (#90, #103): a specification with a
+//! constraint on a metric only an instrumented job reports (leaks, `asan`
+//! errors, coverage), or that requests an instrumentation for its evidence,
+//! gets a job with that instrumentation, submitted only after its primary job
+//! ran successfully, and the constraint is evaluated on that job alone. An
+//! instrumentation the Runner refuses makes the specification `NOT_SUPPORTED`.
+//! Also a job that times out on the Runner (#68), which is a failed outcome,
+//! not an infrastructure error.
 
 use std::sync::{Arc, Mutex};
 
 use axum::{
     Json, Router,
     extract::Path,
+    http::StatusCode,
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use sqt_reporter::{api, config, evidence, orchestrator, specs};
@@ -38,6 +42,12 @@ struct Behaviour {
     primary_times_out: bool,
     /// The Valgrind job ends as `timed_out`.
     valgrind_times_out: bool,
+    /// Instrumentations the Runner refuses at submission (400).
+    refused: &'static [Instrumentation],
+    /// `memory.asan_errors` reported by the `asan` job.
+    asan_errors: i64,
+    /// `coverage.line_pct` reported by the coverage job.
+    coverage_pct: f64,
 }
 
 const OK: Behaviour = Behaviour {
@@ -46,10 +56,13 @@ const OK: Behaviour = Behaviour {
     leaked_bytes: 0,
     primary_times_out: false,
     valgrind_times_out: false,
+    refused: &[],
+    asan_errors: 0,
+    coverage_pct: 90.0,
 };
 
-/// A mock Runner. The job id is `primary` or `valgrind`, after the request's
-/// instrumentation. The primary job reports 999 leaked bytes, so a test can
+/// A mock Runner. The job id is the request's instrumentation (`none` for
+/// the primary job). The primary job reports 999 leaked bytes, so a test can
 /// tell which job a leak figure came from (a real Runner reports null there).
 async fn spawn_runner(submitted: Submitted, behaviour: Behaviour) -> String {
     let app =
@@ -75,20 +88,7 @@ async fn spawn_runner(submitted: Submitted, behaviour: Behaviour) -> String {
                 "/api/v1/jobs",
                 post(move |Json(request): Json<JobRequest>| {
                     let submitted = submitted.clone();
-                    async move {
-                        let id = if request.instrumentation == Instrumentation::Valgrind {
-                            "valgrind"
-                        } else {
-                            "primary"
-                        };
-                        submitted.lock().unwrap().push(request);
-                        Json(JobAccepted {
-                            job_id: id.to_owned(),
-                            status: sqt_types::AcceptedStatus::Accepted,
-                            queue_position: 1,
-                            created_at: "2026-01-01T00:00:00Z".into(),
-                        })
-                    }
+                    async move { submit(&submitted, request, behaviour) }
                 }),
             )
             .route(
@@ -101,6 +101,32 @@ async fn spawn_runner(submitted: Submitted, behaviour: Behaviour) -> String {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     format!("http://{addr}")
+}
+
+/// The mock's answer to a submission: 400 for a refused instrumentation, as
+/// the reference Runner answers one it cannot provide.
+fn submit(submitted: &Submitted, request: JobRequest, behaviour: Behaviour) -> Response {
+    let id = serde_json::to_value(&request.instrumentation).unwrap().as_str().unwrap().to_owned();
+    let refused = behaviour.refused.contains(&request.instrumentation);
+    submitted.lock().unwrap().push(request);
+    if refused {
+        let body = sqt_types::ErrorResponse {
+            error: sqt_types::ApiError {
+                code: sqt_types::ErrorCode::ValidationError,
+                message: format!("instrumentation '{id}' is not available"),
+                details: None,
+                timestamp: "2026-01-01T00:00:00Z".into(),
+            },
+        };
+        return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+    }
+    Json(JobAccepted {
+        job_id: id,
+        status: sqt_types::AcceptedStatus::Accepted,
+        queue_position: 1,
+        created_at: "2026-01-01T00:00:00Z".into(),
+    })
+    .into_response()
 }
 
 /// The mock's answer for `job_id`, after `behaviour`.
@@ -122,6 +148,20 @@ fn job_status(job_id: String, behaviour: Behaviour) -> JobStatusResponse {
             memory_leaks_bytes: Some(behaviour.leaked_bytes),
             ..Default::default()
         }
+    } else if job_id == "asan" {
+        JobMetrics {
+            return_code: Some(0),
+            memory_asan_errors: Some(behaviour.asan_errors),
+            ..Default::default()
+        }
+    } else if job_id == "coverage" {
+        JobMetrics {
+            return_code: Some(0),
+            coverage_line_pct: Some(behaviour.coverage_pct),
+            ..Default::default()
+        }
+    } else if job_id == "gprof" {
+        JobMetrics { return_code: Some(0), ..Default::default() }
     } else {
         JobMetrics {
             return_code: Some(behaviour.primary_return_code),
@@ -306,4 +346,77 @@ async fn a_valgrind_job_that_timed_out_fails_the_leak_constraint() {
     assert!(result.outcomes[0].passed, "the primary job's return code is still evaluated");
     let leak = leak_outcome(&result);
     assert!(leak.message.contains("Valgrind job timed out"), "{}", leak.message);
+}
+
+/// A spec with an `asan` and a coverage constraint that also requests a gprof
+/// profile for its evidence.
+const TOOLING_SPEC: &str = "requirement_uid: REQ-TOOLS\nuse_case: regression\ninstrumentation:\n  - gprof\nconstraints:\n  - metric: return_code\n    operator: eq\n    value: 0\n  - metric: memory.asan_errors\n    operator: lte\n    value: 0\n  - metric: coverage.line_pct\n    operator: gte\n    value: 80\n";
+
+/// Verifies: SRS-FUNC-005, SRS-IF-002
+#[tokio::test]
+async fn every_instrumentation_a_spec_needs_runs_as_a_tooling_job() {
+    let submitted = Submitted::default();
+    let url = spawn_runner(submitted.clone(), OK).await;
+
+    let result = run(&url, TOOLING_SPEC).await;
+
+    assert_eq!(
+        instrumentations(&submitted),
+        [
+            Instrumentation::None,
+            Instrumentation::Asan,
+            Instrumentation::Gprof,
+            Instrumentation::Coverage
+        ],
+        "the primary job first, then one job per instrumentation"
+    );
+    assert_eq!(result.outcome, specs::OutcomeKind::Pass, "{:?}", result.outcomes);
+    assert_eq!(result.outcomes.len(), 4, "three constraints and the requested gprof profile");
+    assert_eq!(result.outcomes[1].evidence["job_id"], "asan");
+    assert!((result.outcomes[2].actual - 90.0).abs() < f64::EPSILON);
+    assert_eq!(result.outcomes[2].evidence["job_id"], "coverage");
+    assert!(result.outcomes[3].passed, "{}", result.outcomes[3].message);
+    assert_eq!(result.evidence.len(), 4, "every job's response is evidence");
+}
+
+/// Verifies: SRS-OPS-006, SRS-FUNC-007
+#[tokio::test]
+async fn an_instrumentation_the_runner_refuses_is_not_supported() {
+    let submitted = Submitted::default();
+    let refused = &[Instrumentation::Asan, Instrumentation::Gprof];
+    let url = spawn_runner(submitted.clone(), Behaviour { refused, ..OK }).await;
+
+    let result = run(&url, TOOLING_SPEC).await;
+
+    assert_eq!(result.outcome, specs::OutcomeKind::NotSupported, "{:?}", result.outcomes);
+    assert!(result.outcomes[1].is_not_supported(), "{}", result.outcomes[1].message);
+    assert!(result.outcomes[3].is_not_supported(), "{}", result.outcomes[3].message);
+    assert!(result.outcomes[2].passed, "coverage is still measured");
+    assert!(result.outcomes[0].passed);
+}
+
+/// Verifies: SRS-FUNC-007
+#[tokio::test]
+async fn a_failed_constraint_outranks_an_unsupported_instrumentation() {
+    let submitted = Submitted::default();
+    let behaviour = Behaviour { refused: &[Instrumentation::Asan], coverage_pct: 50.0, ..OK };
+    let url = spawn_runner(submitted.clone(), behaviour).await;
+
+    let result = run(&url, TOOLING_SPEC).await;
+
+    assert_eq!(result.outcome, specs::OutcomeKind::Fail);
+    assert!(result.outcomes[1].is_not_supported());
+    assert!(!result.outcomes[2].passed);
+}
+
+/// Verifies: SRS-FUNC-007
+#[tokio::test]
+async fn asan_errors_found_by_the_asan_job_fail_the_constraint() {
+    let submitted = Submitted::default();
+    let url = spawn_runner(submitted.clone(), Behaviour { asan_errors: 2, ..OK }).await;
+
+    let result = run(&url, TOOLING_SPEC).await;
+
+    assert_eq!(result.outcome, specs::OutcomeKind::Fail);
+    assert!((result.outcomes[1].actual - 2.0).abs() < f64::EPSILON);
 }

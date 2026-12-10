@@ -813,7 +813,7 @@ let job_id = api_client.submit_job(&JobRequest {
     use_case: spec.use_case,           // workload type (SRS-FUNC-019)
     input: spec.input.clone(),
     repetitions: spec.repetitions,
-    instrumentation: spec.instrumentation,
+    instrumentation: Instrumentation::None, // tooling jobs follow (§ below)
     mode: spec.mode,
     timeout_secs: spec.timeout_secs.unwrap_or(config.runner.job_timeout_secs),
     tags: [("requirement_uid", &spec.requirement_uid)].into(),
@@ -1583,6 +1583,7 @@ The SQT Reporter is what the SRS calls the **Orchestrator**.
    - Infrastructure-failed jobs do not abort the run
    - Remaining specs continue to be evaluated
    - `INFRA_ERROR` outcome is distinct from `PASS` / `FAIL` in reports and exit code
+   - `NOT_SUPPORTED` (an instrumentation the Runner refuses) is distinct from `FAIL` and `INFRA_ERROR` in reports; it exits 1
 
 9. **Graceful Shutdown (SRS-OPS-008)**
    - On SIGTERM: stop submitting new jobs, await in-flight polls, persist partial run result
@@ -1886,7 +1887,7 @@ is derived at a single point, in `main.rs` (C-ORC-09, LLR-029):
 | AuthRejected | `runner.token_env` set but the variable is absent or empty (SRS-IF-006) | 1 |
 | PreflightComplete | Pre-flight finished, no job submitted (SRS-OPS-007) | 0, or 1 if a check failed |
 | RunPassed | Every specification passed (SRS-OPS-001) | 0 |
-| RunFailed | Any constraint failed or any job infrastructure-failed (SRS-OPS-001, SRS-OPS-006) | 1 |
+| RunFailed | Any constraint failed or was not supported by the Runner, or any job infrastructure-failed (SRS-OPS-001, SRS-OPS-006) | 1 |
 | RunInterrupted | Run drained on SIGTERM / Ctrl-C (SRS-OPS-008) | 2 |
 
 ConfigRejected, VersionRejected and AuthRejected end before any job is submitted
@@ -2118,7 +2119,7 @@ written.
   (SRS-FUNC-010, SRS-DATA-002); produced when the Runner serves a baseline
 
 #### Terminal Summary
-- Printed at the end of every run: per-spec PASS / FAIL / INFRA_ERROR with counts
+- Printed at the end of every run: per-spec PASS / FAIL / NOT_SUPPORTED / INFRA_ERROR with counts
   and evidence location (SRS-OPS-003)
 
 #### QDP (Quality Data Package)
@@ -2147,15 +2148,36 @@ group, and fans results back to each spec. The Runner uses the model and inferen
 configured at startup for all jobs in the session.
 
 The primary job of a group runs with `instrumentation: none`, so its timing is
-never that of an instrumented binary. `memory.leaks_bytes` is reported only by
-a job with `instrumentation: valgrind`. When a spec of the group has a leak
-constraint, the orchestrator therefore submits a second job, with Valgrind, one
-repetition and no warm-up, after the primary job, as a pipeline. It does so only
-if the primary job completed with return code 0; otherwise the leak constraint
-fails as "not measured", since a binary that does not run has no meaningful
-leak figure. The leak constraint is evaluated on the Valgrind job alone, and
-both jobs' responses are evidence. A Valgrind job that fails on the Runner makes
-the spec an `INFRA_ERROR`, as the primary job's failure would.
+never that of an instrumented binary. Some metrics are reported only by an
+instrumented job: `memory.leaks_bytes` by `valgrind`, `memory.asan_errors` by
+`asan`, `coverage.*` by `coverage`. A spec may also list instrumentations it
+wants run for their evidence alone, such as a `gprof` profile:
+
+```yaml
+instrumentation: [gprof]   # optional; never `none`, the primary job always runs
+```
+
+For each instrumentation a spec of the group needs, the orchestrator submits a
+**tooling job** with that instrumentation, one repetition and no warm-up, after
+the primary job, one after another, in the order valgrind, asan, gprof,
+coverage. It does so only if the primary job completed with return code 0;
+otherwise those constraints fail as "not measured", since a binary that does
+not run has no meaningful figure. A constraint on such a metric is evaluated on
+its tooling job alone; a requested instrumentation becomes an outcome row of
+its own (`instrumentation.<name>`) that passes when its job completed. Every
+job's response is evidence. A tooling job that fails on the Runner makes the
+spec an `INFRA_ERROR`, as the primary job's failure would; one that times out
+fails its constraints.
+
+A Runner that cannot provide an instrumentation (no Valgrind image, no build
+mode, no coverage image) refuses the job at submission with 400
+`VALIDATION_ERROR`. The constraints and requested rows that needed it are then
+`NOT_SUPPORTED`: the evidence was not produced, but nothing broke. A spec is
+FAIL if any outcome failed, else NOT_SUPPORTED if any was not supported, else
+PASS; a requirement ranks FAIL > INFRA_ERROR > NOT_SUPPORTED > PASS. A
+NOT_SUPPORTED spec fails the gate (exit 1) — qualification evidence is missing —
+but is reported apart from a failure, so the operator knows to configure the
+Runner rather than fix the library.
 
 The report table shows one row per requirement, citing its evidence source:
 

@@ -633,13 +633,49 @@ impl ApiClient {
     }
 }
 
+/// An error response of the Runner in the contract's `ErrorResponse` form.
+#[derive(Debug)]
+pub struct RunnerError {
+    /// HTTP status of the response.
+    pub status: reqwest::StatusCode,
+    /// The contract error code.
+    pub code: sqt_types::ErrorCode,
+    /// The Runner's message.
+    pub message: String,
+}
+
+impl std::fmt::Display for RunnerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "API error {}: {} - {}", self.status, self.code, self.message)
+    }
+}
+
+impl std::error::Error for RunnerError {}
+
+/// The Runner's message if `error` is its refusal of a request as invalid:
+/// 400 `VALIDATION_ERROR`. For a tooling job whose primary job the Runner
+/// accepted, that is a refusal of the instrumentation it cannot provide
+/// (contract: `Instrumentation`, #103).
+pub fn validation_refusal(error: &anyhow::Error) -> Option<&str> {
+    error.chain().find_map(|e| {
+        e.downcast_ref::<RunnerError>()
+            .filter(|r| {
+                r.status == reqwest::StatusCode::BAD_REQUEST
+                    && r.code == sqt_types::ErrorCode::ValidationError
+            })
+            .map(|r| r.message.as_str())
+    })
+}
+
 /// Turn a non-success response body into an error, preferring the structured
 /// `ErrorResponse` when the body is one. A body that has an `error` object but
 /// is no contract `ErrorResponse` (for example an error code outside the
 /// contract's set) is reported as non-conformant (SRS-IF-007), with the body.
 fn bail_with_error_body(status: reqwest::StatusCode, body: &[u8]) -> Result<()> {
     match serde_json::from_slice::<ErrorResponse>(body) {
-        Ok(err) => bail!("API error {status}: {} - {}", err.error.code, err.error.message),
+        Ok(err) => {
+            Err(RunnerError { status, code: err.error.code, message: err.error.message }.into())
+        }
         Err(e) if has_error_object(body) => bail!(
             "API returned {status} with a non-conformant error body ({e}): {}",
             String::from_utf8_lossy(body)
