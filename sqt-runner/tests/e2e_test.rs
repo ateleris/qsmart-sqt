@@ -191,11 +191,19 @@ async fn orchestrator_against_the_reference_runner() {
     let fail = spec(&dir, "fail.sqt.yaml", "REQ-E2E-FAIL", "", 1);
     let slow = spec(&dir, "slow.sqt.yaml", "REQ-E2E-SLOW", &slow_extra, 0);
 
-    // Pass, fail and infrastructure error in one session.
+    // Pass, fail and a job that outlasts its timeout in one session. The
+    // timeout is a qualification outcome, FAIL, not an infrastructure error
+    // (#68), and it does not stop the other specs (SRS-OPS-006).
     let (report, written) = run_session(&url, &dir, &[&pass, &fail, &slow]).await.unwrap();
     assert_eq!(*outcome_of(&report, "REQ-E2E-PASS"), OutcomeKind::Pass);
     assert_eq!(*outcome_of(&report, "REQ-E2E-FAIL"), OutcomeKind::Fail);
-    assert_eq!(*outcome_of(&report, "REQ-E2E-SLOW"), OutcomeKind::InfraError);
+    assert_eq!(*outcome_of(&report, "REQ-E2E-SLOW"), OutcomeKind::Fail);
+    let slow_result = report.results.iter().find(|r| r.requirement_uid == "REQ-E2E-SLOW").unwrap();
+    assert!(
+        slow_result.outcomes.iter().all(|o| o.message.contains("timed out on the Runner")),
+        "{:?}",
+        slow_result.outcomes.iter().map(|o| &o.message).collect::<Vec<_>>()
+    );
     assert!(report.summary.is_gate_failure(), "a failing spec must fail the gate");
 
     // The Runner's declared requirements were discovered and preserved.
