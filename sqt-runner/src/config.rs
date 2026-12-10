@@ -76,7 +76,8 @@ pub struct ToolsConfig {
     /// Valgrind configuration (optional; enables `memory.leaks_bytes`).
     pub valgrind: Option<ValgrindToolConfig>,
 
-    /// Coverage configuration (optional; enables `coverage.line_pct`).
+    /// Coverage configuration (optional; with a build step, enables
+    /// `instrumentation: coverage`, which reports `coverage.line_pct`).
     pub coverage: Option<CoverageToolConfig>,
 
     /// `SonarQube` configuration (optional; enables `sonar.*` metrics).

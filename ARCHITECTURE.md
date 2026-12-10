@@ -431,7 +431,7 @@ docker:
     valgrind:
       image: sqt-valgrind:latest      # optional; enables instrumentation: valgrind (memory.leaks_bytes)
     coverage:
-      image: sqt-coverage:latest      # optional; enables coverage.line_pct
+      image: sqt-coverage:latest      # optional; with build:, enables instrumentation: coverage
     sonarqube:
       url: "http://sonar.local:9000"  # optional; enables static.critical_issues / major_issues
       token_env: SONAR_TOKEN          # env var holding the auth token (default: SONAR_TOKEN)
@@ -972,9 +972,9 @@ hardware target, inference engine, trained model, and main program. These are
 (§5.2) and measurement parameters; the Runner returns everything it can measure.
 
 A single job type covers all qualification activities: execution runs, instrumented
-runs (valgrind/asan/gprof), coverage collection, and static analysis. In the
-reference Runner, coverage and static analysis run inside every job for which
-their tool is configured (§8.5). The ADD lists *verification-activity invocation*
+runs (valgrind/asan/gprof/coverage), and static analysis. In the reference
+Runner, static analysis runs once per binary when its tool is configured (§8.5);
+coverage is an instrumentation like the others, measured in a job of its own. The ADD lists *verification-activity invocation*
 as a separate EI-1 operation class (SRS-FUNC-014, SRS-FUNC-015, SQT-SW-1): the
 Reporter triggers project-declared activities and persists their outputs
 verbatim. The contract has no such operation yet; how it is expressed is open
@@ -1064,15 +1064,18 @@ Each job runs in one of two modes, set by the `mode` field. The workload type is
 | `asan` | AddressSanitizer | Memory error detection (buffer overflows, UAF, leaks); build mode only; populates `memory.asan_errors` and `asan_findings` (type, access, location, summary of each distinct error) |
 | `valgrind` | Valgrind memcheck | Leak detection; the only value that populates `memory.leaks_bytes` |
 | `gprof` | GNU profiler | Profiling; build mode only; returns the flat profile of the last measured run in `profile`; does not affect memory metrics |
+| `coverage` | gcov + lcov | Built with `--coverage -O0`; build mode and a coverage image only; the only value that populates `coverage.*` |
 
 Only one instrumentation option may be active per job. Timing metrics may reflect
 instrumented execution when active and should not be compared to bare baselines.
 
 The reference Runner maps each value to its tools in one place,
 `executor::docker::instrumentation_plan`. A value it cannot provide (`valgrind`
-without a Valgrind image; `asan` or `gprof` without a build step) is refused at
-submission with 400 `VALIDATION_ERROR`. Coverage, static analysis and SonarQube
-run whenever they are configured, whatever the value.
+without a Valgrind image; `asan`, `gprof` or `coverage` without a build step;
+`coverage` without a coverage image) is refused at submission with 400
+`VALIDATION_ERROR`. Static analysis and SonarQube run whenever they are
+configured, whatever the value. The coverage image's `gcov` must match the build
+image's compiler, since it reads the `.gcno`/`.gcda` files that compiler wrote.
 
 Static analysis and SonarQube depend only on the binary and its source, so the
 reference Runner runs them once per binary and reuses the result in every later
@@ -2039,7 +2042,7 @@ docker:
   tools:
     run:      { image: sqt-run:latest }        # required — executes the binary, measures time/RSS/CPU
     valgrind: { image: sqt-valgrind:latest }   # optional — memory.leaks_bytes
-    coverage: { image: sqt-coverage:latest }   # optional — coverage.line_pct
+    coverage: { image: sqt-coverage:latest }   # optional — instrumentation: coverage (build mode)
     static_analysis: { image: sqt-static:latest }  # optional — static.warnings
     sonarqube:                                 # optional — static.critical_issues / major_issues
       url: http://sonar.local:9000

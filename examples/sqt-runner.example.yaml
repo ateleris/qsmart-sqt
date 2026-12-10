@@ -39,7 +39,7 @@ docker:
       image: ubuntu:latest
     # valgrind:                      # optional; enables instrumentation: valgrind (memory.leaks_bytes)
     #   image: sqt-valgrind:latest
-    # coverage:                      # optional; enables coverage.line_pct metric
+    # coverage:                      # optional; with build:, enables instrumentation: coverage
     #   image: sqt-coverage:latest
     # sonarqube:                     # optional; enables sonar.* metrics
     #   url: http://sonarqube.local:9000

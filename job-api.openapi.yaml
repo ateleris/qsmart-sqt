@@ -110,7 +110,7 @@ info:
     for users who want to reconstruct per-core figures.
   # `api_version` in VersionResponse is the major.minor part of this version;
   # the patch part marks documentation-only changes.
-  version: "1.3.0"
+  version: "1.4.0"
   contact:
     name: Ateleris
 
@@ -266,7 +266,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/VersionResponse"
               example:
-                api_version: "1.3"
+                api_version: "1.4"
                 runner_version: "1.2.3"
                 target_id: "x86_64-linux"
                 os: "linux"
@@ -414,13 +414,13 @@ paths:
                       time.throughput_fps: null
                       memory.avg_rss_kb: 3200.0
                       memory.peak_rss_kb: 4096.0
-                      memory.leaks_bytes: 0
+                      memory.leaks_bytes: null
                       cpu.avg_normalized_pct: 24.3
-                      coverage.line_pct: 87.2
-                      coverage.branch_pct: 72.1
-                      coverage.function_pct: 95.0
-                      coverage.lines_covered: 1234
-                      coverage.lines_total: 1416
+                      coverage.line_pct: null
+                      coverage.branch_pct: null
+                      coverage.function_pct: null
+                      coverage.lines_covered: null
+                      coverage.lines_total: null
                       static.warnings: 1
                       static.critical_issues: 0
                       static.major_issues: 3
@@ -458,7 +458,7 @@ paths:
                       time.throughput_fps: null
                       memory.avg_rss_kb: 524288.0
                       memory.peak_rss_kb: 589824.0
-                      memory.leaks_bytes: 0
+                      memory.leaks_bytes: null
                       cpu.avg_normalized_pct: 12.5
                       coverage.line_pct: null
                       coverage.branch_pct: null
@@ -773,7 +773,7 @@ components:
             the client rejects a response with a field it does not know
             (SRS-IF-007). A new optional response field is therefore
             introduced together with a client release that knows it.
-          example: "1.3"
+          example: "1.4"
         runner_version:
           type: string
           description: Crate version of the Runner binary (from `CARGO_PKG_VERSION`).
@@ -864,18 +864,22 @@ components:
           overhead than ASan; more complete leak analysis.
         - `gprof`: GNU profiler. Reports the profile of the run in `profile`;
           does not affect memory metrics.
+        - `coverage`: The binary is built for coverage (gcov or llvm-cov).
+          Reports `coverage.*`.
 
         `memory.leaks_bytes` is reported only for `valgrind`,
-        `memory.asan_errors` and `asan_findings` only for `asan`, and
-        `profile` only for `gprof`; for every other value they are null or
-        absent, because no such measurement was made.
+        `memory.asan_errors` and `asan_findings` only for `asan`, `profile`
+        only for `gprof`, and `coverage.*` only for `coverage`; for every
+        other value they are null or absent, because no such measurement was
+        made. A client therefore measures the uninstrumented binary in one
+        job and each instrumentation it needs in a job of its own.
 
-        Coverage and static analysis are not instrumentations in this sense:
-        a Runner reports them when it has the tool, whatever the value.
+        Static analysis is not an instrumentation in this sense: a Runner
+        reports it when it has the tool, whatever the value.
 
         A Runner that cannot provide the requested value (for example, no
-        Valgrind available, or `asan` / `gprof` for a pre-built binary it
-        cannot rebuild) refuses the job at submission with 400
+        Valgrind available, or `asan` / `gprof` / `coverage` for a pre-built
+        binary it cannot rebuild) refuses the job at submission with 400
         `VALIDATION_ERROR`. It does not run the job without the
         instrumentation. A Runner knows its tools from its own configuration,
         so it can decide this before queueing the job.
@@ -888,6 +892,7 @@ components:
         - asan
         - valgrind
         - gprof
+        - coverage
       default: none
 
     MeasurementMode:
@@ -1439,35 +1444,39 @@ components:
           format: double
           nullable: true
           description: |
-            Line coverage percentage (0–100). Requires the binary to be
-            compiled with coverage instrumentation (gcov/llvm-cov).
-            Null if the binary is not instrumented.
+            Line coverage percentage (0–100) of the binary's runs.
+            Reported only when `instrumentation` is `coverage`; null
+            otherwise.
           example: 87.2
 
         coverage.branch_pct:
           type: number
           format: double
           nullable: true
-          description: Branch coverage percentage (0–100). Null if not instrumented.
+          description: |
+            Branch coverage percentage (0–100). Only for `instrumentation: coverage`; null otherwise.
           example: 72.1
 
         coverage.function_pct:
           type: number
           format: double
           nullable: true
-          description: Function coverage percentage (0–100). Null if not instrumented.
+          description: |
+            Function coverage percentage (0–100). Only for `instrumentation: coverage`; null otherwise.
           example: 95.0
 
         coverage.lines_covered:
           type: integer
           nullable: true
-          description: Absolute number of source lines executed. Null if not instrumented.
+          description: |
+            Absolute number of source lines executed. Only for `instrumentation: coverage`; null otherwise.
           example: 1234
 
         coverage.lines_total:
           type: integer
           nullable: true
-          description: Total number of instrumented source lines. Null if not instrumented.
+          description: |
+            Total number of instrumented source lines. Only for `instrumentation: coverage`; null otherwise.
           example: 1416
 
         static.warnings:

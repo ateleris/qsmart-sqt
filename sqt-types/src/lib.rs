@@ -53,6 +53,9 @@ pub enum Instrumentation {
     Valgrind,
     /// GNU gprof call-graph profile; no effect on memory metrics.
     Gprof,
+    /// gcov: the binary is built for coverage and the job reports
+    /// `coverage.*`, which no other value reports (#103).
+    Coverage,
 }
 
 /// How the Runner schedules repetitions and which timing metrics it fills.
@@ -303,19 +306,19 @@ pub struct JobMetrics {
     #[serde(rename = "cpu.avg_normalized_pct")]
     pub cpu_avg_normalized_pct: Option<f64>,
 
-    /// Line coverage, 0 to 100 %; `null` if the binary is not instrumented.
+    /// Line coverage, 0 to 100 %; only for `instrumentation: coverage`.
     #[serde(rename = "coverage.line_pct")]
     pub coverage_line_pct: Option<f64>,
-    /// Branch coverage, 0 to 100 %; `null` if the binary is not instrumented.
+    /// Branch coverage, 0 to 100 %; only for `instrumentation: coverage`.
     #[serde(rename = "coverage.branch_pct")]
     pub coverage_branch_pct: Option<f64>,
-    /// Function coverage, 0 to 100 %; `null` if the binary is not instrumented.
+    /// Function coverage, 0 to 100 %; only for `instrumentation: coverage`.
     #[serde(rename = "coverage.function_pct")]
     pub coverage_function_pct: Option<f64>,
-    /// Source lines executed; `null` if the binary is not instrumented.
+    /// Source lines executed; only for `instrumentation: coverage`.
     #[serde(rename = "coverage.lines_covered")]
     pub coverage_lines_covered: Option<i64>,
-    /// Instrumented source lines; `null` if the binary is not instrumented.
+    /// Instrumented source lines; only for `instrumentation: coverage`.
     #[serde(rename = "coverage.lines_total")]
     pub coverage_lines_total: Option<i64>,
 
@@ -918,6 +921,7 @@ mod tests {
             (Instrumentation::Asan, "\"asan\""),
             (Instrumentation::Valgrind, "\"valgrind\""),
             (Instrumentation::Gprof, "\"gprof\""),
+            (Instrumentation::Coverage, "\"coverage\""),
         ];
         for (variant, wire) in cases {
             assert_eq!(&serde_json::to_string(variant).unwrap(), wire, "{variant:?}");

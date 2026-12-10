@@ -110,6 +110,15 @@ impl DockerExecutor {
         self.build_config.as_ref().map_or(&self.binary_config.path, |b| &b.source)
     }
 
+    /// What this Runner can provide for the instrumentations.
+    fn tools(&self) -> RunnerTools {
+        RunnerTools {
+            build_mode: self.build_config.is_some(),
+            valgrind: self.tool_config.valgrind_image.is_some(),
+            coverage: self.tool_config.coverage_image.is_some(),
+        }
+    }
+
     /// Compile the main program source against the ML-L engine shared library.
     ///
     /// Produces `<workspace>/binary` and copies the engine `.so` into
@@ -235,12 +244,7 @@ impl LifecycleBackend for DockerExecutor {
     }
 
     fn check_request(&self, request: &JobRequest) -> Result<()> {
-        instrumentation_plan(
-            &request.instrumentation,
-            self.build_config.is_some(),
-            self.tool_config.valgrind_image.is_some(),
-        )
-        .map(|_| ())
+        instrumentation_plan(&request.instrumentation, self.tools()).map(|_| ())
     }
 
     /// Phase 1: resolve the binary to run (compile in build mode, else use the
@@ -312,13 +316,9 @@ impl LifecycleBackend for DockerExecutor {
             "run_binary complete"
         );
 
-        // --- Valgrind, only when the job asks for it -------------------------
-        let plan = instrumentation_plan(
-            &ctx.request.instrumentation,
-            self.build_config.is_some(),
-            config.valgrind_image.is_some(),
-        )?;
-        let leaks_bytes = if plan.run_valgrind
+        // --- The instrumentation's own tool, only when the job asks for it ---
+        let plan = instrumentation_plan(&ctx.request.instrumentation, self.tools())?;
+        let leaks_bytes = if plan == InstrumentationPlan::Valgrind
             && let Some(ref image) = config.valgrind_image
         {
             tracing::info!(image = %image, "running valgrind");
@@ -341,7 +341,7 @@ impl LifecycleBackend for DockerExecutor {
         };
 
         // --- ASan reports and gprof profile, for those instrumentations ------
-        let asan_findings = if plan.read_asan_reports {
+        let asan_findings = if plan == InstrumentationPlan::AsanReports {
             match asan::collect(run_image, workspace, TOOL_TIMEOUT) {
                 Ok(findings) => {
                     tracing::info!(errors = findings.len(), "ASan reports read");
@@ -355,7 +355,7 @@ impl LifecycleBackend for DockerExecutor {
         } else {
             None
         };
-        let profile = if plan.read_gprof_profile
+        let profile = if plan == InstrumentationPlan::GprofProfile
             && let Some(ref build) = self.build_config
         {
             tracing::info!(image = %build.image, "reading the gprof profile");
@@ -370,10 +370,18 @@ impl LifecycleBackend for DockerExecutor {
             None
         };
 
-        // --- Optional: coverage ----------------------------------------------
-        let coverage_line_pct = if let Some(ref image) = config.coverage_image {
+        // --- Coverage of the gcov-built binary --------------------------------
+        let coverage_line_pct = if plan == InstrumentationPlan::Coverage
+            && let Some(ref image) = config.coverage_image
+        {
             tracing::info!(image = %image, "running lcov coverage");
-            match coverage::collect(image, &binary_config.path, workspace, TOOL_TIMEOUT) {
+            match coverage::collect(
+                image,
+                &binary_config.path,
+                self.build_config.as_ref().and_then(|b| Path::new(&b.source).parent()),
+                workspace,
+                TOOL_TIMEOUT,
+            ) {
                 Ok(pct) => {
                     tracing::info!(line_pct = pct, "coverage complete");
                     Some(pct)
@@ -662,26 +670,36 @@ fn normalize_cpu_pct(raw_pct: Option<f64>, cpus: u32) -> Option<f64> {
     })
 }
 
-/// What the reference Runner does for one `instrumentation` value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InstrumentationPlan {
-    /// Run the binary under Valgrind memcheck and report `memory.leaks_bytes`.
-    pub run_valgrind: bool,
-    /// Read the `ASan` reports of the runs and report `memory.asan_errors`
-    /// and `asan_findings`.
-    pub read_asan_reports: bool,
-    /// Read the gprof profile of the last run and report it as `profile`.
-    pub read_gprof_profile: bool,
+/// What this Runner has for the instrumentations.
+#[derive(Debug, Clone, Copy)]
+pub struct RunnerTools {
+    /// It builds the binary per job, so it can build it instrumented.
+    pub build_mode: bool,
+    /// It has a Valgrind image.
+    pub valgrind: bool,
+    /// It has a coverage (lcov) image.
+    pub coverage: bool,
 }
 
-impl InstrumentationPlan {
-    /// Only the timed runs: nothing beyond them is run or read.
-    const TIMED_RUNS: Self =
-        Self { run_valgrind: false, read_asan_reports: false, read_gprof_profile: false };
+/// What the reference Runner runs or reads after the timed runs, for one
+/// `instrumentation` value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstrumentationPlan {
+    /// Nothing: only the timed runs.
+    TimedRuns,
+    /// Run the binary under Valgrind memcheck and report `memory.leaks_bytes`.
+    Valgrind,
+    /// Read the `ASan` reports of the runs and report `memory.asan_errors`
+    /// and `asan_findings`.
+    AsanReports,
+    /// Read the gprof profile of the last run and report it as `profile`.
+    GprofProfile,
+    /// Collect the gcov data of the runs with lcov and report `coverage.*`.
+    Coverage,
 }
 
 /// The one place that maps `instrumentation` to what the reference Runner
-/// runs and reports (#54). Coverage, static analysis and `SonarQube` are not
+/// runs and reports (#54). Static analysis and `SonarQube` are not
 /// instrumentations of the measured binary; they run whenever their tool is
 /// configured, whatever the value.
 ///
@@ -691,41 +709,43 @@ impl InstrumentationPlan {
 /// | `valgrind` | a Valgrind image | timed runs, then one run under memcheck | `memory.leaks_bytes` |
 /// | `asan` | build mode (compiled with `-fsanitize=address`) | timed runs of the `ASan` binary | `memory.asan_errors`, `asan_findings` |
 /// | `gprof` | build mode (compiled with `-pg`) | timed runs of the profiled binary | `profile` (of the last run) |
+/// | `coverage` | build mode (compiled with `--coverage`) and a coverage image | timed runs of the gcov binary, then lcov | `coverage.line_pct` |
 ///
 /// # Errors
 ///
-/// Returns an error when this Runner cannot provide the value: `asan` or
-/// `gprof` without a build step (a pre-built binary cannot be instrumented
-/// here), `valgrind` without a Valgrind image. The job is then refused at
-/// submission with 400 `VALIDATION_ERROR`.
+/// Returns an error when this Runner cannot provide the value: `asan`,
+/// `gprof` or `coverage` without a build step (a pre-built binary cannot be
+/// instrumented here), `valgrind` without a Valgrind image, `coverage`
+/// without a coverage image. The job is then refused at submission with 400
+/// `VALIDATION_ERROR`.
 pub fn instrumentation_plan(
     instrumentation: &Instrumentation,
-    build_mode: bool,
-    valgrind_configured: bool,
+    tools: RunnerTools,
 ) -> Result<InstrumentationPlan> {
     match instrumentation {
-        Instrumentation::None => Ok(InstrumentationPlan::TIMED_RUNS),
-        Instrumentation::Valgrind if valgrind_configured => {
-            Ok(InstrumentationPlan { run_valgrind: true, ..InstrumentationPlan::TIMED_RUNS })
-        }
+        Instrumentation::None => Ok(InstrumentationPlan::TimedRuns),
+        Instrumentation::Valgrind if tools.valgrind => Ok(InstrumentationPlan::Valgrind),
         Instrumentation::Valgrind => anyhow::bail!(
             "instrumentation 'valgrind' is not available: this Runner has no Valgrind image \
              (tools.valgrind.image)"
         ),
-        Instrumentation::Asan if build_mode => {
-            Ok(InstrumentationPlan { read_asan_reports: true, ..InstrumentationPlan::TIMED_RUNS })
-        }
-        Instrumentation::Gprof if build_mode => {
-            Ok(InstrumentationPlan { read_gprof_profile: true, ..InstrumentationPlan::TIMED_RUNS })
-        }
-        Instrumentation::Asan | Instrumentation::Gprof => anyhow::bail!(
-            "instrumentation '{}' is not available: this Runner runs a pre-built binary and has \
-             no build step to compile it with that instrumentation",
-            serde_json::to_value(instrumentation)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string))
-                .unwrap_or_default()
+        Instrumentation::Coverage if tools.build_mode && !tools.coverage => anyhow::bail!(
+            "instrumentation 'coverage' is not available: this Runner has no coverage image \
+             (tools.coverage.image)"
         ),
+        Instrumentation::Asan if tools.build_mode => Ok(InstrumentationPlan::AsanReports),
+        Instrumentation::Gprof if tools.build_mode => Ok(InstrumentationPlan::GprofProfile),
+        Instrumentation::Coverage if tools.build_mode => Ok(InstrumentationPlan::Coverage),
+        Instrumentation::Asan | Instrumentation::Gprof | Instrumentation::Coverage => {
+            anyhow::bail!(
+                "instrumentation '{}' is not available: this Runner runs a pre-built binary and has \
+             no build step to compile it with that instrumentation",
+                serde_json::to_value(instrumentation)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default()
+            )
+        }
     }
 }
 
@@ -741,6 +761,8 @@ fn instrumentation_flags(instrumentation: &Instrumentation) -> &'static [&'stati
         }
         Instrumentation::Valgrind => &["-g", "-O1"],
         Instrumentation::Gprof => &["-pg", "-g", "-O2"],
+        // gcov counts per source line; optimisation would merge lines.
+        Instrumentation::Coverage => &["--coverage", "-g", "-O0"],
     }
 }
 
@@ -901,42 +923,35 @@ mod tests {
     /// Verifies: SRS-FUNC-005, SRS-INST-001
     #[test]
     fn each_instrumentation_runs_and_reads_only_its_own_tool() {
-        let plan = |i, build, valgrind| instrumentation_plan(&i, build, valgrind).ok();
-        let timed = InstrumentationPlan::TIMED_RUNS;
-        let valgrind = Some(InstrumentationPlan { run_valgrind: true, ..timed });
+        use InstrumentationPlan as P;
+        let all = |build_mode| RunnerTools { build_mode, valgrind: true, coverage: true };
+        let plan = |i, tools| instrumentation_plan(&i, tools).ok();
         for build in [false, true] {
-            assert_eq!(
-                plan(Instrumentation::None, build, true),
-                Some(InstrumentationPlan::TIMED_RUNS),
-                "none, build {build}"
-            );
-            assert_eq!(plan(Instrumentation::Valgrind, build, true), valgrind, "build {build}");
+            assert_eq!(plan(Instrumentation::None, all(build)), Some(P::TimedRuns), "{build}");
+            assert_eq!(plan(Instrumentation::Valgrind, all(build)), Some(P::Valgrind), "{build}");
         }
-        assert_eq!(
-            plan(Instrumentation::Asan, true, true),
-            Some(InstrumentationPlan {
-                read_asan_reports: true,
-                ..InstrumentationPlan::TIMED_RUNS
-            })
-        );
-        assert_eq!(
-            plan(Instrumentation::Gprof, true, true),
-            Some(InstrumentationPlan {
-                read_gprof_profile: true,
-                ..InstrumentationPlan::TIMED_RUNS
-            })
-        );
+        assert_eq!(plan(Instrumentation::Asan, all(true)), Some(P::AsanReports));
+        assert_eq!(plan(Instrumentation::Gprof, all(true)), Some(P::GprofProfile));
+        assert_eq!(plan(Instrumentation::Coverage, all(true)), Some(P::Coverage));
     }
 
     /// Verifies: SRS-FUNC-005, SRS-INST-001
     #[test]
     fn instrumentation_this_runner_cannot_provide_is_refused() {
-        let err = |i, build, valgrind| {
-            format!("{:#}", instrumentation_plan(&i, build, valgrind).expect_err("refused"))
-        };
-        assert!(err(Instrumentation::Valgrind, true, false).contains("no Valgrind image"));
-        assert!(err(Instrumentation::Asan, false, true).contains("'asan'"));
-        assert!(err(Instrumentation::Gprof, false, true).contains("'gprof'"));
+        let all = RunnerTools { build_mode: true, valgrind: true, coverage: true };
+        let err = |i, tools| format!("{:#}", instrumentation_plan(&i, tools).expect_err("refused"));
+        let prebuilt = RunnerTools { build_mode: false, ..all };
+        assert!(
+            err(Instrumentation::Valgrind, RunnerTools { valgrind: false, ..all })
+                .contains("no Valgrind image")
+        );
+        assert!(err(Instrumentation::Asan, prebuilt).contains("'asan'"));
+        assert!(err(Instrumentation::Gprof, prebuilt).contains("'gprof'"));
+        assert!(err(Instrumentation::Coverage, prebuilt).contains("'coverage'"));
+        assert!(
+            err(Instrumentation::Coverage, RunnerTools { coverage: false, ..all })
+                .contains("no coverage image")
+        );
     }
 
     /// Verifies: SRS-FUNC-005, SRS-INST-001
