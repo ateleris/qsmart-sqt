@@ -79,6 +79,9 @@ impl std::error::Error for ToolFailed {}
 pub fn job_error(error: &anyhow::Error) -> JobError {
     let message = format!("{error:#}");
     for cause in error.chain() {
+        if cause.is::<crate::docker::Cancelled>() {
+            return JobError::new(JobErrorCode::Cancelled, message);
+        }
         if cause.is::<TimedOut>() {
             return JobError::new(JobErrorCode::Timeout, message);
         }

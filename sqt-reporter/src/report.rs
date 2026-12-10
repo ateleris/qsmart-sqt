@@ -473,13 +473,21 @@ pub fn render_terminal(report: &Report, run_dir: &Path) -> String {
         // A specification the run never got to evaluate is blocked (SRS-OPS-003).
         // A specification without outcomes is an infrastructure error, not
         // blocked: `all` alone would hold for an empty list.
-        let blocked = spec.outcome_kind == OutcomeKind::InfraError
-            && !spec.outcomes.is_empty()
-            && spec.outcomes.iter().all(|o| {
-                o.evidence.get("error_code").is_some_and(|c| c == crate::orchestrator::RUN_ABORTED)
-            });
+        let all_coded = |code: &str| {
+            spec.outcome_kind == OutcomeKind::InfraError
+                && !spec.outcomes.is_empty()
+                && spec
+                    .outcomes
+                    .iter()
+                    .all(|o| o.evidence.get("error_code").is_some_and(|c| c == code))
+        };
+        let blocked = all_coded(crate::orchestrator::RUN_ABORTED);
+        // Its job was cancelled on a second termination signal (#63): no
+        // result, which is neither a failure nor a broken Runner.
+        let cancelled = all_coded("CANCELLED");
         let status = match spec.outcome_kind {
             _ if blocked => "BLOCKED",
+            _ if cancelled => "CANCELLED",
             OutcomeKind::Pass => "PASS",
             OutcomeKind::Fail => "FAIL",
             OutcomeKind::NotSupported => "NOT SUPPORTED",

@@ -365,12 +365,33 @@ async fn run_tooling_job(
     };
     tracing::info!(use_case = ?request.use_case, job_id = %job_id, "submitted {tool} job");
     let poll_timeout = Duration::from_secs(timeout_secs + 60);
-    let result = tokio::select! {
-        res = client.wait_for_job(&job_id, poll_timeout) => res,
-        () = abort.cancelled() =>
-            Err(anyhow::anyhow!("second shutdown signal received while waiting for job {job_id}")),
-    };
+    let result = wait_or_cancel(client, &job_id, poll_timeout, abort).await;
     ToolingJob { instrumentation, job_id: Some(job_id), result }
+}
+
+/// How long the Orchestrator waits, after a second termination signal, for
+/// the Runner to acknowledge the cancellation of a job (SRS-OPS-008).
+const CANCEL_WAIT: Duration = Duration::from_secs(30);
+
+/// Poll job `job_id` to a terminal state. A second termination signal
+/// (`abort`) stops the waiting and cancels the job on the Runner instead, so
+/// that no job is left running there (SRS-OPS-008, #63); the job's response
+/// is then its `cancelled` status, or its final one if it finished first.
+async fn wait_or_cancel(
+    client: &ApiClient,
+    job_id: &str,
+    poll_timeout: Duration,
+    abort: &CancellationToken,
+) -> Result<sqt_types::JobStatusResponse> {
+    tokio::select! {
+        res = client.wait_for_job(job_id, poll_timeout) => res,
+        () = abort.cancelled() => {
+            tracing::warn!(job_id, "second shutdown signal: cancelling the job on the Runner");
+            client.cancel_and_settle(job_id, CANCEL_WAIT).await.with_context(|| {
+                format!("second shutdown signal received; cancelling job {job_id} failed")
+            })
+        }
+    }
 }
 
 /// A tooling job that broke: its submission or polling failed for another
@@ -380,7 +401,9 @@ fn tooling_failure(job: &ToolingJob) -> Option<Failure> {
     match &job.result {
         Err(e) if crate::api::client::validation_refusal(e).is_some() => None,
         Err(e) => Some(Failure::of_request(e)),
-        Ok(r) if r.status == JobStatus::Failed => Some(Failure::of_job(r)),
+        Ok(r) if matches!(r.status, JobStatus::Failed | JobStatus::Cancelled) => {
+            Some(Failure::of_job(r))
+        }
         Ok(_) => None,
     }
 }
@@ -655,11 +678,7 @@ async fn submit_and_poll_all(
             tracing::info!(use_case = ?key.0, input = ?key.1, job_id = %job_id, "submitted job");
 
             let poll_timeout = Duration::from_secs(timeout_secs + 60);
-            let result = tokio::select! {
-                res = client.wait_for_job(&job_id, poll_timeout) => res,
-                () = abort.cancelled() =>
-                    Err(anyhow::anyhow!("second shutdown signal received while waiting for job {job_id}")),
-            };
+            let result = wait_or_cancel(client, &job_id, poll_timeout, abort).await;
             let mut tooling = Vec::new();
             if primary_succeeded(&result) {
                 for tooling_request in tooling_requests {
@@ -957,8 +976,10 @@ async fn session(
                 Ok(r) => r,
             };
 
-            // Handle server-side job failure (SRS-OPS-006, SRS-REL-003).
-            if response.status == JobStatus::Failed {
+            // Handle server-side job failure (SRS-OPS-006, SRS-REL-003), and
+            // a job cancelled on a second signal (SRS-OPS-008): no result, so
+            // reported with the Runner's CANCELLED code, not as FAIL.
+            if matches!(response.status, JobStatus::Failed | JobStatus::Cancelled) {
                 let failure = Failure::of_job(response);
                 let evidence = failure.evidence(job_ids.get(&key).map(|(id, _)| id.as_str()));
                 return SpecResult::infra_error(spec.clone(), failure.to_string(), evidence);

@@ -578,8 +578,63 @@ impl ApiClient {
         Ok(resp)
     }
 
-    /// Poll until the job reaches a terminal state, `complete`, `timed_out` or
-    /// `failed`, and return that final response (SRS-IF-003).
+    /// Ask the Runner to cancel job `job_id` (SRS-OPS-008, #63) and return
+    /// its status: `cancelled` for a job that was queued, still `running` for
+    /// one being stopped, or the final status of one that already finished.
+    /// Cancelling is idempotent, so the request is resent like a read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails after retries or the response
+    /// cannot be deserialised.
+    pub async fn cancel_job(&self, job_id: &str) -> Result<JobStatusResponse> {
+        let url = format!("{}/api/v1/jobs/{job_id}/cancel", self.base_url);
+        let (status, body) = self
+            .send("cancel_job", &url, Some(job_id), Resend::Always, || self.client.post(&url))
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        self.record("cancel_job", &url, status, Some(job_id), &body);
+        if !status.is_success() {
+            bail_with_error_body(status, &body)?;
+        }
+        let resp: JobStatusResponse =
+            serde_json::from_slice(&body).context("Failed to parse JobStatusResponse")?;
+        validate_job_status(&resp)?;
+        Ok(resp)
+    }
+
+    /// Cancel job `job_id` and wait, up to `within`, for the Runner to
+    /// acknowledge it with a terminal status (SRS-OPS-008: "signal-
+    /// acknowledged cancellation"). That is `cancelled`, or the job's own
+    /// final status if it finished first; either is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a request fails or the job is still not terminal
+    /// after `within`.
+    pub async fn cancel_and_settle(
+        &self,
+        job_id: &str,
+        within: Duration,
+    ) -> Result<JobStatusResponse> {
+        let deadline = Instant::now() + within;
+        let mut resp = self.cancel_job(job_id).await?;
+        while !resp.status.is_terminal() {
+            if Instant::now() >= deadline {
+                bail!(
+                    "job {job_id} did not acknowledge its cancellation within {within:.1?} — \
+                     last status: {:?}",
+                    resp.status
+                );
+            }
+            tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
+            resp = self.get_job_status(job_id).await?;
+        }
+        Ok(resp)
+    }
+
+    /// Poll until the job reaches a terminal state, `complete`, `timed_out`,
+    /// `failed` or `cancelled`, and return that final response (SRS-IF-003).
     ///
     /// A `failed` or `timed_out` job is returned, not turned into an error, so
     /// the caller can record it as a Runner-side failure or a timeout with the
@@ -632,6 +687,10 @@ impl ApiClient {
         }
     }
 }
+
+/// How often [`ApiClient::cancel_and_settle`] asks whether a cancelled job
+/// has stopped. A cancelled job stops within moments, so no backoff.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// An error response of the Runner in the contract's `ErrorResponse` form.
 #[derive(Debug)]

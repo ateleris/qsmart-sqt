@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -54,6 +54,8 @@ pub struct JobState {
     pub asan_findings: Option<Vec<AsanFinding>>,
     /// The profile of a `gprof` job, once it has run.
     pub profile: Option<Profile>,
+    /// Set to cancel the job while it runs (#63); its steps watch it.
+    pub cancel: Arc<AtomicBool>,
 }
 
 impl JobState {
@@ -75,6 +77,7 @@ impl JobState {
             output: None,
             asan_findings: None,
             profile: None,
+            cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -102,7 +105,7 @@ pub fn queue_position(jobs: &HashMap<String, JobState>, id: &str) -> Option<u32>
     Some(u32::try_from(ahead + 1).unwrap_or(u32::MAX))
 }
 
-/// Drop the oldest finished (complete or failed) jobs beyond the most recent
+/// Drop the oldest finished (terminal) jobs beyond the most recent
 /// `keep`, so the store does not grow without bound (backlog F-M5). Jobs that
 /// are waiting or running are never dropped. Returns how many were dropped.
 pub fn evict_finished(jobs: &mut HashMap<String, JobState>, keep: usize) -> usize {

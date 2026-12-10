@@ -70,8 +70,8 @@ pub enum MeasurementMode {
     Throughput,
 }
 
-/// State of a job on the Runner. `Complete`, `TimedOut` and `Failed` are
-/// terminal.
+/// State of a job on the Runner. `Complete`, `TimedOut`, `Failed` and
+/// `Cancelled` are terminal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobStatus {
@@ -87,12 +87,16 @@ pub enum JobStatus {
     TimedOut,
     /// Infrastructure failure: the job could not run. `error` says why.
     Failed,
+    /// Stopped on the client's request before it finished, queued or
+    /// running (`POST /api/v1/jobs/{job_id}/cancel`, SRS-OPS-008, #63).
+    /// Nothing measured is reported.
+    Cancelled,
 }
 
 impl JobStatus {
     /// Whether the job has reached a final state, so polling can stop (SRS-IF-003).
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Complete | Self::TimedOut | Self::Failed)
+        matches!(self, Self::Complete | Self::TimedOut | Self::Failed | Self::Cancelled)
     }
 }
 
@@ -781,6 +785,8 @@ pub enum JobErrorCode {
     /// The Runner's own infrastructure failed (container engine, workspace,
     /// configuration).
     InfrastructureError,
+    /// The client cancelled the job; the status is `cancelled` (#63).
+    Cancelled,
 }
 
 impl JobErrorCode {
@@ -791,6 +797,7 @@ impl JobErrorCode {
             Self::ExecutionError => "EXECUTION_ERROR",
             Self::ToolError => "TOOL_ERROR",
             Self::InfrastructureError => "INFRASTRUCTURE_ERROR",
+            Self::Cancelled => "CANCELLED",
         }
     }
 }
@@ -815,6 +822,7 @@ mod tests {
         assert!(JobStatus::Complete.is_terminal());
         assert!(JobStatus::Failed.is_terminal());
         assert!(JobStatus::TimedOut.is_terminal());
+        assert!(JobStatus::Cancelled.is_terminal());
         assert!(!JobStatus::Accepted.is_terminal());
         assert!(!JobStatus::Running.is_terminal());
     }
@@ -981,6 +989,7 @@ mod tests {
             (JobStatus::Complete, "\"complete\""),
             (JobStatus::Failed, "\"failed\""),
             (JobStatus::TimedOut, "\"timed_out\""),
+            (JobStatus::Cancelled, "\"cancelled\""),
         ];
         for (variant, wire) in cases {
             assert_eq!(&serde_json::to_string(variant).unwrap(), wire, "{variant:?}");

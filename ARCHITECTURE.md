@@ -1239,9 +1239,9 @@ pending `input` decision (§5.1). The code today sends a server-side path string
 }
 ```
 
-**Status values**: `accepted` | `running` | `complete` | `timed_out` | `failed`
+**Status values**: `accepted` | `running` | `complete` | `timed_out` | `failed` | `cancelled`
 
-**Terminal states**: `complete`, `timed_out` and `failed`. SQT stops polling when the job
+**Terminal states**: `complete`, `timed_out`, `failed` and `cancelled`. SQT stops polling when the job
 reaches a terminal state. A `complete` job may have `null` metric fields - those indicate
 unavailable tools, not infrastructure failure. A `timed_out` job's runs exceeded
 `timeout_secs`: an ordinary run outcome (ADD SDD-SEC-004), which SQT records as FAIL of
@@ -1259,10 +1259,19 @@ could not run to the end; SQT records it as INFRA_ERROR. Both carry `error`, a `
 | `EXECUTION_ERROR` | `failed` | The binary-under-test could not be built or started |
 | `TOOL_ERROR` | `failed` | The tool of the job's `instrumentation` failed after the binary ran successfully; `details.tool` names it |
 | `INFRASTRUCTURE_ERROR` | `failed` | The Runner's own infrastructure failed (container engine, workspace, configuration) |
+| `CANCELLED` | `cancelled` | The client cancelled the job (contract 2.1, #63) |
 
 A tool that fails after a *failed* run does not fail the job: the binary may have left
 nothing to read, so the figure is null and the job reports the run's `return_code`. Static
 analysis and SonarQube are not instrumentations; their failure leaves their figures null.
+
+**Cancellation** (`POST /api/v1/jobs/{job_id}/cancel`, contract 2.1, SRS-OPS-008): a queued
+job leaves the queue at once (200, `cancelled`); a running one is stopped (202, still
+`running`) and ends `cancelled` within moments; a finished one is left as it is (200). The
+request is idempotent. A cancelled job reports no metrics or output. The reference Runner
+stops a running job by killing its container: every step of a job runs on one thread, whose
+`docker run` calls watch the job's cancellation flag (`docker::with_cancel`), so a container
+running is killed and none is started after it.
 
 SQT counts a job's time in the Runner's queue apart from its execution: it waits up to
 `runner.queue_timeout_secs` (default 3600) while the job is `accepted`, and from the
@@ -1607,6 +1616,10 @@ The SQT Reporter is what the SRS calls the **Orchestrator**.
 
 9. **Graceful Shutdown (SRS-OPS-008)**
    - On SIGTERM: stop submitting new jobs, await in-flight polls, persist partial run result
+   - On a second signal: cancel every job still in flight on the Runner and wait up to 30 s for
+     each to be acknowledged (`cancelled`, or its final status if it finished first), so no job
+     is left running there; a cancelled spec is shown as CANCELLED (outcome INFRA_ERROR with
+     error code `CANCELLED`), not as FAIL
    - Exit code 2 (interrupted) — distinct from 0 (all-pass) and 1 (any-fail/infra-error)
 
 10. **Evidence Collection**
@@ -1703,7 +1716,7 @@ external interfaces for the Orchestrator; there are no others (SRS-RES-002):
 
 | ADD interface | Realisation | ADD owner |
 |---|---|---|
-| EI-1 Runner API contract | `job-api.openapi.yaml` over REST: version enquiry (`GET /api/v1/version`), requirement discovery (`GET /api/v1/docs`), job submission (`POST /api/v1/jobs`), status polling (`GET /api/v1/jobs/{id}`); verification-activity invocation not yet in the contract (§13.2 item 8). `GET /api/v1/health` is a Runner operations probe, not used by the Reporter | C-ORC-03 |
+| EI-1 Runner API contract | `job-api.openapi.yaml` over REST: version enquiry (`GET /api/v1/version`), requirement discovery (`GET /api/v1/docs`), job submission (`POST /api/v1/jobs`), status polling (`GET /api/v1/jobs/{id}`), cancellation (`POST /api/v1/jobs/{id}/cancel`); verification-activity invocation not yet in the contract (§13.2 item 8). `GET /api/v1/health` is a Runner operations probe, not used by the Reporter | C-ORC-03 |
 | EI-2 Configuration and specification input | `sqt-reporter.yaml` and the spec files it lists (§3.1, §4.3) | C-ORC-01, C-ORC-02 |
 | EI-3 Evidence and report output | `report.output_dir` (§9) | C-ORC-07, C-ORC-08 |
 | EI-4 Operator interface | CLI `run` / `preflight`, `RUST_LOG` verbosity, terminal summary, exit status (§7.3) | C-ORC-09 |
