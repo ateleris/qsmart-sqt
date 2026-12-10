@@ -52,6 +52,24 @@ info:
     - **`throughput`**: the backend batches repetitions to maximise pipeline
       utilisation. The response includes throughput in items per second.
 
+    ## Session Sequence
+
+    A qualification run (a "session") calls the contract operations in this
+    order. The sequence is an obligation on the **client**:
+
+    1. `GET /api/v1/version`: **first, required.** The client checks
+       `api_version` against the major versions it supports and stops on a
+       mismatch, before any other operation (SRS-IF-008).
+    2. `GET /api/v1/docs`: required before the first job submission. It
+       establishes the requirement baseline (SRS-FUNC-018).
+    3. `POST /api/v1/jobs` and `GET /api/v1/jobs/{job_id}`: any number of
+       times.
+
+    HTTP carries no session state, so a Runner does not enforce the sequence:
+    it answers every authenticated request on its own and does not refuse a
+    job because no version enquiry came first. `GET /api/v1/health` is outside
+    the sequence; it is for monitoring, not part of a session.
+
     ## Polling Pattern
 
     1. Submit → receive a job ID (202 Accepted)
@@ -203,10 +221,10 @@ paths:
       operationId: getVersion
       summary: Get Runner version and API compatibility info
       description: |
-        Called by SQT Reporter before any job submission to verify the Runner's
-        API version is within the set declared by the Reporter binary
-        (SRS-IF-008). An incompatible version causes an immediate non-zero exit
-        before any job is submitted.
+        The first call of every session (see "Session Sequence"). SQT Reporter
+        verifies that the Runner's API version is within the set declared by
+        the Reporter binary (SRS-IF-008). An incompatible version causes an
+        immediate non-zero exit before any other operation.
 
         The fields `runner_version`, `target_id`, `os`, and
         `toolchain_versions` are stamped into every qualification report for
@@ -441,15 +459,16 @@ paths:
       summary: Get requirements documents in StrictDoc format
       description: |
         Returns the requirements documents managed by the server, in StrictDoc
-        text format. This is the first call SQT Reporter makes in every
-        qualification session. The returned documents serve as the **canonical
+        text format. SQT Reporter calls it right after `GET /api/v1/version`
+        and before the first job submission (see "Session Sequence"). The
+        returned documents serve as the **canonical
         requirement baseline** - the complete set of requirements the server
         is responsible for, and against which the qualification report is
         measured.
 
         ## Session start flow
 
-        1. Fetch `GET /api/v1/docs`.
+        1. Fetch `GET /api/v1/docs` (after the version check).
         2. Parse each `.sdoc` document; extract every `[REQUIREMENT]` block.
         3. Split requirements by their verification method: the
            `VERIFICATION_METHOD` field (the field of the project's StrictDoc
