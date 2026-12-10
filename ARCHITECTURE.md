@@ -2103,6 +2103,17 @@ The orchestrator groups specs by (workload type, input), submits one job per
 group, and fans results back to each spec. The Runner uses the model and inference engine
 configured at startup for all jobs in the session.
 
+The primary job of a group runs with `instrumentation: none`, so its timing is
+never that of an instrumented binary. `memory.leaks_bytes` is reported only by
+a job with `instrumentation: valgrind`. When a spec of the group has a leak
+constraint, the orchestrator therefore submits a second job, with Valgrind, one
+repetition and no warm-up, after the primary job, as a pipeline. It does so only
+if the primary job completed with return code 0; otherwise the leak constraint
+fails as "not measured", since a binary that does not run has no meaningful
+leak figure. The leak constraint is evaluated on the Valgrind job alone, and
+both jobs' responses are evidence. A Valgrind job that fails on the Runner makes
+the spec an `INFRA_ERROR`, as the primary job's failure would.
+
 The report table shows one row per requirement, citing its evidence source:
 
 ```

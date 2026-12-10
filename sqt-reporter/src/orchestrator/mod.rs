@@ -180,6 +180,77 @@ struct JobOutcome {
     /// Per-group server timeout (seconds), threaded back for evidence/reporting.
     timeout_secs: u64,
     result: Result<sqt_types::JobStatusResponse>,
+    /// The group's Valgrind job, if it has one and it was started (#90).
+    leak_job: Option<LeakJob>,
+}
+
+/// The follow-up job that measures `memory.leaks_bytes` (#90).
+struct LeakJob {
+    /// `Some` once the Runner accepted the job.
+    job_id: Option<String>,
+    result: Result<sqt_types::JobStatusResponse>,
+}
+
+/// One group's work for [`submit_and_poll_all`]: the key, the primary job
+/// request, its timeout in seconds, and the Valgrind job request if a spec of
+/// the group has a `memory.leaks_bytes` constraint.
+type GroupItem = (GroupKey, JobRequest, u64, Option<JobRequest>);
+
+/// The metric only a Valgrind job reports (contract: `instrumentation`).
+const LEAKS_METRIC: &str = "memory.leaks_bytes";
+
+/// True if any spec of a group constrains `memory.leaks_bytes`.
+fn needs_leak_job(specs: &[&TestSpec]) -> bool {
+    specs.iter().any(|s| s.constraints.iter().any(|c| c.metric_name() == LEAKS_METRIC))
+}
+
+/// The Valgrind job of a group: the primary request with `instrumentation:
+/// valgrind`, run once. Its timing is never evaluated, so no warm-up and a
+/// single repetition suffice; memcheck measures the leaks in its own run.
+fn leak_job_request(primary: &JobRequest) -> JobRequest {
+    JobRequest {
+        instrumentation: Instrumentation::Valgrind,
+        repetitions: 1,
+        warmup_repetitions: Some(0),
+        ..primary.clone()
+    }
+}
+
+/// The Valgrind job runs only after the primary job ran successfully: it
+/// completed and the binary exited with 0. Otherwise the binary does not
+/// work, a leak figure would mean nothing, and the spec fails on the primary
+/// job already.
+fn primary_succeeded(result: &Result<sqt_types::JobStatusResponse>) -> bool {
+    matches!(result, Ok(r) if r.status == JobStatus::Complete && r.metrics.return_code == Some(0))
+}
+
+/// Submit and poll a group's Valgrind job. A termination signal before the
+/// submission skips it; a second one stops the polling.
+async fn run_leak_job(
+    client: &ApiClient,
+    request: &JobRequest,
+    timeout_secs: u64,
+    shutdown: &CancellationToken,
+    abort: &CancellationToken,
+) -> LeakJob {
+    if shutdown.is_cancelled() {
+        return LeakJob {
+            job_id: None,
+            result: Err(anyhow::anyhow!("shutdown received before the Valgrind job was submitted")),
+        };
+    }
+    let job_id = match client.submit_job(request).await {
+        Ok(id) => id,
+        Err(e) => return LeakJob { job_id: None, result: Err(e) },
+    };
+    tracing::info!(use_case = ?request.use_case, job_id = %job_id, "submitted Valgrind job");
+    let poll_timeout = Duration::from_secs(timeout_secs + 60);
+    let result = tokio::select! {
+        res = client.wait_for_job(&job_id, poll_timeout) => res,
+        () = abort.cancelled() =>
+            Err(anyhow::anyhow!("second shutdown signal received while waiting for job {job_id}")),
+    };
+    LeakJob { job_id: Some(job_id), result }
 }
 
 /// How many jobs to keep in flight: the configured bound (SRS-PERF-002),
@@ -304,6 +375,10 @@ pub fn blocked_run(
 /// by its job timeout (SRS-PERF-004). `abort` (a second signal) also stops the
 /// polling at once.
 ///
+/// A group with a Valgrind job runs it after its primary job, under the same
+/// permit, and only if the primary job succeeded (#90): a pipeline, so a
+/// binary that does not run costs no Valgrind run.
+///
 /// Returns one [`JobOutcome`] per group; individual submit/poll failures are
 /// carried in `result` rather than aborting the whole session.
 async fn submit_and_poll_all(
@@ -311,9 +386,9 @@ async fn submit_and_poll_all(
     semaphore: &Arc<Semaphore>,
     shutdown: &CancellationToken,
     abort: &CancellationToken,
-    group_items: &[(GroupKey, JobRequest, u64)],
+    group_items: &[GroupItem],
 ) -> Vec<JobOutcome> {
-    let tasks = group_items.iter().map(|(key, request, timeout_secs)| {
+    let tasks = group_items.iter().map(|(key, request, timeout_secs, leak_request)| {
         let semaphore = Arc::clone(semaphore);
         let timeout_secs = *timeout_secs;
         async move {
@@ -324,6 +399,7 @@ async fn submit_and_poll_all(
                     job_id: None,
                     timeout_secs,
                     result: Err(anyhow::anyhow!("concurrency semaphore closed")),
+                    leak_job: None,
                 };
             };
             if shutdown.is_cancelled() {
@@ -332,6 +408,7 @@ async fn submit_and_poll_all(
                     job_id: None,
                     timeout_secs,
                     result: Err(anyhow::anyhow!("shutdown received before submit")),
+                    leak_job: None,
                 };
             }
             let job_id = match client.submit_job(request).await {
@@ -342,6 +419,7 @@ async fn submit_and_poll_all(
                         job_id: None,
                         timeout_secs,
                         result: Err(e),
+                        leak_job: None,
                     };
                 }
             };
@@ -353,7 +431,13 @@ async fn submit_and_poll_all(
                 () = abort.cancelled() =>
                     Err(anyhow::anyhow!("second shutdown signal received while waiting for job {job_id}")),
             };
-            JobOutcome { key: key.clone(), job_id: Some(job_id), timeout_secs, result }
+            let leak_job = match leak_request {
+                Some(leak_request) if primary_succeeded(&result) => Some(
+                    run_leak_job(client, leak_request, timeout_secs, shutdown, abort).await,
+                ),
+                _ => None,
+            };
+            JobOutcome { key: key.clone(), job_id: Some(job_id), timeout_secs, result, leak_job }
         }
     });
     futures::future::join_all(tasks).await
@@ -543,13 +627,14 @@ async fn session(
         jobs_in_flight(config.runner.max_concurrent_jobs, version.max_concurrent_jobs);
     let semaphore = Arc::new(Semaphore::new(max_in_flight as usize));
 
-    let group_items: Vec<(GroupKey, JobRequest, u64)> = groups
+    let group_items: Vec<GroupItem> = groups
         .iter()
         .map(|(key, group)| {
             let (workload_type, input, measurement) = key;
             let request = build_job_request(workload_type, input.as_ref(), measurement, group);
             let timeout_secs = request.timeout_secs.unwrap_or(30);
-            (key.clone(), request, timeout_secs)
+            let leak_request = needs_leak_job(group).then(|| leak_job_request(&request));
+            (key.clone(), request, timeout_secs, leak_request)
         })
         .collect();
 
@@ -579,7 +664,19 @@ async fn session(
     // evaluation below expects.
     let mut job_ids: HashMap<GroupKey, (String, u64)> = HashMap::new();
     let mut job_responses: HashMap<GroupKey, Result<sqt_types::JobStatusResponse>> = HashMap::new();
-    for outcome in outcomes {
+    let mut leak_jobs: HashMap<GroupKey, LeakJob> = HashMap::new();
+    for mut outcome in outcomes {
+        if let Some(leak_job) = outcome.leak_job.take() {
+            match &leak_job.result {
+                Ok(resp) => {
+                    tracing::info!(job_id = ?leak_job.job_id, status = ?resp.status, "Valgrind job finished");
+                }
+                Err(e) => {
+                    tracing::warn!(job_id = ?leak_job.job_id, error = %e, "Valgrind job submit/poll failed");
+                }
+            }
+            leak_jobs.insert(outcome.key.clone(), leak_job);
+        }
         if let Some(ref job_id) = outcome.job_id {
             job_ids.insert(outcome.key.clone(), (job_id.clone(), outcome.timeout_secs));
         }
@@ -641,6 +738,33 @@ async fn session(
                 }
                 let msg = format!("RUNNER_JOB_FAILED: {error_msg}");
                 return SpecResult::infra_error(spec.clone(), msg, evidence);
+            }
+
+            // The Valgrind job of a spec with a leak constraint (#90). Its
+            // infrastructure failure makes the spec an INFRA_ERROR, like the
+            // primary job's would.
+            let leak_job = leak_jobs.get(&key);
+            if let Some(leak_job) = leak_job {
+                let job_id = leak_job.job_id.as_deref();
+                let failure = match &leak_job.result {
+                    Err(e) => Some(("TRANSPORT_ERROR", e.to_string())),
+                    Ok(r) if r.status == JobStatus::Failed => Some((
+                        "RUNNER_JOB_FAILED",
+                        r.error
+                            .clone()
+                            .unwrap_or_else(|| "job failed with no error details".into()),
+                    )),
+                    Ok(_) => None,
+                };
+                if let Some((code, message)) = failure
+                    && spec.constraints.iter().any(|c| c.metric_name() == LEAKS_METRIC)
+                {
+                    let mut evidence = infra_error_evidence(&message, job_id);
+                    evidence.insert("error_code".to_string(), code.to_string());
+                    evidence.insert("instrumentation".to_string(), "valgrind".to_string());
+                    let msg = format!("{code} (Valgrind job for {LEAKS_METRIC}): {message}");
+                    return SpecResult::infra_error(spec.clone(), msg, evidence);
+                }
             }
 
             // Capture result_consistent from the job output (SRS-REL-004).
@@ -716,6 +840,32 @@ async fn session(
                             ),
                         };
                     }
+                    // memory.leaks_bytes comes from the Valgrind job (#90); a
+                    // primary job that did not succeed started none.
+                    if name == LEAKS_METRIC {
+                        let Some(LeakJob { job_id, result: Ok(leak_response) }) = leak_job else {
+                            return failing_outcome(
+                                name,
+                                "not measured: the Valgrind job runs only after the primary job \
+                                 succeeded (completed with return code 0)",
+                            );
+                        };
+                        return match leak_response.metrics.get(name) {
+                            Some(value) => {
+                                let mut outcome = evaluate(value, constraint);
+                                if let Some(id) = job_id {
+                                    outcome.evidence.insert("job_id".into(), id.clone());
+                                }
+                                outcome
+                                    .evidence
+                                    .insert("instrumentation".into(), "valgrind".into());
+                                outcome
+                            }
+                            None => {
+                                failing_outcome(name, "metric unavailable from the Valgrind job")
+                            }
+                        };
+                    }
                     let maybe_value = response.metrics.get(name);
                     match maybe_value {
                         Some(value) => {
@@ -740,7 +890,13 @@ async fn session(
         .collect();
 
     for result in &mut results {
-        if let Some((job_id, _)) = job_ids.get(&group_key(&result.spec))
+        let key = group_key(&result.spec);
+        if let Some((job_id, _)) = job_ids.get(&key)
+            && let Some(id) = response_evidence.get(job_id)
+        {
+            result.evidence.push(id.clone());
+        }
+        if let Some(LeakJob { job_id: Some(job_id), .. }) = leak_jobs.get(&key)
             && let Some(id) = response_evidence.get(job_id)
         {
             result.evidence.push(id.clone());
@@ -775,8 +931,8 @@ mod tests {
     use sqt_types::{JobMetrics, WorkloadType};
 
     use super::{
-        GroupKey, build_job_request, client_side_metric_unavailable_reason, failing_outcome,
-        group_key, jobs_in_flight, submit_and_poll_all,
+        GroupItem, build_job_request, client_side_metric_unavailable_reason, failing_outcome,
+        group_key, jobs_in_flight, leak_job_request, submit_and_poll_all,
     };
     use crate::{
         constraint::{Constraint, Op, evaluator::evaluate},
@@ -1102,7 +1258,7 @@ mod tests {
         let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
         let shutdown = tokio_util::sync::CancellationToken::new();
 
-        let items: Vec<(GroupKey, sqt_types::JobRequest, u64)> = (0..njobs)
+        let items: Vec<GroupItem> = (0..njobs)
             .map(|i| {
                 let input = Some(format!("in-{i}"));
                 let request = sqt_types::JobRequest {
@@ -1115,7 +1271,7 @@ mod tests {
                     timeout_secs: Some(30),
                     tags: None,
                 };
-                ((WorkloadType::Regression, input, Measurement::default()), request, 30)
+                ((WorkloadType::Regression, input, Measurement::default()), request, 30, None)
             })
             .collect();
 
@@ -1126,6 +1282,27 @@ mod tests {
         assert_eq!(outcomes.len(), njobs);
         assert!(outcomes.iter().all(|o| o.result.is_ok()), "every mock job should complete");
         elapsed
+    }
+
+    /// Verifies: SRS-FUNC-005, SRS-IF-002
+    #[test]
+    fn valgrind_job_repeats_the_primary_job_once_under_valgrind() {
+        let primary = sqt_types::JobRequest {
+            use_case: WorkloadType::Regression,
+            input: Some(serde_json::Value::String("in.csv".into())),
+            repetitions: 50,
+            instrumentation: sqt_types::Instrumentation::None,
+            mode: sqt_types::MeasurementMode::Latency,
+            warmup_repetitions: Some(5),
+            timeout_secs: Some(120),
+            tags: None,
+        };
+        let leak = leak_job_request(&primary);
+        assert_eq!(leak.instrumentation, sqt_types::Instrumentation::Valgrind);
+        assert_eq!((leak.repetitions, leak.warmup_repetitions), (1, Some(0)));
+        assert_eq!(leak.use_case, primary.use_case);
+        assert_eq!(leak.input, primary.input);
+        assert_eq!(leak.timeout_secs, primary.timeout_secs);
     }
 
     /// Verifies: SRS-PERF-002
