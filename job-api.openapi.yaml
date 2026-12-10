@@ -293,6 +293,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -564,7 +566,12 @@ components:
 
   responses:
     BadRequest:
-      description: Invalid request parameters
+      description: |
+        The request could not be accepted: malformed JSON, a `Content-Type`
+        other than `application/json`, a missing required field, a value of
+        the wrong type or outside its enum, or a value outside the bounds
+        stated in the schema. The body is always an `ErrorResponse` with
+        `VALIDATION_ERROR`; `message` names the problem.
       content:
         application/json:
           schema:
@@ -573,6 +580,20 @@ components:
             error:
               code: "VALIDATION_ERROR"
               message: "unknown use_case: 'depth_estimation'"
+              timestamp: "2026-03-06T10:00:00Z"
+
+    PayloadTooLarge:
+      description: |
+        The request body exceeds the Runner's size limit. The limit is
+        Runner-specific; the reference Runner accepts up to 2 MiB.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: "PAYLOAD_TOO_LARGE"
+              message: "Failed to buffer the request body: length limit exceeded"
               timestamp: "2026-03-06T10:00:00Z"
 
     Unauthorized:
@@ -952,11 +973,13 @@ components:
         repetitions:
           type: integer
           minimum: 1
+          maximum: 10000
           default: 1
           description: |
             Number of times to run the inference binary. All repetitions
             use the same input. Used for timing statistics and consistency
             checking. The server collects metrics across all repetitions.
+            A value outside 1..10000 is refused with 400 `VALIDATION_ERROR`.
           example: 10
         instrumentation:
           $ref: "#/components/schemas/Instrumentation"
@@ -965,9 +988,11 @@ components:
         warmup_repetitions:
           type: integer
           minimum: 0
+          maximum: 10000
           default: 0
           description: |
             Number of inference calls to perform before measurement begins.
+            A value above 10000 is refused with 400 `VALIDATION_ERROR`.
             Warmup runs are not counted toward `repetitions` and their
             timing/memory results are discarded. Use this to amortise JIT
             compilation, cache population, and lazy runtime initialisation.
@@ -994,7 +1019,8 @@ components:
             Maximum wall-clock time in seconds for the entire job (all
             repetitions + warmup combined). The server aborts and returns
             `failed` if this is exceeded. Default values are chosen by the
-            server based on the workflow to run.
+            server based on the workflow to run. A value of 0 is refused with
+            400 `VALIDATION_ERROR`.
           example: 60
 
     # -------------------------------------------------------------------------
