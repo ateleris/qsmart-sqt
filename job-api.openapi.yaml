@@ -109,7 +109,7 @@ info:
     for users who want to reconstruct per-core figures.
   # `api_version` in VersionResponse is the major.minor part of this version;
   # the patch part marks documentation-only changes.
-  version: "1.1.0"
+  version: "1.2.0"
   contact:
     name: Ateleris
 
@@ -265,7 +265,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/VersionResponse"
               example:
-                api_version: "1.1"
+                api_version: "1.2"
                 runner_version: "1.2.3"
                 target_id: "x86_64-linux"
                 os: "linux"
@@ -767,7 +767,7 @@ components:
             the client rejects a response with a field it does not know
             (SRS-IF-007). A new optional response field is therefore
             introduced together with a client release that knows it.
-          example: "1.1"
+          example: "1.2"
         runner_version:
           type: string
           description: Crate version of the Runner binary (from `CARGO_PKG_VERSION`).
@@ -850,14 +850,19 @@ components:
         - `none`: No instrumentation. Lowest overhead; used for accuracy and
           throughput/latency benchmarks.
         - `asan`: AddressSanitizer. Detects memory errors (buffer overflows,
-          use-after-free). `memory.leaks_bytes` is null (Valgrind is not run).
+          use-after-free, double free) and, with LeakSanitizer, leaks. Reports
+          `memory.asan_errors` and one `asan_findings` entry per distinct
+          error. The runs continue after an error, so every error is
+          reported, not only the first.
         - `valgrind`: Valgrind memcheck. Reports `memory.leaks_bytes`. Higher
           overhead than ASan; more complete leak analysis.
-        - `gprof`: GNU profiler. Generates a flat call-graph profile; does not
-          affect memory metrics.
+        - `gprof`: GNU profiler. Reports the profile of the run in `profile`;
+          does not affect memory metrics.
 
-        `memory.leaks_bytes` is reported only for `valgrind`; for every other
-        value it is null, because no leak measurement was made.
+        `memory.leaks_bytes` is reported only for `valgrind`,
+        `memory.asan_errors` and `asan_findings` only for `asan`, and
+        `profile` only for `gprof`; for every other value they are null or
+        absent, because no such measurement was made.
 
         Coverage and static analysis are not instrumentations in this sense:
         a Runner reports them when it has the tool, whatever the value.
@@ -1199,6 +1204,22 @@ components:
           description: |
             Model outputs from the repetitions. Null while the job is running.
             Populated (possibly partially) in the terminal response.
+        asan_findings:
+          type: array
+          items:
+            $ref: "#/components/schemas/AsanFinding"
+          description: |
+            The errors AddressSanitizer reported, one entry per distinct
+            error (same type, access and location); an error reported again
+            by a later repetition counts once. Present only for
+            `instrumentation: asan`, once the job has run; empty when ASan
+            reported nothing. Its length is `memory.asan_errors`.
+        profile:
+          $ref: "#/components/schemas/Profile"
+          description: |
+            The profile of the binary's run. Present only for
+            `instrumentation: gprof`, once the job has run and when the
+            profile could be produced.
 
     # -------------------------------------------------------------------------
     # Hardware descriptor
@@ -1371,6 +1392,17 @@ components:
             Total bytes leaked according to Valgrind memcheck.
             0 = no leaks detected.
             Reported only when `instrumentation` is `valgrind`; null otherwise.
+          example: 0
+
+        memory.asan_errors:
+          type: integer
+          nullable: true
+          minimum: 0
+          description: |
+            Number of distinct errors AddressSanitizer reported across all
+            repetitions, leaks found by LeakSanitizer included; the entries
+            are listed in `asan_findings`. 0 = no error detected.
+            Reported only when `instrumentation` is `asan`; null otherwise.
           example: 0
 
         cpu.avg_normalized_pct:
@@ -1594,6 +1626,48 @@ components:
             verification across sessions without re-transferring outputs.
             Null while the job is running.
           example: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    AsanFinding:
+      type: object
+      required: [type, summary]
+      description: One distinct error AddressSanitizer reported.
+      properties:
+        type:
+          type: string
+          description: |
+            ASan's error type, e.g. `heap-buffer-overflow`,
+            `heap-use-after-free`, `stack-buffer-overflow`, `double-free`;
+            `memory-leak` for a leak LeakSanitizer found.
+          example: heap-buffer-overflow
+        access:
+          type: string
+          description: The faulting access, where ASan reports one.
+          example: READ of size 4
+        location:
+          type: string
+          description: |
+            Where the error happened: function and `file:line` of the first
+            frame in the program, when symbols are available.
+          example: /src/main.c:10 in read_input
+        summary:
+          type: string
+          description: ASan's one-line summary of the error, verbatim.
+          example: "SUMMARY: AddressSanitizer: heap-buffer-overflow /src/main.c:10 in read_input"
+
+    Profile:
+      type: object
+      required: [format, content]
+      description: A profile of the binary's run.
+      properties:
+        format:
+          type: string
+          description: |
+            Format of `content`. `gprof-flat`: gprof's flat profile as text
+            (`gprof -b -p`), of the last measured repetition.
+          example: gprof-flat
+        content:
+          type: string
+          description: The profile itself.
 
     # -------------------------------------------------------------------------
     # Shared

@@ -88,6 +88,8 @@ async fn spawn_runner(submitted: Submitted, failing: Option<WorkloadType>) -> St
                             ..Default::default()
                         },
                         output: None,
+                        asan_findings: None,
+                        profile: None,
                     })
                 }
             }),

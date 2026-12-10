@@ -748,7 +748,8 @@ These names correspond directly to keys in the `JobStatusResponse.metrics` objec
 |------------|------|-------------|
 | `memory.peak_rss_kb` | KB | Peak resident set size |
 | `memory.avg_rss_kb` | KB | Average resident set size across repetitions |
-| `memory.leaks_bytes` | bytes | Leaked bytes (Valgrind / ASan); 0 = no leaks |
+| `memory.leaks_bytes` | bytes | Leaked bytes (Valgrind memcheck, `instrumentation: valgrind` only); 0 = no leaks |
+| `memory.asan_errors` | count | Distinct errors AddressSanitizer reported, leaks included (`instrumentation: asan` only); listed in `asan_findings` |
 | `memory.stack_kb` | KB | Peak stack usage; critical on RTEMS/baremetal fixed-stack targets |
 | `memory.heap_allocations` | count | Total heap allocation calls; 0 required for post-init safety-critical code |
 
@@ -1059,9 +1060,9 @@ Each job runs in one of two modes, set by the `mode` field. The workload type is
 | Value | Tool | Effect |
 |---|---|---|
 | `none` (default) | - | No overhead; use for benchmarks and accuracy runs |
-| `asan` | AddressSanitizer | Memory error detection (buffer overflows, UAF); build mode only |
+| `asan` | AddressSanitizer | Memory error detection (buffer overflows, UAF, leaks); build mode only; populates `memory.asan_errors` and `asan_findings` (type, access, location, summary of each distinct error) |
 | `valgrind` | Valgrind memcheck | Leak detection; the only value that populates `memory.leaks_bytes` |
-| `gprof` | GNU profiler | Call-graph profiling; build mode only; does not affect memory metrics |
+| `gprof` | GNU profiler | Profiling; build mode only; returns the flat profile of the last measured run in `profile`; does not affect memory metrics |
 
 Only one instrumentation option may be active per job. Timing metrics may reflect
 instrumented execution when active and should not be compared to bare baselines.
@@ -1071,6 +1072,20 @@ The reference Runner maps each value to its tools in one place,
 without a Valgrind image; `asan` or `gprof` without a build step) is refused at
 submission with 400 `VALIDATION_ERROR`. Coverage, static analysis and SonarQube
 run whenever they are configured, whatever the value.
+
+For `asan` the reference Runner compiles with `-fsanitize-recover=address
+-static-libasan` (the run image needs no libasan) and runs with
+`ASAN_OPTIONS=halt_on_error=0:log_path=<workspace>/asan`, so a run continues
+after an error and every error is reported, not only the first. It reads the
+report files afterwards through a container of the run image (they are written
+as root, mode 640); an error reported again (by a later repetition) counts
+once. An error's location is the first frame of its stack outside the
+sanitizer runtime and allocator; LeakSanitizer's leaks count as errors of type
+`memory-leak`, located the same way in their allocation stack. For `gprof` the
+binary writes `gmon.out` to the workspace; each run overwrites it, and the
+Runner runs `gprof -b -p` on the last one in the build image. gprof profiles
+only code compiled with `-pg`, i.e. `build.source`, not the pre-built engine
+library it links.
 
 ### 5.5 API Endpoints
 
@@ -1177,6 +1192,7 @@ pending `input` decision (§5.1). The code today sends a server-side path string
     "memory.stack_kb":           48.0,
     "memory.heap_allocations":   0,
     "memory.leaks_bytes":        null,
+    "memory.asan_errors":        null,
     "cpu.avg_normalized_pct":    24.3,
     "power.avg_watts":           4.2,
     "power.peak_watts":          5.8,

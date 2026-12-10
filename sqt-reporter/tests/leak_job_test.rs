@@ -45,7 +45,7 @@ async fn spawn_runner(submitted: Submitted, behaviour: Behaviour) -> String {
             "/api/v1/version",
             get(|| async {
                 Json(VersionResponse {
-                    api_version: "1.1".into(),
+                    api_version: "1.2".into(),
                     runner_version: "0.1.0-test".into(),
                     target_id: "test-x86".into(),
                     os: "linux".into(),
@@ -111,6 +111,8 @@ async fn spawn_runner(submitted: Submitted, behaviour: Behaviour) -> String {
                     hardware: None,
                     metrics: if failed { JobMetrics::default() } else { metrics },
                     output: None,
+                    asan_findings: None,
+                    profile: None,
                 })
             }),
         );

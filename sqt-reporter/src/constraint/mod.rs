@@ -107,7 +107,7 @@ pub enum Constraint {
         /// Threshold in kilobytes.
         kb: f64,
     },
-    /// Valgrind / `ASan` leak bytes (wire name: `memory.leaks_bytes`).
+    /// Valgrind memcheck leak bytes (wire name: `memory.leaks_bytes`).
     MemoryLeaks {
         /// Comparison operator.
         op: Op,

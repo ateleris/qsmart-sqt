@@ -1224,6 +1224,8 @@ mod tests {
                 hardware: None,
                 metrics: JobMetrics::default(),
                 output: None,
+                asan_findings: None,
+                profile: None,
             })
         }
 

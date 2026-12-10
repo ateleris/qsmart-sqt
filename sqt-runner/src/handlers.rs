@@ -159,6 +159,8 @@ pub async fn create_job(
                     );
                     job.metrics = Some(outcome.metrics);
                     job.output = outcome.output;
+                    job.asan_findings = outcome.asan_findings;
+                    job.profile = outcome.profile;
                 }
                 Ok(Err(e)) => {
                     job.status = JobStatus::Failed;
@@ -289,6 +291,8 @@ pub async fn get_job(
                 job.error.clone(),
                 job.metrics.clone(),
                 job.output.clone(),
+                job.asan_findings.clone(),
+                job.profile.clone(),
                 position,
             )
         })
@@ -307,6 +311,8 @@ pub async fn get_job(
         error,
         metrics,
         output,
+        asan_findings,
+        profile,
         queue_position,
     ) = snapshot.ok_or_else(|| {
         (
@@ -347,6 +353,8 @@ pub async fn get_job(
         hardware,
         metrics: metrics.unwrap_or_default(),
         output,
+        asan_findings,
+        profile,
     }))
 }
 
@@ -359,7 +367,7 @@ pub async fn get_job(
 pub async fn get_version(State(state): State<AppState>) -> Json<VersionResponse> {
     let descriptor = state.executor.describe();
     Json(VersionResponse {
-        api_version: "1.1".to_string(),
+        api_version: "1.2".to_string(),
         runner_version: state.runner_version.clone(),
         target_id: descriptor.target_id,
         os: state.os.clone(),
@@ -598,7 +606,12 @@ mod tests {
             Ok(())
         }
         fn collect(&self, _ctx: &JobContext, _raw: ()) -> anyhow::Result<ExecutionOutcome> {
-            Ok(ExecutionOutcome { metrics: JobMetrics::default(), output: None })
+            Ok(ExecutionOutcome {
+                metrics: JobMetrics::default(),
+                output: None,
+                asan_findings: None,
+                profile: None,
+            })
         }
     }
 
@@ -1097,7 +1110,7 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         let json = body_json(resp.into_body()).await;
-        assert_eq!(json["api_version"], "1.1");
+        assert_eq!(json["api_version"], "1.2");
     }
 
     /// Verifies: SRS-INST-001

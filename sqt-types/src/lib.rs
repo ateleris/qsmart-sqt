@@ -275,10 +275,16 @@ pub struct JobMetrics {
     /// Peak resident set size across repetitions in kilobytes.
     #[serde(rename = "memory.peak_rss_kb")]
     pub memory_peak_rss_kb: Option<f64>,
-    /// Bytes leaked according to Valgrind or `ASan`; `null` without that
-    /// instrumentation.
+    /// Bytes leaked according to Valgrind memcheck; `null` unless the job ran
+    /// with `instrumentation: valgrind`.
     #[serde(rename = "memory.leaks_bytes")]
     pub memory_leaks_bytes: Option<i64>,
+    /// Distinct errors `AddressSanitizer` reported (memory leaks found by
+    /// `LeakSanitizer` included); 0 = none. `null` unless the job ran with
+    /// `instrumentation: asan`. The errors are listed in
+    /// [`JobStatusResponse::asan_findings`].
+    #[serde(rename = "memory.asan_errors")]
+    pub memory_asan_errors: Option<i64>,
     /// Peak stack usage in kilobytes.
     #[serde(rename = "memory.stack_kb")]
     pub memory_stack_kb: Option<f64>,
@@ -359,6 +365,7 @@ impl JobMetrics {
             "memory.avg_rss_kb" => self.memory_avg_rss_kb,
             "memory.peak_rss_kb" => self.memory_peak_rss_kb,
             "memory.leaks_bytes" => self.memory_leaks_bytes.map(|v| v as f64),
+            "memory.asan_errors" => self.memory_asan_errors.map(|v| v as f64),
             "memory.stack_kb" => self.memory_stack_kb,
             "memory.heap_allocations" => self.memory_heap_allocations.map(|v| v as f64),
             "cpu.avg_normalized_pct" => self.cpu_avg_normalized_pct,
@@ -383,6 +390,39 @@ impl JobMetrics {
 // ---------------------------------------------------------------------------
 // Model output
 // ---------------------------------------------------------------------------
+
+/// One distinct error `AddressSanitizer` reported (`instrumentation: asan`).
+///
+/// `deny_unknown_fields` implements SRS-IF-007.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AsanFinding {
+    /// `ASan`'s error type, e.g. `heap-buffer-overflow`, `heap-use-after-free`,
+    /// `double-free`; `memory-leak` for a leak `LeakSanitizer` found.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The faulting access, e.g. `READ of size 4`, where `ASan` reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+    /// Where it happened: the function and `file:line` of the first frame
+    /// in the program, if symbols are available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// `ASan`'s one-line summary of the error, verbatim.
+    pub summary: String,
+}
+
+/// A profile of the binary's run (`instrumentation: gprof`).
+///
+/// `deny_unknown_fields` implements SRS-IF-007.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    /// Format of `content`; `gprof-flat` is gprof's flat profile as text.
+    pub format: String,
+    /// The profile itself.
+    pub content: String,
+}
 
 /// Model output block embedded in `JobStatusResponse`.
 ///
@@ -452,6 +492,14 @@ pub struct JobStatusResponse {
     /// Model outputs; absent while the job is running.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<JobOutput>,
+    /// The errors `AddressSanitizer` reported, one per distinct error; only
+    /// for `instrumentation: asan`, once the job has run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asan_findings: Option<Vec<AsanFinding>>,
+    /// The binary's profile; only for `instrumentation: gprof`, once the job
+    /// has run and when the profile could be produced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Profile>,
 }
 
 // ---------------------------------------------------------------------------

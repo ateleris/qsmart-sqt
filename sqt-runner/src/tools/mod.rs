@@ -3,8 +3,10 @@
 
 //! Measurement tools; each collects one group of `JobMetrics`.
 
+pub mod asan;
 pub mod binary_size;
 pub mod coverage;
+pub mod gprof;
 pub mod output_capture;
 pub mod repetition;
 pub mod run_binary;
