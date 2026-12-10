@@ -53,7 +53,7 @@ async fn spawn_tls_runner() -> String {
                         Ok(n) => req.extend_from_slice(&buf[..n]),
                     }
                 }
-                let body = r#"{"api_version":"1.0","runner_version":"0.1.0-tls","target_id":"test","os":"linux","toolchain_versions":{}}"#;
+                let body = r#"{"api_version":"2.0","runner_version":"0.1.0-tls","target_id":"test","os":"linux","toolchain_versions":{}}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()

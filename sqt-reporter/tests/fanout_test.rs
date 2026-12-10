@@ -30,7 +30,7 @@ async fn spawn_runner(submitted: Submitted, failing: Option<WorkloadType>) -> St
             "/api/v1/version",
             get(|| async {
                 Json(VersionResponse {
-                    api_version: "1.0".into(),
+                    api_version: "2.0".into(),
                     runner_version: "0.1.0-test".into(),
                     target_id: "test-x86".into(),
                     os: "linux".into(),

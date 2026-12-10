@@ -642,11 +642,19 @@ pub struct RunnerError {
     pub code: sqt_types::ErrorCode,
     /// The Runner's message.
     pub message: String,
+    /// The Runner's structured details, if any.
+    pub details: Option<sqt_types::ErrorDetails>,
 }
 
+/// `API error <status>: <code> - <message>`, then the details as JSON when
+/// there are any (SRS-REL-003).
 impl std::fmt::Display for RunnerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "API error {}: {} - {}", self.status, self.code, self.message)
+        write!(f, "API error {}: {} - {}", self.status, self.code, self.message)?;
+        if let Some(details) = &self.details {
+            write!(f, " {}", serde_json::Value::Object(details.clone()))?;
+        }
+        Ok(())
     }
 }
 
@@ -673,9 +681,13 @@ pub fn validation_refusal(error: &anyhow::Error) -> Option<&str> {
 /// contract's set) is reported as non-conformant (SRS-IF-007), with the body.
 fn bail_with_error_body(status: reqwest::StatusCode, body: &[u8]) -> Result<()> {
     match serde_json::from_slice::<ErrorResponse>(body) {
-        Ok(err) => {
-            Err(RunnerError { status, code: err.error.code, message: err.error.message }.into())
+        Ok(err) => Err(RunnerError {
+            status,
+            code: err.error.code,
+            message: err.error.message,
+            details: err.error.details,
         }
+        .into()),
         Err(e) if has_error_object(body) => bail!(
             "API returned {status} with a non-conformant error body ({e}): {}",
             String::from_utf8_lossy(body)

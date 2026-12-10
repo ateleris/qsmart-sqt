@@ -18,7 +18,7 @@ info:
     - **What input** to feed it (workload-specific: images, tabular data, time series,
       or a server-side dataset reference)
     - **How many times** to repeat (`repetitions`)
-    - **What instrumentation** to attach (`instrumentation`: none / asan / valgrind / gprof)
+    - **What instrumentation** to attach (`instrumentation`: none / asan / valgrind / gprof / coverage)
     - **Which measurement mode** to use (`mode`: latency or throughput)
 
     A Runner may execute jobs one at a time or several at the same time; the
@@ -110,7 +110,7 @@ info:
     for users who want to reconstruct per-core figures.
   # `api_version` in VersionResponse is the major.minor part of this version;
   # the patch part marks documentation-only changes.
-  version: "1.4.0"
+  version: "2.0.0"
   contact:
     name: Ateleris
 
@@ -266,7 +266,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/VersionResponse"
               example:
-                api_version: "1.4"
+                api_version: "2.0"
                 runner_version: "1.2.3"
                 target_id: "x86_64-linux"
                 os: "linux"
@@ -773,7 +773,7 @@ components:
             the client rejects a response with a field it does not know
             (SRS-IF-007). A new optional response field is therefore
             introduced together with a client release that knows it.
-          example: "1.4"
+          example: "2.0"
         runner_version:
           type: string
           description: Crate version of the Runner binary (from `CARGO_PKG_VERSION`).
@@ -1196,10 +1196,10 @@ components:
           format: date-time
           description: When all repetitions finished. Present only in terminal states.
         error:
-          type: string
+          $ref: "#/components/schemas/JobError"
           description: |
-            What went wrong. Present only when `status` is `failed` (the
-            infrastructure-level error) or `timed_out` (what timed out).
+            Why the job did not complete. Present only when `status` is
+            `failed` or `timed_out`.
         tags:
           type: object
           additionalProperties:
@@ -1817,6 +1817,54 @@ components:
     # Error
     # -------------------------------------------------------------------------
 
+    ErrorDetails:
+      type: object
+      additionalProperties: true
+      description: |
+        Optional structured context of an error, with free-form keys, e.g.
+        `{"field": "repetitions"}` for a validation error or
+        `{"tool": "valgrind"}` for a failed tool. A client shows it to the
+        operator as it is (SRS-REL-003); it does not depend on any key.
+
+    JobError:
+      type: object
+      required: [code, message]
+      additionalProperties: false
+      description: |
+        Why a job did not complete (SRS-REL-003): an identifier the client
+        can act on without parsing text, a message for the operator, and
+        optional structured context.
+      properties:
+        code:
+          type: string
+          enum:
+            - TIMEOUT
+            - EXECUTION_ERROR
+            - TOOL_ERROR
+            - INFRASTRUCTURE_ERROR
+          description: |
+            - `TIMEOUT`: the binary's runs outlasted `timeout_secs`. Always
+              with status `timed_out`, an ordinary run outcome; every other
+              code comes with status `failed`.
+            - `EXECUTION_ERROR`: the binary-under-test could not be built
+              or started.
+            - `TOOL_ERROR`: the measurement tool of the job's
+              `instrumentation` failed after the binary ran successfully;
+              `details.tool` names it. A tool that fails after a failed run
+              does not fail the job; its figure is null.
+            - `INFRASTRUCTURE_ERROR`: the Runner's own infrastructure failed
+              (container engine, workspace, configuration).
+        message:
+          type: string
+          description: Human-readable description.
+        details:
+          $ref: "#/components/schemas/ErrorDetails"
+      example:
+        code: "TOOL_ERROR"
+        message: "valgrind failed: no leak summary in the valgrind log"
+        details:
+          tool: "valgrind"
+
     ErrorResponse:
       type: object
       required: [error]
@@ -1839,8 +1887,7 @@ components:
               type: string
               description: Human-readable error description.
             details:
-              type: string
-              description: Optional additional context.
+              $ref: "#/components/schemas/ErrorDetails"
             timestamp:
               type: string
               format: date-time

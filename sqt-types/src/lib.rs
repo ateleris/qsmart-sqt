@@ -487,9 +487,10 @@ pub struct JobStatusResponse {
     /// End of execution; present only in terminal states.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
-    /// Infrastructure error; present only when the job failed.
+    /// Why the job did not complete; present only when it `failed` or
+    /// `timed_out` (SRS-REL-003, #65).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    pub error: Option<JobError>,
     /// Metadata from the request, echoed unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<HashMap<String, String>>,
@@ -717,11 +718,87 @@ pub struct ApiError {
     pub code: ErrorCode,
     /// Human-readable description.
     pub message: String,
-    /// Optional further context.
+    /// Optional structured context, e.g. which field a validation error is
+    /// about. Free-form keys.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<String>,
+    pub details: Option<ErrorDetails>,
     /// Time of the error, RFC 3339.
     pub timestamp: String,
+}
+
+/// Structured context of an error: free-form keys, JSON values.
+pub type ErrorDetails = serde_json::Map<String, serde_json::Value>;
+
+/// Why a job did not complete (`JobStatusResponse.error`): an identifier the
+/// Orchestrator can act on without parsing text, a message for the operator
+/// and optional structured context (SRS-REL-003, #65).
+///
+/// `deny_unknown_fields` implements SRS-IF-007.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobError {
+    /// Machine-readable code from the contract's closed set.
+    pub code: JobErrorCode,
+    /// Human-readable description.
+    pub message: String,
+    /// Optional structured context, e.g. the tool that failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<ErrorDetails>,
+}
+
+impl JobError {
+    /// An error with `code` and `message` and no details.
+    pub fn new(code: JobErrorCode, message: impl Into<String>) -> Self {
+        Self { code, message: message.into(), details: None }
+    }
+}
+
+/// `CODE: message`, then the details as JSON when there are any.
+impl std::fmt::Display for JobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)?;
+        if let Some(details) = &self.details {
+            write!(f, " {}", serde_json::Value::Object(details.clone()))?;
+        }
+        Ok(())
+    }
+}
+
+/// Error code of a job that did not complete.
+///
+/// The contract closes the set (`JobError.code`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum JobErrorCode {
+    /// The binary's runs outlasted `timeout_secs`; the status is
+    /// `timed_out`, an ordinary run outcome (#68).
+    Timeout,
+    /// The binary-under-test could not be built or started.
+    ExecutionError,
+    /// A measurement tool of the job's instrumentation failed after the
+    /// binary ran; `details.tool` names it.
+    ToolError,
+    /// The Runner's own infrastructure failed (container engine, workspace,
+    /// configuration).
+    InfrastructureError,
+}
+
+impl JobErrorCode {
+    /// The code as it appears on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "TIMEOUT",
+            Self::ExecutionError => "EXECUTION_ERROR",
+            Self::ToolError => "TOOL_ERROR",
+            Self::InfrastructureError => "INFRASTRUCTURE_ERROR",
+        }
+    }
+}
+
+impl std::fmt::Display for JobErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1027,12 +1104,14 @@ mod tests {
             "repetitions": 1,
             "status": "failed",
             "created_at": "2026-03-06T10:00:00Z",
-            "error": "binary not found: /opt/model.onnx",
+            "error": {"code": "EXECUTION_ERROR", "message": "binary not found: /opt/model.onnx"},
             "metrics": {}
         }"#;
         let resp: JobStatusResponse = serde_json::from_str(json).unwrap();
         assert_eq!(resp.status, JobStatus::Failed);
-        assert_eq!(resp.error.as_deref(), Some("binary not found: /opt/model.onnx"));
+        let error = resp.error.unwrap();
+        assert_eq!(error.code, JobErrorCode::ExecutionError);
+        assert_eq!(error.message, "binary not found: /opt/model.onnx");
     }
 
     /// Verifies: SRS-FUNC-005, SRS-REL-002
@@ -1073,14 +1152,28 @@ mod tests {
             "error": {
                 "code": "VALIDATION_ERROR",
                 "message": "unknown model type: 'depth_estimation'",
-                "details": "Supported types: object_detection, image_classification, ...",
+                "details": {"field": "use_case", "supported": ["object_detection", "image_classification"]},
                 "timestamp": "2026-03-06T10:00:00Z"
             }
         }"#;
         let err: ErrorResponse = serde_json::from_str(json).unwrap();
         assert_eq!(err.error.code, ErrorCode::ValidationError);
-        assert!(err.error.details.is_some());
-        assert!(err.error.details.unwrap().contains("object_detection"));
+        let details = err.error.details.unwrap();
+        assert_eq!(details["field"], "use_case");
+        assert_eq!(details["supported"][0], "object_detection");
+    }
+
+    /// Verifies: SRS-REL-003
+    #[test]
+    fn job_error_carries_a_code_a_message_and_details() {
+        let json =
+            r#"{"code":"TOOL_ERROR","message":"valgrind exited 1","details":{"tool":"valgrind"}}"#;
+        let err: JobError = serde_json::from_str(json).unwrap();
+        assert_eq!(err.code, JobErrorCode::ToolError);
+        assert_eq!(err.to_string(), r#"TOOL_ERROR: valgrind exited 1 {"tool":"valgrind"}"#);
+        let plain = JobError::new(JobErrorCode::Timeout, "timeout of 5s exceeded");
+        assert_eq!(plain.to_string(), "TIMEOUT: timeout of 5s exceeded");
+        assert!(serde_json::from_str::<JobError>(r#"{"code":"CRASHED","message":"x"}"#).is_err());
     }
 
     /// Verifies: SRS-IF-003

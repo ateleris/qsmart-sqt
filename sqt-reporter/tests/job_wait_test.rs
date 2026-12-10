@@ -33,7 +33,12 @@ async fn spawn_runner(statuses: Vec<JobStatus>) -> String {
                     created_at: "2026-01-01T00:00:00Z".into(),
                     started_at: None,
                     completed_at: None,
-                    error: (status == JobStatus::TimedOut).then(|| "timeout of 1s exceeded".into()),
+                    error: (status == JobStatus::TimedOut).then(|| {
+                        sqt_types::JobError::new(
+                            sqt_types::JobErrorCode::Timeout,
+                            "timeout of 1s exceeded",
+                        )
+                    }),
                     tags: None,
                     hardware: None,
                     metrics: JobMetrics::default(),
@@ -94,5 +99,5 @@ async fn timed_out_is_a_final_state() {
     let resp = client(&url, 60).wait_for_job("j", std::time::Duration::from_mins(1)).await;
     let resp = resp.expect("a timed-out job is returned, not an error");
     assert_eq!(resp.status, JobStatus::TimedOut);
-    assert_eq!(resp.error.as_deref(), Some("timeout of 1s exceeded"));
+    assert_eq!(resp.error.unwrap().message, "timeout of 1s exceeded");
 }

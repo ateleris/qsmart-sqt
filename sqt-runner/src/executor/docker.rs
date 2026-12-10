@@ -12,7 +12,10 @@ use std::{
 use anyhow::{Context, Result};
 use sqt_types::{AsanFinding, HardwareInfo, Instrumentation, JobMetrics, JobRequest, Profile};
 
-use super::{BackendDescriptor, ExecutionOutcome, JobContext, LifecycleBackend, TimedOut};
+use super::{
+    BackendDescriptor, BuildFailed, ExecutionOutcome, JobContext, LifecycleBackend, TimedOut,
+    ToolFailed,
+};
 use crate::{
     config::{BinaryConfig, BuildConfig, ToolConfig},
     docker::{self, DockerRun, shell_quote},
@@ -185,11 +188,12 @@ impl DockerExecutor {
 
         let out = docker::run_container(&spec).context("compile step: docker execution failed")?;
         if out.exit_code != 0 {
-            anyhow::bail!(
+            return Err(BuildFailed(format!(
                 "compilation failed (exit {}): {}",
                 out.exit_code,
                 String::from_utf8_lossy(&out.stderr)
-            );
+            ))
+            .into());
         }
 
         Ok(output)
@@ -317,41 +321,36 @@ impl LifecycleBackend for DockerExecutor {
         );
 
         // --- The instrumentation's own tool, only when the job asks for it ---
+        // It fails the job (TOOL_ERROR) when it fails after the binary ran
+        // successfully; the job was asked for its figure (#65).
         let plan = instrumentation_plan(&ctx.request.instrumentation, self.tools())?;
+        let ran_ok = primary.return_code == Some(0);
         let leaks_bytes = if plan == InstrumentationPlan::Valgrind
             && let Some(ref image) = config.valgrind_image
         {
             tracing::info!(image = %image, "running valgrind");
-            match valgrind::collect(image, binary_config, workspace, TOOL_TIMEOUT) {
-                Ok(leaks) => {
-                    tracing::info!(leaked_bytes = leaks, "valgrind complete");
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "leaked bytes are a whole number parsed from valgrind output"
-                    )]
-                    Some(leaks as i64)
-                }
-                Err(e) => {
-                    tracing::warn!("valgrind failed, skipping memory.leaks_bytes: {e:#}");
-                    None
-                }
-            }
+            instrumentation_tool(
+                ran_ok,
+                "valgrind",
+                valgrind::collect(image, binary_config, workspace, TOOL_TIMEOUT),
+            )?
+            .map(|leaks| {
+                tracing::info!(leaked_bytes = leaks, "valgrind complete");
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "leaked bytes are a whole number parsed from valgrind output"
+                )]
+                let leaks = leaks as i64;
+                leaks
+            })
         } else {
             None
         };
 
         // --- ASan reports and gprof profile, for those instrumentations ------
         let asan_findings = if plan == InstrumentationPlan::AsanReports {
-            match asan::collect(run_image, workspace, TOOL_TIMEOUT) {
-                Ok(findings) => {
-                    tracing::info!(errors = findings.len(), "ASan reports read");
-                    Some(findings)
-                }
-                Err(e) => {
-                    tracing::warn!("ASan reports unreadable, skipping memory.asan_errors: {e:#}");
-                    None
-                }
-            }
+            instrumentation_tool(ran_ok, "asan", asan::collect(run_image, workspace, TOOL_TIMEOUT))?
+                .inspect(|findings| tracing::info!(errors = findings.len(), "ASan reports read"))
         } else {
             None
         };
@@ -359,13 +358,11 @@ impl LifecycleBackend for DockerExecutor {
             && let Some(ref build) = self.build_config
         {
             tracing::info!(image = %build.image, "reading the gprof profile");
-            match gprof::collect(&build.image, &binary_config.path, workspace, TOOL_TIMEOUT) {
-                Ok(profile) => Some(profile),
-                Err(e) => {
-                    tracing::warn!("gprof failed, the job reports no profile: {e:#}");
-                    None
-                }
-            }
+            instrumentation_tool(
+                ran_ok,
+                "gprof",
+                gprof::collect(&build.image, &binary_config.path, workspace, TOOL_TIMEOUT),
+            )?
         } else {
             None
         };
@@ -375,22 +372,18 @@ impl LifecycleBackend for DockerExecutor {
             && let Some(ref image) = config.coverage_image
         {
             tracing::info!(image = %image, "running lcov coverage");
-            match coverage::collect(
-                image,
-                &binary_config.path,
-                self.build_config.as_ref().and_then(|b| Path::new(&b.source).parent()),
-                workspace,
-                TOOL_TIMEOUT,
-            ) {
-                Ok(pct) => {
-                    tracing::info!(line_pct = pct, "coverage complete");
-                    Some(pct)
-                }
-                Err(e) => {
-                    tracing::warn!("lcov failed, skipping coverage.line_pct: {e:#}");
-                    None
-                }
-            }
+            instrumentation_tool(
+                ran_ok,
+                "lcov",
+                coverage::collect(
+                    image,
+                    &binary_config.path,
+                    self.build_config.as_ref().and_then(|b| Path::new(&b.source).parent()),
+                    workspace,
+                    TOOL_TIMEOUT,
+                ),
+            )?
+            .inspect(|pct| tracing::info!(line_pct = pct, "coverage complete"))
         } else {
             None
         };
@@ -564,6 +557,26 @@ impl LifecycleBackend for DockerExecutor {
     // Phase 4 (teardown): the default no-op suffices — `docker run --rm` removes
     // containers and the workspace is owned by the caller. Other backends
     // override it to release boards, power, etc.
+}
+
+/// The result of the job's instrumentation tool. After a successful run of
+/// the binary its failure fails the job as [`ToolFailed`]: the job was asked
+/// for that figure and nothing explains its absence (#65). After a failed
+/// run the binary may well have left nothing to read, so the figure is just
+/// missing and the job reports the run's `return_code`.
+fn instrumentation_tool<T>(
+    ran_ok: bool,
+    tool: &'static str,
+    result: Result<T>,
+) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if ran_ok => Err(ToolFailed { tool, message: format!("{e:#}") }.into()),
+        Err(e) => {
+            tracing::warn!("{tool} failed after a failed run, the job reports no figure: {e:#}");
+            Ok(None)
+        }
+    }
 }
 
 /// Time left until `deadline`; zero once it has passed.
@@ -777,6 +790,23 @@ mod tests {
     use super::*;
     use sqt_types::MeasurementMode;
 
+    /// Whether the job `err` ends is a timeout (`TIMEOUT`, status `timed_out`).
+    fn is_timeout(err: &anyhow::Error) -> bool {
+        super::super::job_error(err).code == sqt_types::JobErrorCode::Timeout
+    }
+
+    /// Verifies: SRS-REL-003
+    #[test]
+    fn a_tool_failing_after_a_clean_run_fails_the_job_and_after_a_failed_run_does_not() {
+        let broken = || -> Result<u64> { anyhow::bail!("no leak summary") };
+        let err = instrumentation_tool(true, "valgrind", broken()).unwrap_err();
+        let error = super::super::job_error(&err);
+        assert_eq!(error.code, sqt_types::JobErrorCode::ToolError);
+        assert_eq!(error.details.unwrap()["tool"], "valgrind");
+        assert!(instrumentation_tool(false, "valgrind", broken()).unwrap().is_none());
+        assert_eq!(instrumentation_tool(true, "valgrind", Ok(3)).unwrap(), Some(3));
+    }
+
     fn request(repetitions: u32, warmup: Option<u32>, mode: MeasurementMode) -> JobRequest {
         JobRequest {
             use_case: sqt_types::WorkloadType::Regression,
@@ -849,7 +879,7 @@ mod tests {
             Ok(fake_run(20.0, ""))
         })
         .expect_err("five 20 ms runs cannot fit in 50 ms");
-        assert!(super::super::is_timeout(&err), "a timeout, not a failure: {err:#}");
+        assert!(is_timeout(&err), "a timeout, not a failure: {err:#}");
         assert!(format!("{err:#}").contains("timeout of 0s exceeded"), "{err:#}");
         assert!(budgets.windows(2).all(|w| w[1] < w[0]), "each run gets what is left");
         assert!(budgets.len() < 6, "the job stops once the budget is spent");
@@ -900,7 +930,7 @@ mod tests {
         })
         .expect_err("a run that cannot execute fails the job");
         assert!(format!("{err:#}").contains("measured run 2 of 3"), "{err:#}");
-        assert!(!super::super::is_timeout(&err), "a failure, not a timeout");
+        assert!(!is_timeout(&err), "a failure, not a timeout");
     }
 
     /// Verifies: SRS-PERF-004, SRS-INST-001
@@ -916,7 +946,7 @@ mod tests {
             anyhow::bail!("docker container 'sqt-1' timed out after {:.1}s", budget.as_secs_f64())
         })
         .expect_err("the first run outlasts the timeout");
-        assert!(super::super::is_timeout(&err), "{err:#}");
+        assert!(is_timeout(&err), "{err:#}");
         assert!(format!("{err:#}").contains("during measured run 1 of 2"), "{err:#}");
     }
 

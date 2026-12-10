@@ -1121,7 +1121,7 @@ Called before any job submission to verify API contract compatibility (SRS-IF-00
 **Response** (200 OK):
 ```json
 {
-  "api_version": "1.0",
+  "api_version": "2.0",
   "runner_version": "1.2.3",
   "target_id": "x86_64-linux",
   "os": "Ubuntu 22.04",
@@ -1246,7 +1246,23 @@ reaches a terminal state. A `complete` job may have `null` metric fields - those
 unavailable tools, not infrastructure failure. A `timed_out` job's runs exceeded
 `timeout_secs`: an ordinary run outcome (ADD SDD-SEC-004), which SQT records as FAIL of
 every constraint without a figure, not as INFRA_ERROR. A `failed` status means the job
-could not run at all; the `error` field provides a description.
+could not run to the end; SQT records it as INFRA_ERROR. Both carry `error`, a `JobError`
+(contract 2.0, #65):
+
+```json
+{ "code": "TOOL_ERROR", "message": "valgrind failed: no leak summary", "details": { "tool": "valgrind" } }
+```
+
+| `error.code` | Status | Meaning |
+|---|---|---|
+| `TIMEOUT` | `timed_out` | The binary's runs outlasted `timeout_secs` |
+| `EXECUTION_ERROR` | `failed` | The binary-under-test could not be built or started |
+| `TOOL_ERROR` | `failed` | The tool of the job's `instrumentation` failed after the binary ran successfully; `details.tool` names it |
+| `INFRASTRUCTURE_ERROR` | `failed` | The Runner's own infrastructure failed (container engine, workspace, configuration) |
+
+A tool that fails after a *failed* run does not fail the job: the binary may have left
+nothing to read, so the figure is null and the job reports the run's `return_code`. Static
+analysis and SonarQube are not instrumentations; their failure leaves their figures null.
 
 SQT counts a job's time in the Runner's queue apart from its execution: it waits up to
 `runner.queue_timeout_secs` (default 3600) while the job is `accepted`, and from the
@@ -1395,7 +1411,7 @@ cpu.avg_normalized_pct = (average CPU used across all cores) / (core_count * 100
   "error": {
     "code": "VALIDATION_ERROR",
     "message": "unknown workload type: 'depth_estimation'",
-    "details": "Supported types: object_detection, image_classification, ...",
+    "details": { "field": "use_case" },
     "timestamp": "2026-03-06T10:00:00Z"
   }
 }
@@ -1408,9 +1424,13 @@ cpu.avg_normalized_pct = (average CPU used across all cores) / (core_count * 100
 - `UNAUTHORIZED`: Missing or invalid Bearer token
 - `INTERNAL_ERROR`: Internal server error
 
+`details` is an optional object with free-form keys (contract 2.0; a string before).
+
 **SQT Reporter behaviour on error responses (SRS-REL-003):** The Reporter surfaces the
 Runner-supplied `error.code`, `error.message`, and `error.details` in both the terminal
-summary and the persisted run evidence. The three operationally distinct error classes —
+summary and the persisted run evidence (`error_code`, `error_message`, `error_details` of
+the INFRA_ERROR outcome), for an `ErrorResponse` and for a failed job's `JobError` alike;
+`TRANSPORT_ERROR` marks a request the Runner never answered. The three operationally distinct error classes —
 endpoint unreachable (connection error), authentication failure (`UNAUTHORIZED`), and
 request validation failure (`VALIDATION_ERROR`) — shall be distinguishable to the operator
 in the terminal output without requiring inspection of raw logs.

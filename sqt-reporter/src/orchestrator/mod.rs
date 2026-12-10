@@ -30,7 +30,7 @@ use crate::{
 };
 
 /// The API major version the Reporter was compiled against.
-const SUPPORTED_API_MAJOR: &str = "1";
+const SUPPORTED_API_MAJOR: &str = "2";
 
 type GroupKey = (WorkloadType, Option<String>, Measurement);
 
@@ -154,6 +154,82 @@ fn infra_error_evidence(message: &str, job_id: Option<&str>) -> HashMap<String, 
         evidence.insert("job_id".to_string(), id.to_string());
     }
     evidence
+}
+
+/// Why a job broke, as the Runner identified it (SRS-REL-003): its error
+/// code, message and structured details, shown in the terminal summary and
+/// persisted in the report.
+struct Failure {
+    /// The Runner's code (`TOOL_ERROR`, `UNAUTHORIZED`, ...), or the
+    /// Orchestrator's own (`TRANSPORT_ERROR`, `RUNNER_JOB_FAILED`) when the
+    /// Runner gave none.
+    code: String,
+    /// The message.
+    message: String,
+    /// The details as JSON, when there are any.
+    details: Option<String>,
+}
+
+impl Failure {
+    /// A failure to submit or poll: the Runner's `ErrorResponse` when it sent
+    /// one, else a transport error (unreachable, non-conformant body, ...).
+    fn of_request(error: &anyhow::Error) -> Self {
+        match error.chain().find_map(|e| e.downcast_ref::<crate::api::client::RunnerError>()) {
+            Some(r) => Self {
+                code: r.code.to_string(),
+                message: format!("{error:#}"),
+                details: r
+                    .details
+                    .as_ref()
+                    .map(|d| serde_json::Value::Object(d.clone()).to_string()),
+            },
+            None => Self {
+                code: "TRANSPORT_ERROR".to_string(),
+                message: format!("{error:#}"),
+                details: None,
+            },
+        }
+    }
+
+    /// A job the Runner ended `failed`, by its `error` object.
+    fn of_job(response: &sqt_types::JobStatusResponse) -> Self {
+        match &response.error {
+            Some(e) => Self {
+                code: e.code.to_string(),
+                message: e.message.clone(),
+                details: e
+                    .details
+                    .as_ref()
+                    .map(|d| serde_json::Value::Object(d.clone()).to_string()),
+            },
+            None => Self {
+                code: "RUNNER_JOB_FAILED".to_string(),
+                message: "job failed with no error details".to_string(),
+                details: None,
+            },
+        }
+    }
+
+    /// The outcome evidence: `error_code`, `error_message`, `error_details`
+    /// and the job id.
+    fn evidence(&self, job_id: Option<&str>) -> HashMap<String, String> {
+        let mut evidence = infra_error_evidence(&self.message, job_id);
+        evidence.insert("error_code".to_string(), self.code.clone());
+        if let Some(details) = &self.details {
+            evidence.insert("error_details".to_string(), details.clone());
+        }
+        evidence
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)?;
+        if let Some(details) = &self.details {
+            write!(f, " {details}")?;
+        }
+        Ok(())
+    }
 }
 
 /// Build a `RunProvenance` from the runner version response and config.
@@ -299,18 +375,19 @@ async fn run_tooling_job(
 
 /// A tooling job that broke: its submission or polling failed for another
 /// reason than the Runner refusing the instrumentation, or it ended `failed`.
-/// Returns the error code and message; the spec is then an `INFRA_ERROR`, as
-/// for the primary job.
-fn tooling_failure(job: &ToolingJob) -> Option<(&'static str, String)> {
+/// The spec is then an `INFRA_ERROR`, as for the primary job.
+fn tooling_failure(job: &ToolingJob) -> Option<Failure> {
     match &job.result {
         Err(e) if crate::api::client::validation_refusal(e).is_some() => None,
-        Err(e) => Some(("TRANSPORT_ERROR", e.to_string())),
-        Ok(r) if r.status == JobStatus::Failed => Some((
-            "RUNNER_JOB_FAILED",
-            r.error.clone().unwrap_or_else(|| "job failed with no error details".into()),
-        )),
+        Err(e) => Some(Failure::of_request(e)),
+        Ok(r) if r.status == JobStatus::Failed => Some(Failure::of_job(r)),
         Ok(_) => None,
     }
+}
+
+/// The Runner's error of a job that did not complete, for a message.
+fn job_error_text(response: &sqt_types::JobStatusResponse) -> String {
+    response.error.as_ref().map_or_else(|| "no details".to_string(), ToString::to_string)
 }
 
 /// The outcome of `constraint`, whose metric only the tooling job of
@@ -359,7 +436,7 @@ fn tooling_outcome(
             name,
             &format!(
                 "not measured: the {tool} job timed out on the Runner ({})",
-                response.error.as_deref().unwrap_or("no details")
+                job_error_text(response)
             ),
         ),
         None => failing_outcome(name, &format!("metric unavailable from the {tool} job")),
@@ -400,11 +477,7 @@ fn requested_outcome(
         },
         Ok(r) => failing_outcome(
             &name,
-            &format!(
-                "the {tool} job ended {:?} ({})",
-                r.status,
-                r.error.as_deref().unwrap_or("no details")
-            ),
+            &format!("the {tool} job ended {:?} ({})", r.status, job_error_text(r)),
         ),
     }
 }
@@ -877,31 +950,18 @@ async fn session(
             // Handle transport / polling errors.
             let response = match response_result {
                 Err(e) => {
-                    let mut evidence = infra_error_evidence(
-                        &e.to_string(),
-                        job_ids.get(&key).map(|(id, _)| id.as_str()),
-                    );
-                    evidence.insert("error_code".to_string(), "TRANSPORT_ERROR".to_string());
-                    return SpecResult::infra_error(spec.clone(), e.to_string(), evidence);
+                    let failure = Failure::of_request(e);
+                    let evidence = failure.evidence(job_ids.get(&key).map(|(id, _)| id.as_str()));
+                    return SpecResult::infra_error(spec.clone(), failure.to_string(), evidence);
                 }
                 Ok(r) => r,
             };
 
             // Handle server-side job failure (SRS-OPS-006, SRS-REL-003).
             if response.status == JobStatus::Failed {
-                let error_msg = response
-                    .error
-                    .as_deref()
-                    .unwrap_or("job failed with no error details")
-                    .to_string();
-                let mut evidence = HashMap::new();
-                evidence.insert("error_code".to_string(), "RUNNER_JOB_FAILED".to_string());
-                evidence.insert("error_message".to_string(), error_msg.clone());
-                if let Some((id, _)) = job_ids.get(&key) {
-                    evidence.insert("job_id".to_string(), id.clone());
-                }
-                let msg = format!("RUNNER_JOB_FAILED: {error_msg}");
-                return SpecResult::infra_error(spec.clone(), msg, evidence);
+                let failure = Failure::of_job(response);
+                let evidence = failure.evidence(job_ids.get(&key).map(|(id, _)| id.as_str()));
+                return SpecResult::infra_error(spec.clone(), failure.to_string(), evidence);
             }
 
             // The tooling jobs of the spec (#90, #103). One that broke makes
@@ -913,15 +973,14 @@ async fn session(
             };
             for instrumentation in spec_instrumentations(spec) {
                 let Some(job) = tooling_job(&instrumentation) else { continue };
-                if let Some((code, message)) = tooling_failure(job) {
+                if let Some(failure) = tooling_failure(job) {
                     let tool = tool_name(&instrumentation);
-                    let mut evidence = infra_error_evidence(&message, job.job_id.as_deref());
-                    evidence.insert("error_code".to_string(), code.to_string());
+                    let mut evidence = failure.evidence(job.job_id.as_deref());
                     evidence.insert(
                         "instrumentation".to_string(),
                         crate::report::instrumentation_name(&instrumentation),
                     );
-                    let msg = format!("{code} ({tool} job): {message}");
+                    let msg = format!("{} ({tool} job): {}", failure.code, failure.message);
                     return SpecResult::infra_error(spec.clone(), msg, evidence);
                 }
             }
@@ -933,7 +992,7 @@ async fn session(
             let timed_out = (response.status == JobStatus::TimedOut).then(|| {
                 format!(
                     "not measured: the job timed out on the Runner ({})",
-                    response.error.as_deref().unwrap_or("no details")
+                    job_error_text(response)
                 )
             });
             let unavailable = |default: &str| timed_out.clone().unwrap_or_else(|| default.into());
@@ -1091,14 +1150,47 @@ mod tests {
     use sqt_types::{JobMetrics, WorkloadType};
 
     use super::{
-        GroupItem, build_job_request, client_side_metric_unavailable_reason, failing_outcome,
-        group_key, jobs_in_flight, submit_and_poll_all, tooling_job_request,
+        Failure, GroupItem, build_job_request, client_side_metric_unavailable_reason,
+        failing_outcome, group_key, jobs_in_flight, submit_and_poll_all, tooling_job_request,
     };
     use crate::{
         constraint::{Constraint, Op, evaluator::evaluate},
         metrics::{Platform, Target},
         specs::{Measurement, OutcomeKind, SpecResult, TestSpec},
     };
+
+    /// Verifies: SRS-REL-003
+    #[test]
+    fn a_failure_keeps_the_runners_code_message_and_details() {
+        let details: sqt_types::ErrorDetails =
+            serde_json::from_str(r#"{"field":"repetitions"}"#).unwrap();
+        let refused = anyhow::Error::new(crate::api::client::RunnerError {
+            status: reqwest::StatusCode::UNAUTHORIZED,
+            code: sqt_types::ErrorCode::Unauthorized,
+            message: "bad token".into(),
+            details: Some(details.clone()),
+        });
+        let failure = Failure::of_request(&refused);
+        assert_eq!(failure.code, "UNAUTHORIZED");
+        assert_eq!(failure.details.as_deref(), Some(r#"{"field":"repetitions"}"#));
+        let evidence = failure.evidence(Some("j1"));
+        assert_eq!(evidence["error_code"], "UNAUTHORIZED");
+        assert_eq!(evidence["error_details"], r#"{"field":"repetitions"}"#);
+
+        let unreachable = anyhow::anyhow!("connection refused");
+        assert_eq!(Failure::of_request(&unreachable).code, "TRANSPORT_ERROR");
+
+        let mut job: sqt_types::JobStatusResponse = serde_json::from_value(serde_json::json!({
+            "job_id": "j1", "use_case": "regression", "mode": "latency", "repetitions": 1,
+            "status": "failed", "created_at": "2026-01-01T00:00:00Z", "metrics": {},
+            "error": {"code": "INFRASTRUCTURE_ERROR", "message": "docker daemon gone"}
+        }))
+        .unwrap();
+        let failure = Failure::of_job(&job);
+        assert_eq!(failure.to_string(), "INFRASTRUCTURE_ERROR: docker daemon gone");
+        job.error = None;
+        assert_eq!(Failure::of_job(&job).code, "RUNNER_JOB_FAILED");
+    }
 
     fn make_target(input: Option<&str>, timeout_secs: u64) -> Target {
         Target {

@@ -128,7 +128,10 @@ pub async fn create_job(
             if let Some(job) = s.get_mut(&id) {
                 job.status = JobStatus::Failed;
                 job.completed_at = Some(crate::now_iso());
-                job.error = Some(format!("failed to create workspace: {e}"));
+                job.error = Some(sqt_types::JobError::new(
+                    sqt_types::JobErrorCode::InfrastructureError,
+                    format!("failed to create workspace: {e}"),
+                ));
             }
             return;
         }
@@ -192,20 +195,24 @@ fn record_result(
         }
         // The binary outlasted `timeout_secs`: a run outcome, not an
         // infrastructure failure (#68). Nothing was measured.
-        Ok(Err(e)) if crate::executor::is_timeout(&e) => {
-            job.status = JobStatus::TimedOut;
-            tracing::warn!(job_id = %id, error = %format!("{e:#}"), "job timed out");
-            job.error = Some(format!("{e:#}"));
-        }
         Ok(Err(e)) => {
-            job.status = JobStatus::Failed;
-            tracing::error!(job_id = %id, error = %e, "job failed");
-            job.error = Some(format!("{e:#}"));
+            let error = crate::executor::job_error(&e);
+            if error.code == sqt_types::JobErrorCode::Timeout {
+                job.status = JobStatus::TimedOut;
+                tracing::warn!(job_id = %id, error = %error, "job timed out");
+            } else {
+                job.status = JobStatus::Failed;
+                tracing::error!(job_id = %id, error = %error, "job failed");
+            }
+            job.error = Some(error);
         }
         Err(e) => {
             job.status = JobStatus::Failed;
             tracing::error!(job_id = %id, error = %e, "job panicked");
-            job.error = Some(format!("task panicked: {e}"));
+            job.error = Some(sqt_types::JobError::new(
+                sqt_types::JobErrorCode::InfrastructureError,
+                format!("task panicked: {e}"),
+            ));
         }
     }
 }
@@ -384,7 +391,7 @@ pub async fn get_job(
 pub async fn get_version(State(state): State<AppState>) -> Json<VersionResponse> {
     let descriptor = state.executor.describe();
     Json(VersionResponse {
-        api_version: "1.4".to_string(),
+        api_version: "2.0".to_string(),
         runner_version: state.runner_version.clone(),
         target_id: descriptor.target_id,
         os: state.os.clone(),
@@ -659,10 +666,23 @@ mod tests {
         }
     }
 
-    /// A backend whose binary outlasts the job's timeout, and one whose job
-    /// breaks: the first ends `timed_out`, the second `failed` (#68).
+    /// How [`EndingExecutor`] ends its job.
+    #[derive(Clone, Copy)]
+    enum Ending {
+        /// The binary outlasts the job's timeout (#68).
+        Timeout,
+        /// The binary cannot be built.
+        Build,
+        /// The instrumentation's tool fails.
+        Tool,
+        /// The Runner's own set-up is broken.
+        Infrastructure,
+    }
+
+    /// A backend whose job ends without completing, as [`Ending`] says: a
+    /// timeout ends `timed_out`, everything else `failed` (#68, #65).
     struct EndingExecutor {
-        timeout: bool,
+        ending: Ending,
     }
     impl LifecycleBackend for EndingExecutor {
         type Prepared = ();
@@ -678,14 +698,20 @@ mod tests {
             Ok(())
         }
         fn run(&self, _ctx: &JobContext, _prepared: &()) -> anyhow::Result<()> {
-            if self.timeout {
-                Err(anyhow::Error::new(crate::executor::TimedOut(
+            let error = match self.ending {
+                Ending::Timeout => anyhow::Error::new(crate::executor::TimedOut(
                     "timeout of 1s exceeded during measured run 1 of 1".into(),
-                ))
-                .context("running the binary"))
-            } else {
-                anyhow::bail!("no run image configured")
-            }
+                )),
+                Ending::Build => anyhow::Error::new(crate::executor::BuildFailed(
+                    "compilation failed (exit 1)".into(),
+                )),
+                Ending::Tool => anyhow::Error::new(crate::executor::ToolFailed {
+                    tool: "valgrind",
+                    message: "no leak summary".into(),
+                }),
+                Ending::Infrastructure => anyhow::anyhow!("no run image configured"),
+            };
+            Err(error.context("running the binary"))
         }
         fn collect(&self, _ctx: &JobContext, _raw: ()) -> anyhow::Result<ExecutionOutcome> {
             unreachable!("run ended the job")
@@ -1160,7 +1186,7 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         let json = body_json(resp.into_body()).await;
-        assert_eq!(json["api_version"], "1.4");
+        assert_eq!(json["api_version"], "2.0");
     }
 
     /// Verifies: SRS-INST-001
@@ -1332,21 +1358,31 @@ mod tests {
         panic!("jobs did not finish");
     }
 
-    /// Verifies: SRS-PERF-004, SRS-OPS-006
+    /// Verifies: SRS-PERF-004, SRS-OPS-006, SRS-REL-003
     #[tokio::test]
-    async fn a_timeout_ends_the_job_timed_out_and_a_breakdown_failed() {
-        for (timeout, status, error) in [
-            (true, "timed_out", "timeout of 1s exceeded"),
-            (false, "failed", "no run image configured"),
+    async fn a_job_that_does_not_complete_says_why_with_a_code() {
+        for (ending, status, code, message) in [
+            (Ending::Timeout, "timed_out", "TIMEOUT", "timeout of 1s exceeded"),
+            (Ending::Build, "failed", "EXECUTION_ERROR", "compilation failed"),
+            (Ending::Tool, "failed", "TOOL_ERROR", "valgrind failed: no leak summary"),
+            (Ending::Infrastructure, "failed", "INFRASTRUCTURE_ERROR", "no run image configured"),
         ] {
             let mut state = queue_state(std::path::PathBuf::from("/tmp"), true, 1000, 1);
-            state.executor = Arc::new(EndingExecutor { timeout });
+            state.executor = Arc::new(EndingExecutor { ending });
             let app = jobs_app(state.clone());
             let id = submit(&app).await["job_id"].as_str().unwrap().to_string();
             until_all_finished(&state).await;
             let (_, json) = status_of(&app, &id).await;
             assert_eq!(json["status"], status, "{json}");
-            assert!(json["error"].as_str().unwrap().contains(error), "{json}");
+            assert_eq!(json["error"]["code"], code, "{json}");
+            let text = json["error"]["message"].as_str().unwrap();
+            assert!(text.starts_with("running the binary: "), "the whole chain: {json}");
+            assert!(text.contains(message), "{json}");
+            if code == "TOOL_ERROR" {
+                assert_eq!(json["error"]["details"]["tool"], "valgrind", "{json}");
+            } else {
+                assert!(json["error"].get("details").is_none(), "{json}");
+            }
             assert!(json["completed_at"].is_string(), "{json}");
             assert!(json["metrics"]["time.avg_ms"].is_null(), "nothing measured: {json}");
         }

@@ -71,7 +71,7 @@ async fn spawn_runner(submitted: Submitted, behaviour: Behaviour) -> String {
                 "/api/v1/version",
                 get(|| async {
                     Json(VersionResponse {
-                        api_version: "1.4".into(),
+                        api_version: "2.0".into(),
                         runner_version: "0.1.0-test".into(),
                         target_id: "test-x86".into(),
                         os: "linux".into(),
@@ -180,10 +180,18 @@ fn job_status(job_id: String, behaviour: Behaviour) -> JobStatusResponse {
         started_at: Some("2026-01-01T00:00:01Z".into()),
         completed_at: Some("2026-01-01T00:00:02Z".into()),
         error: match status {
-            JobStatus::Failed => Some("valgrind container exited unexpectedly".into()),
-            JobStatus::TimedOut => {
-                Some("timeout of 30s exceeded during measured run 1 of 1".into())
+            JobStatus::Failed => {
+                let mut error = sqt_types::JobError::new(
+                    sqt_types::JobErrorCode::ToolError,
+                    "valgrind container exited unexpectedly",
+                );
+                error.details = Some(serde_json::from_str(r#"{"tool":"valgrind"}"#).unwrap());
+                Some(error)
             }
+            JobStatus::TimedOut => Some(sqt_types::JobError::new(
+                sqt_types::JobErrorCode::Timeout,
+                "timeout of 30s exceeded during measured run 1 of 1",
+            )),
             _ => None,
         },
         tags: None,
