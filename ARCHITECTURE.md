@@ -186,7 +186,7 @@ The overall qualification process follows a three-tier swimlane model:
 ║  ┌──────────────────────────────────────────────────────────────────────┐    ║
 ║  │  Requirements Manager + Traceability                                 │    ║
 ║  │  • Parses Strictdoc requirements from fetched docs                   │    ║
-║  │  • Maps requirements to declarative test specs (.test.yaml)          │    ║
+║  │  • Maps requirements to declarative test specs (.sqt.yaml)           │    ║
 ║  │  • Builds traceability matrix (requirements ↔ evidence)              │    ║
 ║  └──────────────────────────────────────────────────────────────────────┘    ║
 ╚══════════════════════════════════════════════════════════════════════════════╝
@@ -628,20 +628,20 @@ Qualification specifications are registered by **explicit declaration** in
 `sqt-reporter.yaml` (SRS-MAINT-002). Auto-discovery from filesystem state
 (directory scanning, naming conventions) is not performed.
 
-Each `.test.yaml` file is listed explicitly in the config:
+Each `.sqt.yaml` file is listed explicitly in the config:
 
 ```yaml
 # sqt-reporter.yaml
 test_specs:
   files:
-    - "./specs/REQ-ML-L-001.test.yaml"
-    - "./specs/REQ-ML-L-003.test.yaml"
+    - "./specs/REQ-ML-L-001.sqt.yaml"
+    - "./specs/REQ-ML-L-003.sqt.yaml"
 ```
 
 Each spec file names the requirement it covers:
 
 ```yaml
-# specs/REQ-ML-L-001.test.yaml
+# specs/REQ-ML-L-001.sqt.yaml
 requirement_uid: REQ-ML-L-001
 use_case: image_classification      # workload type (SRS-FUNC-019)
 constraints:
@@ -702,7 +702,7 @@ This is similar to property-based testing and contract testing. Specs are sideca
 Test spec files are listed explicitly in the Reporter config (see §3.1):
 
 ```yaml
-# specs/REQ-ML-L-003.test.yaml
+# specs/REQ-ML-L-003.sqt.yaml
 requirement_uid: REQ-ML-L-003
 use_case: image_classification        # workload type (SRS-FUNC-019)
 input: datasets/reference_mnist.bin
@@ -866,7 +866,7 @@ the following rule:
 
 | Requirement `VERIFICATION` field | SQT treatment |
 |---|---|
-| Includes `Test` | Must be covered by a `.test.yaml` spec; evaluated normally |
+| Includes `Test` | Must be covered by a `.sqt.yaml` spec; evaluated normally |
 | Does **not** include `Test` | Marked **compliant** on the server's authority |
 | Requirement absent from server docs | Not applicable (not owned by server) |
 
@@ -1692,7 +1692,7 @@ external interfaces for the Orchestrator; there are no others (SRS-RES-002):
 │                                                                  │
 │    Parse Strictdoc from fetched documents.                       │
 │    For each [REQUIREMENT]:                                       │
-│      • VERIFICATION includes Test  → must have listed .test.yaml │
+│      • VERIFICATION includes Test  → must have listed .sqt.yaml  │
 │      • VERIFICATION is non-Test    → mark compliant by server    │
 │        (Inspection / Review / Analysis)        declaration       │
 │                                                                  │
@@ -1708,7 +1708,7 @@ external interfaces for the Orchestrator; there are no others (SRS-RES-002):
 │    Match each spec to a requirement by uid. (SRS-MAINT-002)      │
 │    Unmatched testable requirements → UNCOVERED → halt            │
 │                                                                  │
-│    # specs/REQ-ML-L-001.test.yaml                                │
+│    # specs/REQ-ML-L-001.sqt.yaml                                 │
 │    requirement_uid: REQ-ML-L-001                                 │
 │    use_case: image_classification                                │
 │    constraints:                                                  │
@@ -1797,7 +1797,7 @@ STATEMENT: Inference latency shall be < 100ms for the configured model on the ta
 VERIFICATION: Test
 ```
 
-**Test Spec** (`specs/REQ-ML-L-003.test.yaml`):
+**Test Spec** (`specs/REQ-ML-L-003.sqt.yaml`):
 ```yaml
 requirement_uid: REQ-ML-L-003
 use_case: image_classification         # workload type (SRS-FUNC-019)

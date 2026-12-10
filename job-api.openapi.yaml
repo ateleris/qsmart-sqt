@@ -459,80 +459,48 @@ paths:
       summary: Get requirements documents in StrictDoc format
       description: |
         Returns the requirements documents managed by the server, in StrictDoc
-        text format. SQT Reporter calls it right after `GET /api/v1/version`
-        and before the first job submission (see "Session Sequence"). The
-        returned documents serve as the **canonical
-        requirement baseline** - the complete set of requirements the server
-        is responsible for, and against which the qualification report is
-        measured.
+        text format, and their supporting attachments. SQT Reporter calls it
+        right after `GET /api/v1/version` and before the first job submission
+        (see "Session Sequence"). The returned documents are the **canonical
+        requirement baseline**: the complete set of requirements the server is
+        responsible for, and against which the qualification report is
+        measured (SRS-FUNC-018).
 
-        ## Session start flow
+        ## What a Runner provides
 
-        1. Fetch `GET /api/v1/docs` (after the version check).
-        2. Parse each `.sdoc` document; extract every `[REQUIREMENT]` block.
-        3. Split requirements by their verification method: the
-           `VERIFICATION_METHOD` field (the field of the project's StrictDoc
-           grammar) or, for older documents, the `VERIFICATION` field. If a
-           requirement has both, `VERIFICATION_METHOD` is used. The value is a
-           comma-separated list, e.g. `Test` or `Review_of_Design, Inspection`.
+        - `documents`: one entry per StrictDoc (`.sdoc`) document, with the
+          full raw StrictDoc text in `content` (UTF-8). May be empty.
+        - `attachments`: one entry per other file (PDFs, spreadsheets, ...),
+          base64-encoded in `data`, with its MIME type. May be empty.
 
-        | Verification method(s) | SQT treatment |
+        The reference Runner scans its configured docs directory: `.sdoc`
+        files go into `documents`, everything else into `attachments`.
+
+        ## What the client reads
+
+        SQT Reporter parses every `[REQUIREMENT]` and `[COMPOSITE_REQUIREMENT]`
+        block of `documents` and reads these fields:
+
+        | Field | Use |
         |---|---|
-        | Does **not** include `Test` (e.g. `Inspection`, `Review_of_Design`, `Analysis`) | Mark **compliant** - server's authority accepted; no job submitted |
-        | Includes `Test` **and** a matching `.test.yaml` spec exists | Evaluate via qualification jobs; pass/fail from metric constraints |
-        | Includes `Test` but **no** matching `.test.yaml` spec exists | Flag as **UNCOVERED** - qualification gap reported |
+        | `UID` | Requirement identifier; a block without one is ignored |
+        | `TITLE`, `STATUS` | Recorded in the report |
+        | `VERIFICATION_METHOD` (or, in older documents, `VERIFICATION`) | Comma-separated verification methods, e.g. `Test` or `Review_of_Design, Inspection`. If a block has both fields, `VERIFICATION_METHOD` is used. |
 
-        An `UNCOVERED` requirement is treated as a failed qualification: the
-        report records it with status `uncovered` and the session exits with a
-        non-zero code. This ensures that adding a testable requirement to the
-        server's `.sdoc` files without a corresponding SQT spec is immediately
-        visible rather than silently ignored.
+        A requirement whose methods include `Test` is verified by
+        qualification jobs and must be covered by a test specification on the
+        client side; if none covers it, the run fails. A requirement with
+        only other methods is recorded as compliant on the server's authority;
+        no job is submitted for it. A requirement without a verification
+        method is reported as unclassified.
 
-        ## Test specifications (`.test.yaml`)
+        Attachments are not parsed; SQT Reporter writes them verbatim into the
+        Qualification Data Package.
 
-        For every requirement verified by `Test`, SQT Reporter expects a
-        sidecar file that encodes the testable constraints in machine-readable
-        form. Example for `REQ-ML-L-003` ("inference in < 100 ms"):
-
-        ```yaml
-        requirement_uid: REQ-ML-L-003
-        constraints:
-          - metric: time.avg_ms
-            op: lte
-            value: 100
-          - metric: memory.peak_rss_kb
-            op: lte
-            value: 2048
-          - metric: return_code
-            op: eq
-            value: 0
-        ```
-
-        The `metric` names correspond directly to keys in the
-        `JobStatusResponse.metrics` object returned by `GET /api/v1/jobs/{id}`.
-        SQT Reporter submits a qualification job, waits for completion, then evaluates
-        each constraint against the returned metric value.
-
-        ## Non-testable requirements
-
-        Requirements whose verification method contains only non-`Test`
-        methods (e.g. `Review_of_Design, Inspection`) are marked compliant on the
-        server's authority. The qualification report records them with
-        `evidence_source: server_declaration` and lists the declared
-        verification methods. No job is submitted for these.
-
-        ## Response format
-
-        The response contains two arrays:
-
-        - `documents`: one entry per `.sdoc` file. Each carries the full raw
-          StrictDoc text; SQT Reporter parses it client-side. May be empty.
-        - `attachments`: one entry per non-StrictDoc file (PDFs, spreadsheets,
-          etc.). Contents are base64-encoded. SQT Reporter writes these verbatim
-          into the QDP without parsing. May be empty.
-
-        The server scans its configured docs directory: `.sdoc` files go into
-        `documents`; everything else goes into `attachments`.
+        How SQT Reporter maps requirements to test specifications, and the
+        format of those specifications, is client configuration, not part of
+        this contract: a Runner never sees them. They are described in the
+        SQT Software User Manual (SUM).
       tags: [Docs]
       responses:
         "200":
