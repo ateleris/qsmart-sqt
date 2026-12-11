@@ -78,8 +78,9 @@ fn free_port() -> u16 {
 }
 
 /// Write the Runner's configuration, docs and binary into `dir`, start it and
-/// wait until it answers.
-fn start_runner(dir: &Path) -> (RunnerProcess, String) {
+/// wait until it answers. With `valgrind_image` set, the Runner accepts
+/// `instrumentation: valgrind` and runs it in that image.
+fn start_runner(dir: &Path, valgrind_image: Option<&str>) -> (RunnerProcess, String) {
     let status = Command::new("docker").args(["pull", "-q", RUN_IMAGE]).status().unwrap();
     assert!(status.success(), "cannot pull {RUN_IMAGE}");
 
@@ -92,12 +93,19 @@ fn start_runner(dir: &Path) -> (RunnerProcess, String) {
     }
     write(&dir.join("docs/e2e.sdoc"), BASELINE_SDOC);
     write(&dir.join("docs/attestation.txt"), "signed off\n");
+    // An image that exists (so preflight passes) but has no valgrind in it:
+    // the tooling job then fails to measure, exactly what the infra-error case
+    // below needs.
+    let valgrind_tool = valgrind_image
+        .map(|image| format!("    valgrind:\n      image: {image}\n"))
+        .unwrap_or_default();
     let config = dir.join("sqt-runner.yaml");
     write(
         &config,
         &format!(
             "backend: docker\nbinary:\n  path: {binary}\n  input_mode: stdin\n\
              workspace: {workspace}\ndocker:\n  tools:\n    run:\n      image: {RUN_IMAGE}\n\
+             {valgrind_tool}\
              docs:\n  directory: {docs}\nhardware:\n  type: cpu\n  os: busybox\n\
              runner_hardware:\n  target_id: e2e\n  toolchain_versions: {{}}\n",
             binary = binary.display(),
@@ -183,7 +191,7 @@ fn outcome_of<'a>(report: &'a Report, uid: &str) -> &'a OutcomeKind {
 #[ignore = "needs Docker; run with --ignored"]
 async fn orchestrator_against_the_reference_runner() {
     let (_tmp, dir) = workdir();
-    let (_runner, url) = start_runner(&dir);
+    let (_runner, url) = start_runner(&dir, None);
 
     let slow_input = dir.join("inputs/slow.txt");
     write(&slow_input, "slow\n");
@@ -240,4 +248,30 @@ async fn orchestrator_against_the_reference_runner() {
     let (report, _) = run_session(&url, &dir, &[&pass, &fail_ok, &slow_ok]).await.unwrap();
     assert!(report.results.iter().all(|r| r.outcome_kind == OutcomeKind::Pass));
     assert!(!report.summary.is_gate_failure(), "an all-pass run must pass the gate");
+
+    // The infrastructure-error path (SRS-VAL-001). Against a second Runner
+    // that answers `instrumentation: valgrind` but has no valgrind in its
+    // image, the Valgrind tooling job fails: the spec is an INFRA_ERROR, not a
+    // constraint failure, and the run still completes the other specs
+    // (SRS-OPS-006).
+    let infra_dir = dir.join("infra-runner");
+    std::fs::create_dir_all(&infra_dir).unwrap();
+    let (_infra_runner, infra_url) = start_runner(&infra_dir, Some(RUN_IMAGE));
+    let infra = spec(&dir, "infra.sqt.yaml", "REQ-E2E-SLOW", "instrumentation:\n  - valgrind\n", 0);
+    let (report, _) = run_session(&infra_url, &dir, &[&pass, &fail, &infra]).await.unwrap();
+    assert_eq!(
+        *outcome_of(&report, "REQ-E2E-SLOW"),
+        OutcomeKind::InfraError,
+        "a tooling job that cannot measure is an infrastructure error: {:?}",
+        report.results.iter().map(|r| (&r.requirement_uid, &r.outcome_kind)).collect::<Vec<_>>()
+    );
+    assert_eq!(report.summary.infra_errors, 1, "one infrastructure-failed spec");
+    let infra_result = report.results.iter().find(|r| r.requirement_uid == "REQ-E2E-SLOW");
+    let message = &infra_result.unwrap().outcomes[0].message;
+    assert!(
+        message.contains("Valgrind job") && message.contains("TOOL_ERROR"),
+        "the infrastructure error is the Valgrind tool, not the primary job: {message}"
+    );
+    assert_eq!(*outcome_of(&report, "REQ-E2E-PASS"), OutcomeKind::Pass);
+    assert!(report.summary.is_gate_failure(), "an infrastructure error fails the gate");
 }
