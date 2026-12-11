@@ -80,8 +80,8 @@ fn is_loopback_bind(ip: IpAddr) -> bool {
 
 /// Refuse to serve plain HTTP on a bind address other machines can reach. The
 /// contract is carried over TLS (SRS-IF-010); a non-loopback bind therefore
-/// needs a `tls:` section, or a TLS-terminating proxy that owns the plain
-/// socket. `0.0.0.0` and `::` are non-loopback.
+/// needs a `tls:` section. A TLS-terminating proxy works with a Runner bound
+/// to a loopback address. `0.0.0.0` and `::` are non-loopback.
 ///
 /// Returns the operator-facing error when plain HTTP would be exposed on
 /// `addr`, and `None` when `addr` is a loopback address.
@@ -92,7 +92,8 @@ fn plain_http_bind_error(addr: SocketAddr) -> Option<String> {
     Some(format!(
         "refusing to serve plain HTTP on {addr}, which other machines can reach: the Runner \
          API contract requires TLS (SRS-IF-010) — add a `tls:` section to the configuration, \
-         put a TLS-terminating proxy in front of the Runner, or bind a loopback address"
+         or bind a loopback address (behind a TLS-terminating proxy if other machines need \
+         the Runner)"
     ))
 }
 
