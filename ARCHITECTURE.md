@@ -376,6 +376,7 @@ runner:
   retry_backoff_initial_secs: 1      # initial retry backoff (SRS-FUNC-020)
   request_timeout_secs: 30           # bound on one HTTP request, body included
   queue_timeout_secs: 3600           # bound on a job's wait in the Runner's queue
+  job_safety_timeout_secs: 14400      # safety bound for a running job (#115); the Runner's own bounds end a job first
   poll_interval_initial_secs: 1      # first polling interval (SRS-PERF-003)
   poll_interval_max_secs: 30         # polling backoff cap (SRS-PERF-003)
 
@@ -1097,7 +1098,9 @@ coverage, the ASan reports, gprof, static analysis) has one of 10 min, so a
 slow tool cannot make the ML-L look too slow. When the runs exceed the bound,
 the container is killed and the job ends `timed_out` with no figures of the
 runs: a number of runs was asked for, and a figure over fewer would not be
-the one requested.
+the one requested. The Reporter's `runner.job_safety_timeout_secs` (default
+4 h) sits only as a safety net above all of these and cancels a job that
+reaches it (#115).
 
 For `asan` the reference Runner compiles with `-fsanitize-recover=address
 -static-libasan` (the run image needs no libasan) and runs with
@@ -1280,8 +1283,14 @@ stops a running job by killing its container: every step of a job runs on one th
 running is killed and none is started after it.
 
 SQT counts a job's time in the Runner's queue apart from its execution: it waits up to
-`runner.queue_timeout_secs` (default 3600) while the job is `accepted`, and from the
-first poll that sees it started, up to its timeout plus 60 s.
+`runner.queue_timeout_secs` (default 3600) while the job is `accepted`, and once the job
+has started, up to `runner.job_safety_timeout_secs` (default 14400, 4 h). That is a safety
+net for a Runner that stops progressing, not a run bound: the Runner bounds every phase
+itself (the binary's runs by `timeout_secs`, build by `compile_timeout_secs`, each tool by
+its own timeout) and ends an overlong job `timed_out` (#115). When either bound is reached,
+the Reporter cancels the job on the Runner and records it as INFRA_ERROR (`SAFETY_TIMEOUT`
+for the run bound, `QUEUE_TIMEOUT` for the queue), so no job is left queued or running
+there (SRS-OPS-008).
 
 #### 5.5.3 Health Check
 
