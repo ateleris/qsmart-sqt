@@ -293,7 +293,10 @@ async fn a_termination_signal_awaits_the_running_jobs_and_submits_no_more() {
     assert_eq!(passed.len(), 1, "the running job was awaited and evaluated");
     let other = result.results.iter().find(|r| !r.passed).unwrap();
     assert_eq!(other.outcome, specs::OutcomeKind::InfraError);
-    assert!(other.outcomes[0].message.contains("before submit"), "{}", other.outcomes[0].message);
+    // #118: a job the signal skipped is an interrupted run, reported BLOCKED
+    // (RUN_ABORTED), not a transport error.
+    assert_eq!(other.outcomes[0].evidence["error_code"], "RUN_ABORTED");
+    assert!(other.outcomes[0].message.contains("interrupted"), "{}", other.outcomes[0].message);
 }
 
 /// Verifies: SRS-OPS-008

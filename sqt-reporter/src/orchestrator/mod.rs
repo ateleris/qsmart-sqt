@@ -156,12 +156,36 @@ fn infra_error_evidence(message: &str, job_id: Option<&str>) -> HashMap<String, 
     evidence
 }
 
+/// A job that was not submitted because a termination signal had already
+/// arrived: the run was interrupted, nothing broke (#118).
+///
+/// [`Failure::of_request`] reports it with the [`RUN_ABORTED`] code, which
+/// the terminal summary renders as BLOCKED (SRS-OPS-003, SRS-OPS-008), never
+/// as a transport error. The field names the tool the job would have run,
+/// for the message.
+#[derive(Debug)]
+struct JobSkipped(&'static str);
+
+impl std::fmt::Display for JobSkipped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the run was interrupted before the {} job was submitted", self.0)
+    }
+}
+
+impl std::error::Error for JobSkipped {}
+
+/// The error of a job not submitted because the run was interrupted (#118).
+fn skipped_job(tool: &'static str) -> anyhow::Error {
+    anyhow::Error::new(JobSkipped(tool))
+}
+
 /// Why a job broke, as the Runner identified it (SRS-REL-003): its error
 /// code, message and structured details, shown in the terminal summary and
 /// persisted in the report.
 struct Failure {
     /// The Runner's code (`TOOL_ERROR`, `UNAUTHORIZED`, ...), or the
-    /// Orchestrator's own (`TRANSPORT_ERROR`, `RUNNER_JOB_FAILED`) when the
+    /// Orchestrator's own (`TRANSPORT_ERROR`, `RUNNER_JOB_FAILED`, or
+    /// `RUN_ABORTED` for a job a termination signal skipped) when the
     /// Runner gave none.
     code: String,
     /// The message.
@@ -173,7 +197,16 @@ struct Failure {
 impl Failure {
     /// A failure to submit or poll: the Runner's `ErrorResponse` when it sent
     /// one, else a transport error (unreachable, non-conformant body, ...).
+    /// A job a termination signal skipped is not a transport error: it is
+    /// reported with the `RUN_ABORTED` code, as a blocked run is (#118).
     fn of_request(error: &anyhow::Error) -> Self {
+        if let Some(skip) = error.chain().find_map(|e| e.downcast_ref::<JobSkipped>()) {
+            return Self {
+                code: RUN_ABORTED.to_string(),
+                message: skip.to_string(),
+                details: None,
+            };
+        }
         match error.chain().find_map(|e| e.downcast_ref::<crate::api::client::RunnerError>()) {
             Some(r) => Self {
                 code: r.code.to_string(),
@@ -353,11 +386,7 @@ async fn run_tooling_job(
     let instrumentation = request.instrumentation.clone();
     let tool = tool_name(&instrumentation);
     if shutdown.is_cancelled() {
-        return ToolingJob {
-            instrumentation,
-            job_id: None,
-            result: Err(anyhow::anyhow!("shutdown received before the {tool} job was submitted")),
-        };
+        return ToolingJob { instrumentation, job_id: None, result: Err(skipped_job(tool)) };
     }
     let job_id = match client.submit_job(request).await {
         Ok(id) => id,
@@ -678,7 +707,7 @@ async fn submit_and_poll_all(
                     key: key.clone(),
                     job_id: None,
                     timeout_secs,
-                    result: Err(anyhow::anyhow!("shutdown received before submit")),
+                    result: Err(skipped_job(tool_name(&Instrumentation::None))),
                     tooling: Vec::new(),
                 };
             }
@@ -977,11 +1006,15 @@ async fn session(
             // Check if we even got a response for this group.
             let response_result = job_responses.get(&key);
             let Some(response_result) = response_result else {
-                // No response recorded -- job was skipped due to shutdown.
+                // No response recorded -- the group's job was skipped by a
+                // shutdown (#118). That is an interrupted run, reported with
+                // the RUN_ABORTED code (BLOCKED), not an infrastructure
+                // failure.
+                let failure = Failure::of_request(&skipped_job("primary"));
                 return SpecResult::infra_error(
                     spec.clone(),
-                    "job was not submitted or polled (interrupted)".to_string(),
-                    HashMap::new(),
+                    failure.to_string(),
+                    failure.evidence(None),
                 );
             };
 
@@ -1230,6 +1263,17 @@ mod tests {
         assert_eq!(failure.to_string(), "INFRASTRUCTURE_ERROR: docker daemon gone");
         job.error = None;
         assert_eq!(Failure::of_job(&job).code, "RUNNER_JOB_FAILED");
+    }
+
+    /// Verifies: SRS-OPS-008
+    #[test]
+    fn a_job_skipped_by_a_shutdown_is_interrupted_not_a_transport_error() {
+        // #118: a job not submitted because a termination signal arrived is an
+        // interrupted run (RUN_ABORTED, rendered BLOCKED), not a failure.
+        let failure = Failure::of_request(&super::skipped_job("Valgrind"));
+        assert_eq!(failure.code, super::RUN_ABORTED);
+        assert!(failure.to_string().contains("interrupted"), "{failure}");
+        assert_eq!(failure.evidence(None)["error_code"], super::RUN_ABORTED);
     }
 
     fn make_target(input: Option<&str>, timeout_secs: u64) -> Target {
