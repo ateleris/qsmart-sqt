@@ -137,11 +137,13 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   `GET /api/v1/jobs/{id}`, `GET /api/v1/docs`, `GET /api/v1/version`,
   `GET /api/v1/health`. Bearer-token middleware on every route except `/health`
   when `auth.token_env` is configured, 401 otherwise (SRS-IF-006); without a
-  token, auth is off with a startup warning. In-memory job store; one job at a
-  time (`Semaphore::new(1)`), with each waiting job's real `queue_position`;
-  blocking work runs on `spawn_blocking`. A job's working directory is removed
-  when it finishes, and only the newest `max_finished_jobs` finished jobs are
-  kept (default 1000).
+  token, auth is off with a startup warning. In-memory job store; accepted jobs
+  enter one FIFO queue under the store lock and a single dispatcher starts them
+  in submission order (SRS-PERF-005), taking an execution slot before each
+  start, so a job's reported `queue_position` is its real place in the line;
+  one job at a time (`Semaphore::new(1)`); blocking work runs on
+  `spawn_blocking`. A job's working directory is removed when it finishes, and
+  only the newest `max_finished_jobs` finished jobs are kept (default 1000).
 - **Config** (`config.rs`): `backend:` discriminant + `docker:` section (tools +
   optional build step), `binary`, `workspace`, `hardware`, `runner_hardware`,
   optional `docs`. All paths resolved to absolute at load.

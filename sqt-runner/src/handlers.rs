@@ -3,7 +3,13 @@
 
 //! HTTP handlers of the contract operations: jobs, version, health and docs.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use anyhow::Context as _;
 use axum::{
@@ -17,7 +23,7 @@ use sqt_types::{
     HealthCheckValue, HealthChecks, HealthResponse, HealthStatus, JobAccepted, JobRequest,
     JobStatus, JobStatusResponse, StrictdocDocument, VersionResponse,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use uuid::Uuid;
 
 use crate::{
@@ -45,6 +51,9 @@ pub struct AppState {
     /// How many jobs run at the same time; the size of `job_semaphore`,
     /// declared in `GET /api/v1/version`.
     pub max_concurrent_jobs: u32,
+    /// The accepted jobs waiting to execute. Its dispatcher starts them in
+    /// submission order (SRS-PERF-005).
+    pub job_queue: Arc<JobQueue>,
     /// Directory scanned by GET /api/v1/docs (`.sdoc` → documents, rest → attachments).
     pub docs_dir: Option<PathBuf>,
     /// Runner crate version, populated from `env!("CARGO_PKG_VERSION")` at startup.
@@ -54,6 +63,92 @@ pub struct AppState {
     /// `target_id` and `toolchain_versions` are sourced from the backend via
     /// [`ExecutionBackend::describe`], not stored here.
     pub os: String,
+}
+
+/// An accepted job on its way to the dispatcher.
+struct QueuedJob {
+    /// The job's id.
+    id: String,
+    /// The request the backend runs.
+    request: JobRequest,
+}
+
+/// The queue of accepted jobs. [`create_job`] submits each job under the
+/// store's write lock, so the queue order is the submission order and a job's
+/// reported `queue_position` is its real place in the line. A single
+/// dispatcher consumes the queue and starts each job only once it holds an
+/// execution slot, so jobs start in submission order (SRS-PERF-005).
+///
+/// The dispatcher starts on the first [`submit`](JobQueue::submit) rather than
+/// at construction, so every `AppState` — the server's and the tests' — runs
+/// its jobs without extra wiring.
+pub struct JobQueue {
+    /// Sends an accepted job to the dispatcher.
+    sender: mpsc::UnboundedSender<QueuedJob>,
+    /// The dispatcher's end of the queue; taken when it starts.
+    receiver: Mutex<Option<mpsc::UnboundedReceiver<QueuedJob>>>,
+}
+
+impl JobQueue {
+    /// An empty queue. The dispatcher starts with the first job submitted.
+    pub fn new() -> Self {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        Self { sender, receiver: Mutex::new(Some(receiver)) }
+    }
+
+    /// Queue `job` and make sure the dispatcher is running. `create_job` calls
+    /// this with the store's write lock held, so the queue order is the
+    /// submission order.
+    fn submit(&self, state: &AppState, job: QueuedJob) {
+        self.start_dispatcher(state);
+        // The receiver lives as long as the Runner, so the send cannot fail.
+        let _ = self.sender.send(job);
+    }
+
+    /// Start the only dispatcher, once: it takes one submission after another
+    /// and starts each only when an execution slot is free, so jobs start in
+    /// submission order (SRS-PERF-005).
+    fn start_dispatcher(&self, state: &AppState) {
+        let Some(mut receiver) =
+            self.receiver.lock().expect("job queue receiver mutex poisoned").take()
+        else {
+            return; // already running
+        };
+        let state = state.clone();
+        tokio::spawn(async move {
+            while let Some(job) = receiver.recv().await {
+                // Wait for an execution slot; the reference Runner runs one
+                // job at a time (sequential queue per AD-022).
+                let Ok(permit) = state.job_semaphore.clone().acquire_owned().await else {
+                    // The semaphore was closed: the Runner is stopping.
+                    tracing::debug!("job semaphore closed; the job dispatcher stops");
+                    break;
+                };
+                let cancel = {
+                    let mut store = state.store.write().await;
+                    match store.get_mut(&job.id) {
+                        Some(j) if j.status == JobStatus::Accepted => {
+                            j.status = JobStatus::Running;
+                            j.started_at = Some(crate::now_iso());
+                            Some(j.cancel.clone())
+                        }
+                        // Cancelled while it was queued (#63): it never starts,
+                        // and its slot goes to the next job.
+                        _ => None,
+                    }
+                };
+                let Some(cancel) = cancel else { continue };
+                tracing::info!(job_id = %job.id, "job started");
+                tokio::spawn(run_job(state.clone(), job, cancel, permit));
+            }
+        });
+    }
+}
+
+impl Default for JobQueue {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -78,17 +173,6 @@ pub async fn create_job(
     validate_request(&req, state.executor.as_ref())?;
     let job_id = Uuid::new_v4().to_string();
 
-    // The job's place in the queue is taken under the store's write lock, so
-    // the submission order and the reported queue positions agree even for
-    // simultaneous submissions.
-    let (created_at, queue_position) = {
-        let mut store = state.store.write().await;
-        let job = store::JobState::new(job_id.clone(), &req);
-        let created_at = job.created_at.clone();
-        store.insert(job_id.clone(), job);
-        (created_at, store::queue_position(&store, &job_id).unwrap_or(1))
-    };
-
     tracing::info!(
         job_id = %job_id,
         use_case = ?req.use_case,
@@ -97,86 +181,86 @@ pub async fn create_job(
         "POST /api/v1/jobs - accepted"
     );
 
-    // Spawn background execution.  The task waits for the semaphore before
-    // running so jobs execute one at a time (sequential queue per AD-022).
-    let store = state.store.clone();
-    let workspace = state.workspace.join(&job_id); // per-job subdirectory
-    let executor = state.executor.clone();
-    let semaphore = state.job_semaphore.clone();
-    let keep_workspace = state.keep_job_workspaces;
-    let max_finished = state.max_finished_jobs;
-    let id = job_id.clone();
-
-    tokio::spawn(async move {
-        // Wait for an execution slot. The permit is held while the job runs
-        // and its result is stored, then released before the clean-up.
-        let permit = semaphore.acquire().await.expect("semaphore closed");
-
-        // A job cancelled while it was queued (#63) gives its slot to the
-        // next one at once.
-        let cancel = {
-            let mut s = store.write().await;
-            match s.get_mut(&id) {
-                Some(job) if job.status == JobStatus::Accepted => {
-                    job.status = JobStatus::Running;
-                    job.started_at = Some(crate::now_iso());
-                    job.cancel.clone()
-                }
-                _ => return,
-            }
-        };
-        tracing::info!(job_id = %id, "job started");
-
-        // Create the per-job workspace directory.
-        if let Err(e) = std::fs::create_dir_all(&workspace) {
-            tracing::error!(job_id = %id, error = %e, "failed to create workspace");
-            let mut s = store.write().await;
-            if let Some(job) = s.get_mut(&id) {
-                job.status = JobStatus::Failed;
-                job.completed_at = Some(crate::now_iso());
-                job.error = Some(sqt_types::JobError::new(
-                    sqt_types::JobErrorCode::InfrastructureError,
-                    format!("failed to create workspace: {e}"),
-                ));
-            }
-            return;
-        }
-
-        let result = tokio::task::spawn_blocking({
-            let workspace = workspace.clone();
-            let req = req.clone();
-            let executor = executor.clone();
-            let cancel = cancel.clone();
-            move || crate::docker::with_cancel(cancel, || executor.execute(&req, &workspace))
-        })
-        .await;
-
-        let mut s = store.write().await;
-        if let Some(job) = s.get_mut(&id) {
-            record_result(job, result);
-            // Cancelled while running: whatever the steps after the kill
-            // returned, the job ends `cancelled` (#63).
-            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                mark_cancelled(job, "cancelled while running");
-            }
-        }
-        let evicted = store::evict_finished(&mut s, max_finished);
-        if evicted > 0 {
-            tracing::debug!(evicted, "dropped the oldest finished jobs from the store");
-        }
-        drop(s);
-        // The result is stored; the next queued job may start.
-        drop(permit);
-
-        if !keep_workspace {
-            remove_workspace(executor, workspace, &id).await;
-        }
-    });
+    // The job's place in the store and its place in the dispatcher's queue are
+    // taken under one write lock, so the submission order, the reported queue
+    // positions and the order the jobs start all agree, even for simultaneous
+    // submissions (SRS-PERF-005).
+    let (created_at, queue_position) = {
+        let mut store = state.store.write().await;
+        let job = store::JobState::new(job_id.clone(), &req);
+        let created_at = job.created_at.clone();
+        store.insert(job_id.clone(), job);
+        let queue_position = store::queue_position(&store, &job_id).unwrap_or(1);
+        state.job_queue.submit(&state, QueuedJob { id: job_id.clone(), request: req });
+        (created_at, queue_position)
+    };
 
     Ok((
         StatusCode::ACCEPTED,
         Json(JobAccepted { job_id, status: AcceptedStatus::Accepted, queue_position, created_at }),
     ))
+}
+
+/// Run one job the dispatcher started: create its workspace, execute the
+/// backend, store the result and drop the oldest finished jobs. `permit` is
+/// the execution slot, held until the result is stored so the next queued job
+/// starts only then; `cancel` is the flag `cancel_job` sets while the job runs
+/// (#63).
+async fn run_job(
+    state: AppState,
+    job: QueuedJob,
+    cancel: Arc<AtomicBool>,
+    permit: OwnedSemaphorePermit,
+) {
+    let QueuedJob { id, request } = job;
+    let workspace = state.workspace.join(&id); // per-job subdirectory
+
+    // Create the per-job workspace directory.
+    if let Err(e) = std::fs::create_dir_all(&workspace) {
+        tracing::error!(job_id = %id, error = %e, "failed to create workspace");
+        let mut store = state.store.write().await;
+        if let Some(job) = store.get_mut(&id) {
+            job.status = JobStatus::Failed;
+            job.completed_at = Some(crate::now_iso());
+            job.error = Some(sqt_types::JobError::new(
+                sqt_types::JobErrorCode::InfrastructureError,
+                format!("failed to create workspace: {e}"),
+            ));
+        }
+        drop(store);
+        // The next queued job may start.
+        drop(permit);
+        return;
+    }
+
+    let result = tokio::task::spawn_blocking({
+        let workspace = workspace.clone();
+        let executor = state.executor.clone();
+        let cancel = cancel.clone();
+        move || crate::docker::with_cancel(cancel, || executor.execute(&request, &workspace))
+    })
+    .await;
+
+    let mut store = state.store.write().await;
+    if let Some(job) = store.get_mut(&id) {
+        record_result(job, result);
+        // Cancelled while running: whatever the steps after the kill
+        // returned, the job ends `cancelled` (#63).
+        if cancel.load(Ordering::SeqCst) {
+            mark_cancelled(job, "cancelled while running");
+        }
+    }
+    let evicted = store::evict_finished(&mut store, state.max_finished_jobs);
+    if evicted > 0 {
+        tracing::debug!(evicted, "dropped the oldest finished jobs from the store");
+    }
+    drop(store);
+    // The result is stored; the next queued job may start.
+    drop(permit);
+
+    if !state.keep_job_workspaces {
+        remove_workspace(state.executor.clone(), workspace, &id).await;
+    }
 }
 
 /// Store the outcome of a job's execution in its state: `complete` with the
@@ -733,6 +817,44 @@ mod tests {
         }
     }
 
+    /// A backend that records the id of every job it is asked to run, in the
+    /// order it sees them; a job's id is the name of its workspace directory.
+    struct OrderRecordingExecutor {
+        started: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl LifecycleBackend for OrderRecordingExecutor {
+        type Prepared = ();
+        type RawRun = ();
+
+        fn preflight(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn describe(&self) -> BackendDescriptor {
+            LifecycleBackend::describe(&StubExecutor)
+        }
+        fn prepare(&self, ctx: &JobContext) -> anyhow::Result<()> {
+            let id = ctx
+                .workspace
+                .file_name()
+                .expect("the job workspace is named after the job")
+                .to_string_lossy()
+                .into_owned();
+            self.started.lock().expect("the start-order mutex").push(id);
+            Ok(())
+        }
+        fn run(&self, _ctx: &JobContext, _prepared: &()) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn collect(&self, _ctx: &JobContext, _raw: ()) -> anyhow::Result<ExecutionOutcome> {
+            Ok(ExecutionOutcome {
+                metrics: JobMetrics::default(),
+                output: None,
+                asan_findings: None,
+                profile: None,
+            })
+        }
+    }
+
     /// How [`EndingExecutor`] ends its job.
     #[derive(Clone, Copy)]
     enum Ending {
@@ -801,6 +923,7 @@ mod tests {
             executor,
             job_semaphore: Arc::new(Semaphore::new(1)),
             max_concurrent_jobs: 1,
+            job_queue: Arc::new(JobQueue::new()),
             docs_dir,
             runner_version: "0.0.0-test".to_string(),
             os: "linux".to_string(),
@@ -1040,6 +1163,7 @@ mod tests {
             executor: Arc::new(StubExecutor),
             job_semaphore: Arc::new(Semaphore::new(1)),
             max_concurrent_jobs: 1,
+            job_queue: Arc::new(JobQueue::new()),
             docs_dir: None,
             runner_version: "0.0.0-test".to_string(),
             os: "linux".to_string(),
@@ -1088,6 +1212,7 @@ mod tests {
             executor: Arc::new(StubExecutor),
             job_semaphore: Arc::new(Semaphore::new(1)),
             max_concurrent_jobs: 1,
+            job_queue: Arc::new(JobQueue::new()),
             docs_dir: None,
             runner_version: "0.0.0-test".to_string(),
             os: "linux".to_string(),
@@ -1350,6 +1475,7 @@ mod tests {
             executor: Arc::new(StubExecutor),
             job_semaphore: Arc::new(Semaphore::new(1)),
             max_concurrent_jobs: 1,
+            job_queue: Arc::new(JobQueue::new()),
             docs_dir: None,
             runner_version: "0.0.0-test".to_string(),
             os: "linux".to_string(),
@@ -1380,6 +1506,7 @@ mod tests {
             executor: Arc::new(StubExecutor),
             job_semaphore: Arc::new(Semaphore::new(permits)),
             max_concurrent_jobs: u32::try_from(permits).unwrap(),
+            job_queue: Arc::new(JobQueue::new()),
             docs_dir: None,
             runner_version: "0.0.0-test".to_string(),
             os: "linux".to_string(),
@@ -1496,6 +1623,35 @@ mod tests {
             assert_eq!(json["status"], "accepted");
             assert_eq!(json["queue_position"], i + 1, "{json}");
         }
+    }
+
+    /// Verifies: SRS-PERF-005
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn queued_jobs_start_in_submission_order() {
+        // No execution slot is free while the jobs are submitted, so all of
+        // them wait in the queue; then one slot is released and they run one
+        // at a time. A Runner that started them from independent tasks could
+        // see them at the backend in any order; this one must not.
+        let root = tempfile::tempdir().unwrap();
+        let started = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut state = queue_state(root.path().to_path_buf(), true, 1000, 0);
+        state.executor = Arc::new(OrderRecordingExecutor { started: started.clone() });
+        let app = jobs_app(state.clone());
+
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            ids.push(submit(&app).await["job_id"].as_str().unwrap().to_string());
+        }
+
+        // One slot, so the jobs start one after the other, in order.
+        state.job_semaphore.add_permits(1);
+        until_all_finished(&state).await;
+
+        assert_eq!(
+            *started.lock().expect("the start-order mutex"),
+            ids,
+            "jobs must start in submission order"
+        );
     }
 
     /// Verifies: SRS-INST-001

@@ -268,6 +268,7 @@ async fn main() {
         // One job at a time, so that measurements do not disturb each other.
         job_semaphore: Arc::new(Semaphore::new(JOBS_AT_A_TIME as usize)),
         max_concurrent_jobs: JOBS_AT_A_TIME,
+        job_queue: Arc::new(handlers::JobQueue::new()),
         docs_dir: server_config.docs.map(|d| d.directory),
         runner_version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
