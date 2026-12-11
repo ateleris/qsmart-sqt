@@ -35,9 +35,6 @@ SRS-PERF-001,Concurrent job execution,Test,SW-1
 SRS-PERF-002,Bounded concurrency,Test,SW-1
 SRS-PERF-003,Bounded polling cadence,Test,SW-1
 SRS-PERF-004,Per-job timeout enforcement,Test,SW-1
-# SRS-PERF-005 (Job queueing) is a Draft in the SRS at the PDR-OR-16 proposal
-# (ateleris/qsmart-sqt#125); listed here so its tests pass the matrix gate.
-SRS-PERF-005,Job queueing,Test,
 SRS-IF-001,Conformance to the Runner API contract,Test,SW-0
 SRS-IF-002,Job submission,Test,SW-0
 SRS-IF-003,Job status polling,Test,SW-0

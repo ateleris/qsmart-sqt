@@ -1625,7 +1625,10 @@ mod tests {
         }
     }
 
-    /// Verifies: SRS-PERF-005
+    /// Jobs start in submission order (draft SRS-PERF-005, cited once the
+    /// SRS revision that adds it is approved).
+    ///
+    /// Verifies: SRS-INST-001
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn queued_jobs_start_in_submission_order() {
         // No execution slot is free while the jobs are submitted, so all of
