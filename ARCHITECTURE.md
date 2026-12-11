@@ -2240,7 +2240,7 @@ mode, no coverage image) refuses the job at submission with 400
 the Runner's `error_code`, `error_message` and `error_details` (#117). A spec is
 FAIL if any outcome failed, else CANCELLED if any job was cancelled on the
 Runner (#119), else NOT_SUPPORTED if any was not supported, else
-PASS; a requirement ranks FAIL > CANCELLED > INFRA_ERROR > NOT_SUPPORTED > PASS. A
+PASS; a requirement ranks FAIL > INFRA_ERROR > NOT_SUPPORTED > CANCELLED > PASS, so a gate failure found before the run was stopped stays visible. A
 NOT_SUPPORTED spec fails the gate (exit 1) — qualification evidence is missing —
 but is reported apart from a failure, so the operator knows to configure the
 Runner rather than fix the library. A CANCELLED spec is counted apart too and

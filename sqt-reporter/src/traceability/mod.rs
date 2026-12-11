@@ -79,10 +79,11 @@ pub struct TraceSummary {
 }
 
 /// The outcome of a requirement from all its specification results: `FAIL`
-/// if any failed, else `CANCELLED` if any job was cancelled on the Runner
-/// (#119), else `INFRA_ERROR` if any hit an infrastructure error, else
+/// if any failed, else `INFRA_ERROR` if any hit an infrastructure error, else
 /// `NOT_SUPPORTED` if this Runner cannot measure any of them (#103), else
-/// `PASS`; `None` without results. A requirement passes only if every
+/// `CANCELLED` if any job was cancelled on the Runner (#119), else `PASS`.
+/// The gate failures rank first, so a problem found before the run was
+/// stopped stays visible; `None` without results. A requirement passes only if every
 /// workload type it was run for passed (SRS-FUNC-019).
 pub fn combined_outcome(results: &[&crate::specs::SpecResult]) -> Option<&'static str> {
     use crate::specs::OutcomeKind;
@@ -90,12 +91,12 @@ pub fn combined_outcome(results: &[&crate::specs::SpecResult]) -> Option<&'stati
         None
     } else if results.iter().any(|r| r.outcome == OutcomeKind::Fail) {
         Some("FAIL")
-    } else if results.iter().any(|r| r.outcome == OutcomeKind::Cancelled) {
-        Some("CANCELLED")
     } else if results.iter().any(|r| r.outcome == OutcomeKind::InfraError) {
         Some("INFRA_ERROR")
     } else if results.iter().any(|r| r.outcome == OutcomeKind::NotSupported) {
         Some("NOT_SUPPORTED")
+    } else if results.iter().any(|r| r.outcome == OutcomeKind::Cancelled) {
+        Some("CANCELLED")
     } else {
         Some("PASS")
     }
@@ -438,11 +439,13 @@ mod tests {
         assert_eq!(combined_outcome(&[&infra, &unsupported]), Some("INFRA_ERROR"));
         assert_eq!(combined_outcome(&[&infra, &fail, &pass]), Some("FAIL"));
 
-        // #119: a cancelled spec outranks an infrastructure error, and a
-        // failure still outranks a cancellation.
+        // #119: a cancelled spec ranks below every gate failure (FAIL,
+        // INFRA_ERROR, NOT_SUPPORTED): a problem found before the run was
+        // stopped stays visible. It still outranks a pass.
         let cancelled = SpecResult::cancelled(make_spec("REQ-W"), "stopped".into(), HashMap::new());
         assert_eq!(combined_outcome(&[&pass, &cancelled]), Some("CANCELLED"));
-        assert_eq!(combined_outcome(&[&infra, &cancelled]), Some("CANCELLED"));
+        assert_eq!(combined_outcome(&[&infra, &cancelled]), Some("INFRA_ERROR"));
+        assert_eq!(combined_outcome(&[&unsupported, &cancelled]), Some("NOT_SUPPORTED"));
         assert_eq!(combined_outcome(&[&fail, &cancelled]), Some("FAIL"));
     }
 }
