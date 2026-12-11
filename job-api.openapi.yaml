@@ -564,7 +564,8 @@ paths:
         | Field | Use |
         |---|---|
         | `UID` | Requirement identifier; a block without one is ignored |
-        | `TITLE`, `STATUS` | Recorded in the report |
+        | `TITLE` | Recorded in the report |
+        | `STATUS` | Recorded in the report. A requirement marked `Deleted` (case-insensitive, surrounding whitespace ignored) is dropped: it needs no test specification and does not appear in the traceability matrix. |
         | `VERIFICATION_METHOD` (or, in older documents, `VERIFICATION`) | Comma-separated verification methods, e.g. `Test` or `Review_of_Design, Inspection`. If a block has both fields, `VERIFICATION_METHOD` is used. |
 
         A requirement whose methods include `Test` is verified by
@@ -572,7 +573,9 @@ paths:
         client side; if none covers it, the run fails. A requirement with
         only other methods is recorded as compliant on the server's authority;
         no job is submitted for it. A requirement without a verification
-        method is reported as unclassified.
+        method is reported as unclassified. A requirement with `STATUS`
+        `Deleted` is not part of any of these groups: it is skipped before they
+        are formed, so a deleted, testable requirement cannot fail the run.
 
         Attachments are not parsed; SQT Reporter writes them verbatim into the
         Qualification Data Package.

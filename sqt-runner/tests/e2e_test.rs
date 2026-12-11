@@ -43,7 +43,8 @@ const BASELINE_SDOC: &str = "[DOCUMENT]\nTITLE: E2E requirements\n\n\
 [REQUIREMENT]\nUID: REQ-E2E-PASS\nTITLE: Exits cleanly\nVERIFICATION: Test\n\n\
 [REQUIREMENT]\nUID: REQ-E2E-FAIL\nTITLE: Exits with 1\nVERIFICATION: Test\n\n\
 [REQUIREMENT]\nUID: REQ-E2E-SLOW\nTITLE: Finishes in time\nVERIFICATION: Test\n\n\
-[REQUIREMENT]\nUID: REQ-E2E-PROCESS\nTITLE: Developed per ECSS\nVERIFICATION: Inspection\n";
+[REQUIREMENT]\nUID: REQ-E2E-PROCESS\nTITLE: Developed per ECSS\nVERIFICATION: Inspection\n\n\
+[REQUIREMENT]\nUID: REQ-E2E-DELETED\nTITLE: Withdrawn\nSTATUS: Deleted\nVERIFICATION: Test\n";
 
 /// Kills the Runner when the test ends, however it ends.
 struct RunnerProcess(Child);
@@ -207,6 +208,8 @@ async fn orchestrator_against_the_reference_runner() {
     assert!(report.summary.is_gate_failure(), "a failing spec must fail the gate");
 
     // The Runner's declared requirements were discovered and preserved.
+    // REQ-E2E-DELETED is deleted, so it is neither testable nor compliant by
+    // declaration: it needs no spec and the session above still passed.
     let discovery = report.discovery.as_ref().unwrap();
     assert_eq!(discovery.status, "obtained");
     assert_eq!((discovery.testable, discovery.compliant_by_declaration), (3, 1));
