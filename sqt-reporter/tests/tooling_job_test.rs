@@ -114,7 +114,9 @@ fn submit(submitted: &Submitted, request: JobRequest, behaviour: Behaviour) -> R
             error: sqt_types::ApiError {
                 code: sqt_types::ErrorCode::ValidationError,
                 message: format!("instrumentation '{id}' is not available"),
-                details: None,
+                details: Some(
+                    serde_json::from_str(&format!(r#"{{"instrumentation":"{id}"}}"#)).unwrap(),
+                ),
                 timestamp: "2026-01-01T00:00:00Z".into(),
             },
         };
@@ -385,6 +387,26 @@ async fn every_instrumentation_a_spec_needs_runs_as_a_tooling_job() {
     assert_eq!(result.outcomes[2].evidence["job_id"], "coverage");
     assert!(result.outcomes[3].passed, "{}", result.outcomes[3].message);
     assert_eq!(result.evidence.len(), 4, "every job's response is evidence");
+}
+
+/// Verifies: SRS-REL-003
+#[tokio::test]
+async fn a_refusal_keeps_the_runners_code_message_and_details() {
+    // #117: the NOT_SUPPORTED outcome must carry the Runner's whole
+    // `ErrorResponse`, not only its message.
+    let submitted = Submitted::default();
+    let refused = &[Instrumentation::Asan];
+    let url = spawn_runner(submitted.clone(), Behaviour { refused, ..OK }).await;
+
+    let result = run(&url, TOOLING_SPEC).await;
+
+    assert_eq!(result.outcome, specs::OutcomeKind::NotSupported, "{:?}", result.outcomes);
+    let asan = &result.outcomes[1];
+    assert!(asan.is_not_supported(), "{}", asan.message);
+    assert_eq!(asan.evidence["outcome"], "NOT_SUPPORTED");
+    assert_eq!(asan.evidence["error_code"], "VALIDATION_ERROR");
+    assert_eq!(asan.evidence["error_message"], "instrumentation 'asan' is not available");
+    assert_eq!(asan.evidence["error_details"], r#"{"instrumentation":"asan"}"#);
 }
 
 /// Verifies: SRS-OPS-006, SRS-FUNC-007

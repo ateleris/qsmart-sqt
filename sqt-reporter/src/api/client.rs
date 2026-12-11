@@ -719,18 +719,18 @@ impl std::fmt::Display for RunnerError {
 
 impl std::error::Error for RunnerError {}
 
-/// The Runner's message if `error` is its refusal of a request as invalid:
-/// 400 `VALIDATION_ERROR`. For a tooling job whose primary job the Runner
-/// accepted, that is a refusal of the instrumentation it cannot provide
-/// (contract: `Instrumentation`, #103).
-pub fn validation_refusal(error: &anyhow::Error) -> Option<&str> {
+/// The Runner's `ErrorResponse` if `error` is its refusal of a request as
+/// invalid: 400 `VALIDATION_ERROR`. For a tooling job whose primary job the
+/// Runner accepted, that is a refusal of the instrumentation it cannot
+/// provide (contract: `Instrumentation`, #103). The whole error is returned,
+/// not only its message, so the caller can keep the Runner's `code` and
+/// `details` as well (SRS-REL-003, #117).
+pub fn validation_refusal(error: &anyhow::Error) -> Option<&RunnerError> {
     error.chain().find_map(|e| {
-        e.downcast_ref::<RunnerError>()
-            .filter(|r| {
-                r.status == reqwest::StatusCode::BAD_REQUEST
-                    && r.code == sqt_types::ErrorCode::ValidationError
-            })
-            .map(|r| r.message.as_str())
+        e.downcast_ref::<RunnerError>().filter(|r| {
+            r.status == reqwest::StatusCode::BAD_REQUEST
+                && r.code == sqt_types::ErrorCode::ValidationError
+        })
     })
 }
 
