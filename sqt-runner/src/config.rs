@@ -77,10 +77,12 @@ pub struct ToolsConfig {
     pub valgrind: Option<ValgrindToolConfig>,
 
     /// Coverage configuration (optional; with a build step, enables
-    /// `instrumentation: coverage`, which reports `coverage.line_pct`).
+    /// `instrumentation: coverage`, which reports every `coverage.*` figure,
+    /// in build mode only).
     pub coverage: Option<CoverageToolConfig>,
 
-    /// `SonarQube` configuration (optional; enables `sonar.*` metrics).
+    /// `SonarQube` configuration (optional; enables `static.critical_issues`
+    /// and `static.major_issues`).
     pub sonarqube: Option<SonarQubeToolConfig>,
 
     /// Static analysis configuration (optional; enables `static.warnings`).
@@ -101,7 +103,7 @@ pub struct ValgrindToolConfig {
     pub image: String,
 }
 
-/// Container image for coverage collection (`coverage.line_pct`).
+/// Container image for coverage collection (`coverage.*`, build mode only).
 #[derive(Debug, Clone, Deserialize)]
 pub struct CoverageToolConfig {
     /// Image name, with tag or digest.
@@ -406,7 +408,7 @@ pub struct ToolConfig {
     pub run_image: Option<String>,
     /// Valgrind image; `None` disables leak measurement.
     pub valgrind_image: Option<String>,
-    /// Coverage image; `None` disables coverage measurement.
+    /// Coverage image; `None` disables the `coverage.*` figures.
     pub coverage_image: Option<String>,
     /// `SonarQube` URL; `None` disables the issue query.
     pub sonar_url: Option<String>,

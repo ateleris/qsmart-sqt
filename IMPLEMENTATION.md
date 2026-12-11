@@ -58,7 +58,8 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   `test_specs.files` — no directory scan (SRS-MAINT-002). Parses `use_case`,
   `input`, optional `repetitions`/`warmup_repetitions`/`mode`/`timeout_secs`
   (sent with the job, SRS-IF-002; specs that differ in them run as separate
-  jobs), `constraints`, and
+  jobs), `instrumentation: [...]` (one tooling job per requested instrumentation,
+  #103), `constraints`, and
   `precision_reference`/`precision_tolerance` + `reference_outputs`. Unit-suffixed
   constraint values (`100ms`, `2MB`, `512 KB`) are normalised at load time
   (partial SRS-FUNC-004 — see gaps). A spec without `use_case` is expanded into
@@ -68,13 +69,13 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   closed metric vocabulary via `Constraint::from_name`. Missing metric → failing
   outcome (SRS-REL-002); zero-constraint spec → FAIL (SRS-REL-001).
 - **API client** (`api/client.rs`): `submit_job`, `get_job_status`,
-  `wait_for_job`, `get_version`, `get_docs`; polling cadence from the
+  `wait_for_job`, `cancel_job`, `get_version`, `get_docs`; polling cadence from the
   `poll_interval_*` config (SRS-PERF-003); bounded transient-error retry
   distinct from polling backoff, never resending a submission that may have
   reached the Runner, with a per-request timeout (SRS-FUNC-020); bearer token
   wrapped in a `Redacted`
   newtype (SRS-OPS-005). A job the Runner reports `failed` is returned to the
-  caller and recorded as `RUNNER_JOB_FAILED` with the Runner's error text
+  caller and recorded with the Runner's error `code`, message and `details`
   (SRS-IF-003, SRS-REL-003). A job that stays non-terminal past its bound (its
   queue wait, or the safety bound for a running job) is returned as a
   `JobWaitExpired`, so the orchestrator can cancel it on the Runner (#115).
@@ -134,8 +135,8 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
 ## sqt-runner — Implemented
 
 - **Server** (`main.rs`, `handlers.rs`): axum routes `POST /api/v1/jobs`,
-  `GET /api/v1/jobs/{id}`, `GET /api/v1/docs`, `GET /api/v1/version`,
-  `GET /api/v1/health`. Bearer-token middleware on every route except `/health`
+  `POST /api/v1/jobs/{id}/cancel`, `GET /api/v1/jobs/{id}`, `GET /api/v1/docs`,
+  `GET /api/v1/version`, `GET /api/v1/health`. Bearer-token middleware on every route except `/health`
   when `auth.token_env` is configured, 401 otherwise (SRS-IF-006); without a
   token, auth is off with a startup warning. In-memory job store; accepted jobs
   enter one FIFO queue under the store lock and a single dispatcher starts them
@@ -144,6 +145,10 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   one job at a time (`Semaphore::new(1)`); blocking work runs on
   `spawn_blocking`. A job's working directory is removed when it finishes, and
   only the newest `max_finished_jobs` finished jobs are kept (default 1000).
+  A refused submission answers an `ErrorResponse`: an unreadable or oversized
+  body is 400 `VALIDATION_ERROR` or 413 `PAYLOAD_TOO_LARGE`, `timeout_secs: 0`
+  and an out-of-range `repetitions` are 400, and an instrumentation the backend
+  cannot provide is 400 (SRS-FUNC-005, SRS-REL-003).
 - **Config** (`config.rs`): `backend:` discriminant + `docker:` section (tools +
   optional build step), `binary`, `workspace`, `hardware`, `runner_hardware`,
   optional `docs`. All paths resolved to absolute at load.
@@ -155,15 +160,23 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   `time.avg_ms` is the binary's own elapsed time, the Docker overhead goes to
   `harness.docker_overhead_ms`; arguments and stdin target are shell-quoted),
   `repetition` (the binary runs `warmup_repetitions` times unmeasured, then
-  `repetitions` times, all within the job timeout; mean, p50/p95/p99 latency,
+  `repetitions` times; the runs are bounded by the job timeout, the measurement
+  tools are not; mean, p50/p95/p99 latency,
   throughput in throughput mode, highest peak RSS),
   `output_capture` (stdout of the first measured run as the job output, with
   checksum and `result_consistent` = every run wrote the same output),
-  `valgrind`, `coverage`, `static_analysis` (cppcheck), `sonarqube`,
-  `binary_size` — each run in its configured Docker image; unconfigured tools are
-  skipped and their metrics reported `null`. A tool that did not complete
+  `valgrind` (runs only for `instrumentation: valgrind`), `asan` (reads the
+  reports of an `instrumentation: asan` job), `gprof` (`instrumentation: gprof`),
+  `coverage` (`instrumentation: coverage`, build mode only), `static_analysis`
+  (cppcheck), `sonarqube`,
+  `binary_size` — each run in its configured Docker image; a tool that is not
+  configured, or not selected by the job's instrumentation, leaves its metrics
+  `null`. A tool that did not complete
   (non-zero exit, no finished valgrind run, no source for cppcheck) also
-  reports `null`, never `0`. `cpu.avg_normalized_pct` is GNU time's figure
+  reports `null`, never `0`. Static analysis and SonarQube depend only on the
+  binary, so their result is cached per analysed file (`tools::analysis_cache`,
+  keyed on the SHA-256 of its content) and reused in every later job.
+  `cpu.avg_normalized_pct` is GNU time's figure
   divided by the configured `hardware.cores` (the count the Runner reports),
   else the CPU count of the Docker host that measured, else the Runner's own,
   so 100 means every CPU was busy. The cppcheck source count matches its file
@@ -200,7 +213,7 @@ is *not* yet aligned with them:
 check (C-1 to C-5) are fixed in #48.
 
 **SQT-SW-1 requirements without a test yet** (the fulfilment matrix lists them on
-every push): FUNC-011, FUNC-012, FUNC-013, FUNC-014, FUNC-021, FUNC-022,
+in every CI run): FUNC-011, FUNC-012, FUNC-013, FUNC-014, FUNC-021, FUNC-022,
 FUNC-023, RES-003, HF-002. Among them:
 - API-profile qualification (SRS-FUNC-021 to SRS-FUNC-023): declared API profile,
   generic workload set, coverage report; target design in `ARCHITECTURE.md` §4.7.

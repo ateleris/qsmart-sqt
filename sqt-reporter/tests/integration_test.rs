@@ -543,8 +543,8 @@ async fn run_writes_report_and_evidence_into_its_own_directory() {
 }
 
 const BASELINE_SDOC: &str = "[DOCUMENT]\nTITLE: ML-L SRS\n\n[REQUIREMENT]\nUID: REQ-DISC-001\n\
-TITLE: Exit code\nVERIFICATION: Test\n\n[REQUIREMENT]\nUID: REQ-DISC-002\nTITLE: ECSS process\n\
-VERIFICATION: Inspection, Review\n";
+TITLE: Exit code\nVERIFICATION_METHOD: Test\n\n[REQUIREMENT]\nUID: REQ-DISC-002\nTITLE: ECSS process\n\
+VERIFICATION_METHOD: Inspection, Review\n";
 
 /// Verifies: SRS-FUNC-018, SRS-FUNC-008
 #[tokio::test]
@@ -619,8 +619,8 @@ async fn discovered_documents_and_attachments_are_preserved_verbatim() {
 
 /// A deleted, testable requirement next to a live one, as SRS-IF-004 has it.
 const BASELINE_SDOC_WITH_DELETED: &str = "[DOCUMENT]\nTITLE: SRS\n\n[REQUIREMENT]\n\
-UID: REQ-DISC-LIVE\nTITLE: Exit code\nVERIFICATION: Test\n\n[REQUIREMENT]\n\
-UID: REQ-DISC-DELETED\nTITLE: Withdrawn\nSTATUS: Deleted\nVERIFICATION: Test\n";
+UID: REQ-DISC-LIVE\nTITLE: Exit code\nVERIFICATION_METHOD: Test\n\n[REQUIREMENT]\n\
+UID: REQ-DISC-DELETED\nTITLE: Withdrawn\nSTATUS: Deleted\nVERIFICATION_METHOD: Test\n";
 
 /// Verifies: SRS-FUNC-018, SRS-OPS-001
 #[tokio::test]

@@ -42,7 +42,7 @@ docker:
     #   image: sqt-valgrind:latest
     # coverage:                      # optional; with build:, enables instrumentation: coverage
     #   image: sqt-coverage:latest
-    # sonarqube:                     # optional; enables sonar.* metrics
+    # sonarqube:                     # optional; enables static.critical_issues / static.major_issues
     #   url: http://sonarqube.local:9000
     #   token_env: SONAR_TOKEN       # default: SONAR_TOKEN
     # static_analysis:               # optional; enables static.warnings metric

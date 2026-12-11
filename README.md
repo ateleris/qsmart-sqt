@@ -68,8 +68,8 @@ cargo run -p sqt-reporter -- preflight -c examples/sqt-reporter.example.yaml
 cargo run -p sqt-reporter -- run -c examples/sqt-reporter.example.yaml -o report.json
 ```
 
-The reporter's exit code gates CI: `0` all-pass, `1` any failed or
-infrastructure-errored spec, `2` interrupted.
+The reporter's exit code gates CI: `0` all-pass, `1` any failed,
+infrastructure-errored or not-supported spec, `2` interrupted.
 
 ## Documentation
 

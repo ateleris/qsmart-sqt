@@ -178,7 +178,7 @@ The overall qualification process follows a three-tier swimlane model:
 ║  │ • GET /api/v1/   │  │ • Submit test jobs   │  │ • System Test Report   │ ║
 ║  │   docs           │  │   via POST           │  │ • QDP                  │ ║
 ║  │ • Partition by   │  │ • Poll until done    │  │ • JSON report + PDF    │ ║
-║  │   VERIFICATION   │  │ • Evaluate metric    │  │ • Traceability matrix  │ ║
+║  │   verification   │  │ • Evaluate metric    │  │ • Traceability matrix  │ ║
 ║  │   (FUNC-018)     │  │   constraints        │  │                        │ ║
 ║  │ • Halt if a Test │  │ • Collect evidence   │  │                        │ ║
 ║  │   req has no spec│  └──────────────────────┘  └────────────────────────┘ ║
@@ -371,6 +371,8 @@ runner:
                                      # value is redacted from all output (SRS-OPS-005).
                                      # If set, the var must be present and non-empty
                                      # at startup or the Reporter exits non-zero (SRS-IF-006).
+  # ca_cert: "./certs/runner-ca.pem" # optional: PEM CA certificate of an https://
+                                     # Runner whose certificate comes from a private CA
 
   # Operational tuning (defaults shown):
   max_concurrent_jobs: 8             # in-flight submission bound (SRS-PERF-002);
@@ -416,6 +418,15 @@ backend: docker                       # execution backend (default: docker)
 # When absent, auth is disabled and the runner logs a warning.
 auth:
   token_env: SQT_RUNNER_TOKEN         # env var holding the expected token
+
+# TLS (SRS-IF-010). Optional: when present the Runner serves HTTPS only, with
+# this certificate chain and private key (PEM; relative paths resolved against
+# the working directory), both checked at startup. When absent it serves plain
+# HTTP, which is allowed only on a loopback bind; a non-loopback plain bind is
+# refused at startup.
+# tls:
+#   cert: /etc/sqt-runner/cert.pem
+#   key: /etc/sqt-runner/key.pem
 
 # Binary under test (pre-built, or compiled per job when [docker.build] is present)
 binary:
@@ -494,7 +505,9 @@ Both components validate on startup, before doing any real work.
 before the API client is constructed or any network call is made (SRS-FUNC-002).
 It rejects an empty `project.name`/`project.version`, a `runner.url` whose scheme
 is not `http`/`https` (case-insensitive), a plain-HTTP `runner.url` to a host
-other than the local host, whether or not a token is configured (SRS-IF-010), and
+other than the local host, whether or not a token is configured (SRS-IF-010), an
+optional `runner.ca_cert` that is not a parseable PEM X.509 certificate or that
+is set with a plain-`http://` URL, and
 an empty `test_specs.files`; when
 `runner.token_env` is set, the named environment variable must be present and
 non-empty (SRS-IF-006). Relative `test_specs.files` and `report.output_dir` paths
@@ -631,12 +644,12 @@ pub struct RequirementSet {
 `Deleted` (case-insensitive, surrounding whitespace ignored) is withdrawn: it is
 dropped before the partition, so it needs no test specification and stays out of
 the traceability matrix - a deleted, testable requirement can never be
-UNCOVERED. The raw document is still preserved as evidence. Only single-line
-`UID`, `TITLE`, `STATUS` and `VERIFICATION` fields are read: multi-line fields
-(`STATEMENT: >>>`), relations, and grammars that name the verification field
-differently are not interpreted. The raw `.sdoc` text and the attachments are not
-yet persisted as evidence (ADD C-ORC-07 requires them verbatim; F-M11 in
-`REVIEW_FINDINGS.md`).
+UNCOVERED. Only single-line
+`UID`, `TITLE`, `STATUS` and the verification method are read: the field is
+`VERIFICATION_METHOD` (the project's grammar), falling back to the older
+`VERIFICATION` when a block uses it. Multi-line fields (`STATEMENT: >>>`) and
+relations are not interpreted. The raw `.sdoc` text and the attachments are
+preserved verbatim as evidence (§5.10).
 
 ### 4.3 Requirements-to-Tests Mapping
 
@@ -873,7 +886,7 @@ An `.sdoc` file may contain:
 UID: REQ-ML-L-NFR-001
 TITLE: ECSS compliance
 STATEMENT: The ML-L shall be developed according to ECSS-E-ST-40C.
-VERIFICATION: Inspection, Review
+VERIFICATION_METHOD: Inspection, Review
 ```
 
 There is no automated test that can check "was this standard followed?". The
@@ -887,7 +900,7 @@ The server exposes its StrictDoc requirements documents through
 `GET /api/v1/docs`. SQT Reporter fetches these once at session start and applies
 the following rule:
 
-| Requirement `VERIFICATION` field | SQT treatment |
+| Requirement `VERIFICATION_METHOD` field | SQT treatment |
 |---|---|
 | Includes `Test` | Must be covered by a `.sqt.yaml` spec; evaluated normally |
 | Does **not** include `Test` | Marked **compliant** on the server's authority |
@@ -899,7 +912,7 @@ analysis-only - are recorded in the report with:
 
 - `status: compliant`
 - `evidence_source: server_declaration` (as opposed to `sqt_test`)
-- The requirement's UID, title, and statement from the parsed `.sdoc`
+- The requirement's UID and title from the parsed `.sdoc`
 - The list of declared verification methods
 
 #### 4.6.3 Qualification Report Impact
@@ -1132,6 +1145,12 @@ Runner runs `gprof -b -p` on the last one in the build image. gprof profiles
 only code compiled with `-pg`, i.e. `build.source`, not the pre-built engine
 library it links.
 
+For `asan` and `gprof` the response also carries `asan_findings` (the distinct
+errors, with type, access and location) and `profile` (the flat profile). Neither
+is a metric, so the Reporter has no constraint on them: a spec constrains
+`memory.asan_errors` (the count), and the findings and the profile are kept only
+in the run's raw Runner-response evidence.
+
 ### 5.5 API Endpoints
 
 Three endpoints for qualification work, plus a version/health endpoint called once
@@ -1154,7 +1173,8 @@ Called before any job submission to verify API contract compatibility (SRS-IF-00
     "gcc": "12.3.0",
     "valgrind": "3.21.0",
     "lcov": "1.16"
-  }
+  },
+  "max_concurrent_jobs": 1
 }
 ```
 
@@ -1454,8 +1474,7 @@ cpu.avg_normalized_pct = (average CPU used across all cores) / (core_count * 100
 {
   "error": {
     "code": "VALIDATION_ERROR",
-    "message": "unknown workload type: 'depth_estimation'",
-    "details": { "field": "use_case" },
+    "message": "timeout_secs must be at least 1, got 0",
     "timestamp": "2026-03-06T10:00:00Z"
   }
 }
@@ -1464,11 +1483,14 @@ cpu.avg_normalized_pct = (average CPU used across all cores) / (core_count * 100
 **Error Codes**:
 - `VALIDATION_ERROR`: Invalid request parameters (e.g., unknown workload type)
 - `NOT_FOUND`: Job not found
-- `TIMEOUT`: Operation exceeded timeout
+- `TIMEOUT`: Reserved; no route returns it (a job that outlasts its timeout ends `timed_out` with `error.code` `TIMEOUT`, not an `ErrorResponse`)
 - `UNAUTHORIZED`: Missing or invalid Bearer token
+- `PAYLOAD_TOO_LARGE`: The request body exceeds the Runner's size limit (413); the reference Runner's limit is 2 MiB
 - `INTERNAL_ERROR`: Internal server error
 
 `details` is an optional object with free-form keys (contract 2.0; a string before).
+The reference Runner fills it for a failed tool's `JobError` (`details.tool`) only;
+the validation errors above carry a message alone.
 
 **SQT Reporter behaviour on error responses (SRS-REL-003):** The Reporter surfaces the
 Runner-supplied `error.code`, `error.message`, and `error.details` in both the terminal
@@ -1541,7 +1563,7 @@ once per qualification session before any jobs are submitted.
    (`discovery.status: empty`) say that no Runner-declared requirements were
    obtained (SRS-FUNC-018).
 2. Parse each `content` string as StrictDoc; extract all `[REQUIREMENT]` blocks.
-3. For each requirement, inspect the `VERIFICATION` field:
+3. For each requirement, inspect the verification method (`VERIFICATION_METHOD`, or the older `VERIFICATION`):
    - Contains `Test` → schedule for normal constraint evaluation (requires a listed spec in config).
    - No `Test` → record as `compliant` with `evidence_source: server_declaration`.
 4. Include all requirements in the report traceability matrix, grouped by verification path.
@@ -1615,7 +1637,7 @@ The SQT Reporter is what the SRS calls the **Orchestrator**.
 3. **Pre-flight Validation Mode (SRS-OPS-007)**
    - `--preflight` flag: validate config, fetch docs, verify reachability and auth
    - Exits without submitting any job; reports outcome in same channels as a full run
-   - The ADD (LLR-017) includes contract-version negotiation; today's pre-flight reads `GET /api/v1/version` but does not check compatibility
+   - The ADD (LLR-017) includes contract-version negotiation; pre-flight now applies the same check as a full run
 
 4. **Requirement Discovery** (ADD C-ORC-04, LLR-018)
    - Fetch the Runner-declared requirements and compliance evidence via `GET /api/v1/docs`
@@ -1812,12 +1834,11 @@ external interfaces for the Orchestrator; there are no others (SRS-RES-002):
 │                                                                  │
 │    Parse Strictdoc from fetched documents.                       │
 │    For each [REQUIREMENT]:                                       │
-│      • VERIFICATION includes Test  → must have listed .sqt.yaml  │
-│      • VERIFICATION is non-Test    → mark compliant by server    │
-│        (Inspection / Review / Analysis)        declaration       │
+│      • VERIFICATION_METHOD has Test → must have a listed spec    │
+│      • else non-Test → compliant by server declaration           │
 │                                                                  │
-│    REQ-ML-L-001  VERIFICATION: Test        → needs spec          │
-│    REQ-ML-L-NFR-001  VERIFICATION: Review  → compliant           │
+│    REQ-ML-L-001       VERIFICATION_METHOD: Test   → needs spec   │
+│    REQ-ML-L-NFR-001   VERIFICATION_METHOD: Review → compliant    │
 └────────────────────────────┬─────────────────────────────────────┘
                              │
                              ▼
@@ -1865,6 +1886,7 @@ external interfaces for the Orchestrator; there are no others (SRS-RES-002):
 │    ← status: "running"                                           │
 │    ← status: "complete"  { metrics: { ... }, output: { ... } }  │
 │    ← status: "timed_out" → FAIL the constraints; continue        │
+│    ← status: "cancelled" → record as CANCELLED; continue         │
 │    ← status: "failed"    → record as INFRA_ERROR; continue       │
 │    (SRS-OPS-006: infrastructure failures do not abort the run)   │
 └────────────────────────────┬─────────────────────────────────────┘
@@ -1915,7 +1937,7 @@ external interfaces for the Orchestrator; there are no others (SRS-RES-002):
 [REQUIREMENT]
 UID: REQ-ML-L-003
 STATEMENT: Inference latency shall be < 100ms for the configured model on the target.
-VERIFICATION: Test
+VERIFICATION_METHOD: Test
 ```
 
 **Test Spec** (`specs/REQ-ML-L-003.sqt.yaml`):
@@ -2198,6 +2220,9 @@ written.
 #### Traceability Matrix (dual-audience)
 - Emitted as both `traceability.json` and `traceability.txt` from one data model
   (SRS-FUNC-010, SRS-DATA-002); produced when the Runner serves a baseline
+- `traceability.json` carries its own `schema_version`, bumped with the report
+  (2.0 in #120); the summary counts a cancelled or not-supported requirement
+  apart
 
 #### Terminal Summary
 - Printed at the end of every run: per-spec PASS / FAIL / NOT_SUPPORTED / CANCELLED / INFRA_ERROR with counts
@@ -2652,7 +2677,7 @@ qsmart-sqt/                       # Cargo workspace root (ADD ids: §2.4)
 
 5. **Strictdoc Parser Implementation** — *decided: own Rust parser*
    - The Reporter parses StrictDoc itself (`sqt-reporter/src/baseline/mod.rs`, §4.2); no Python StrictDoc CLI at run time, which keeps the Reporter a single self-contained executable (SRS-DES-001)
-   - Scope is deliberately small: UID, TITLE, STATUS and VERIFICATION of `[REQUIREMENT]` / `[COMPOSITE_REQUIREMENT]` blocks. STATUS is used to drop `Deleted` requirements; extend the parser only if requirement discovery needs more fields
+   - Scope is deliberately small: UID, TITLE, STATUS and the verification method (`VERIFICATION_METHOD`, or the older `VERIFICATION`) of `[REQUIREMENT]` / `[COMPOSITE_REQUIREMENT]` blocks. STATUS is used to drop `Deleted` requirements; extend the parser only if requirement discovery needs more fields
 
 6. **REST API Authentication** — *decided: bearer token*
    - Bearer token on every contract operation, when the Runner has authentication
@@ -2690,12 +2715,12 @@ The releases are those of SQT-TN-AP ("Release plan and alignment with ML-L"),
 which holds the authoritative scope, the per-release activities and data package,
 and the release log; the Product Owner adjusts the grouping at each release
 planning with ESA and the ML-L role. Each release is a tag on this repository
-(SRS-CDR-001); no tag exists yet.
+(SRS-CDR-001); `v0.1.0` is tagged.
 
 | Release | Tag | Window | SRS requirement groups | Delivery focus | State in this repository |
 |---|---|---|---|---|---|
-| SQT-SW-0 | `v0.1.0` | Sprint 0 to PDR (planned 2026-11-04) | FUNC-001..004, 007..009, 018..020; IF-001..003, 006..008; QUAL-001..003; CDR-001..003; DES-001..005; GEN-001, 002; PORT-001, 002; INST-001 | MVP: Orchestrator core, reference Runner, CI gates, minimal evidence package | Implemented, with the open deltas in `REVIEW_FINDINGS.md` (e.g. default fan-out F-M7, verbatim discovery evidence F-M11, advisory rustfmt gate); not tagged |
-| SQT-SW-1 | `v0.2.0` | PDR to project-level CDR | FUNC-005, 006, 010..015, 021..023; PERF-001..004; REL-001..004; OPS-001..008; HF-001, 002; DATA-001..003; RES-001..003; MAINT-001, 002 | Metric collectors, traceability matrix, verification-activity triggering, operator guidance, performance and reliability; fulfilment matrix becomes authoritative | Partly ahead of plan (concurrency and polling, exit codes, pre-flight, partial-failure handling, schema version, dual-audience traceability exist). Open: API-profile qualification (§4.7), open metric namespace (§10.2, #17), verification-activity invocation (§13.2 item 8), per-run evidence location (F-M4) |
+| SQT-SW-0 | `v0.1.0` | Sprint 0 to PDR (planned 2026-11-04) | FUNC-001..004, 007..009, 018..020; IF-001..003, 006..008; QUAL-001..003; CDR-001..003; DES-001..005; GEN-001, 002; PORT-001, 002; INST-001 | MVP: Orchestrator core, reference Runner, CI gates, minimal evidence package | Implemented, with the open deltas in `REVIEW_FINDINGS.md` (e.g. default fan-out F-M7, verbatim discovery evidence F-M11, advisory rustfmt gate); tagged `v0.1.0` on 2026-11-19 |
+| SQT-SW-1 | `v0.2.0` | PDR to project-level CDR | FUNC-005, 006, 010..015, 021..023; PERF-001..004; REL-001..004; OPS-001..008; HF-001, 002; DATA-001..003; RES-001..003; MAINT-001, 002 | Metric collectors, traceability matrix, verification-activity triggering, operator guidance, performance and reliability; fulfilment matrix becomes authoritative | Partly ahead of plan (concurrency and polling, per-job timeouts PERF-004, cancellation OPS-008, error codes REL-003, metric collectors FUNC-005, exit codes, pre-flight, partial-failure handling, schema version, dual-audience traceability exist). Open: API-profile qualification (§4.7), open metric namespace (§10.2, #17), verification-activity invocation (§13.2 item 8), per-run evidence location (F-M4) |
 | SQT-SW-2 | `v1.0.0` | Project-level CDR to QR | FUNC-016, 017; CDR-004; VAL-001, 002; full non-regression; end-to-end ML-L-QDP generation on GR740 and GR765/NOEL-V emulation | Final release: complete SUM, SRF, SRelD; ISVV-ready artefacts | Accuracy and precision computation exist (`accuracy/`); emulation backend not started (§8.3) |
 | SQT-SW-3 (optional) | `v1.x` | QR to FR | Defect fixes and Task 3 (use case) feedback | Consolidation for the FR data package | — |
 
