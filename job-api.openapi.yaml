@@ -62,9 +62,12 @@ info:
       EI-1). The client verifies the Runner's server certificate, against the
       system trust store or a CA certificate configured for the Runner.
     - **Loopback exception.** Plain HTTP is permitted only to a Runner on the
-      local host (`localhost` or a loopback address). The client does not
-      send the bearer token over plain HTTP to any other host.
-    - **Authentication.** Every contract operation requires the bearer token
+      local host (`localhost` or a loopback address), whether or not a bearer
+      token is configured. The client refuses every other plain-HTTP URL, and a
+      Runner refuses to serve plain HTTP on a bind address other machines can
+      reach.
+    - **Authentication.** When the Runner has authentication configured, every
+      contract operation requires the bearer token
       (`Authorization: Bearer <token>`, SRS-IF-006). The token is opaque. The
       only operation without it is `GET /api/v1/health`, a monitoring
       endpoint that returns no qualification data.
