@@ -36,8 +36,10 @@ pub fn options(workspace: &Path) -> String {
 ///
 /// # Errors
 ///
-/// Returns an error, so the job reports no `memory.asan_errors`, if the
-/// reports cannot be read.
+/// Returns an error if the reports cannot be read. The job was asked for
+/// `memory.asan_errors`, so after a successful run this fails the job with
+/// `TOOL_ERROR`, `details.tool` naming `ASan` (#65); it does not report an
+/// absent figure.
 pub fn collect(image: &str, workspace: &Path, timeout: Duration) -> Result<Vec<AsanFinding>> {
     let spec = DockerRun {
         image: image.to_string(),

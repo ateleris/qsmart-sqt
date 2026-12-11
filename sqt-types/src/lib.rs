@@ -938,23 +938,6 @@ mod tests {
         assert!(serde_json::from_str::<ErrorResponse>(json).is_err());
     }
 
-    /// Verifies: SRS-IF-001
-    #[test]
-    fn error_code_wire_names_match_the_contract() {
-        let all = [
-            ErrorCode::ValidationError,
-            ErrorCode::NotFound,
-            ErrorCode::Timeout,
-            ErrorCode::Unauthorized,
-            ErrorCode::PayloadTooLarge,
-            ErrorCode::InternalError,
-        ];
-        for code in all {
-            assert_eq!(serde_json::to_value(code).unwrap(), code.as_str());
-            assert_eq!(code.to_string(), code.as_str());
-        }
-    }
-
     // ----- Wire-name tests (ARCH §5.2, §5.3, §5.4) --------------------------
     // These pin the exact JSON strings that the SQT Runner API expects.
     // A changed `rename_all` attribute would silently break the contract.

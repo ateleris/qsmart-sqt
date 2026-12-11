@@ -456,8 +456,8 @@ mod tests {
     }
 
     /// The Runner refuses a configuration whose hardware type the contract
-    /// does not allow, instead of sending it to the Orchestrator (N-2, #56).
-    /// Verifies: SRS-IF-007, SRS-INST-001
+    /// does not allow, instead of serving a non-conformant response (N-2, #56).
+    /// Verifies: SRS-IF-001, SRS-INST-001
     #[test]
     fn hardware_type_outside_the_contract_is_refused() {
         let yaml = r"

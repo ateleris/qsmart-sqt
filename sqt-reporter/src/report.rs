@@ -1044,6 +1044,16 @@ mod tests {
         assert!(s.is_gate_failure());
     }
 
+    /// Verifies: SRS-OPS-001, SRS-OPS-006
+    #[test]
+    fn gate_failure_when_all_not_supported_even_with_zero_failed() {
+        // #121: a run where every spec is NOT_SUPPORTED has failed == 0, but
+        // nothing was verified, so it must still fail the CI gate — the same
+        // trap the all-INFRA_ERROR case guards against.
+        let s = Summary { total: 2, passed: 0, failed: 0, not_supported: 2, ..Summary::default() };
+        assert!(s.is_gate_failure());
+    }
+
     /// Verifies: SRS-OPS-001
     #[test]
     fn no_gate_failure_when_all_pass() {
