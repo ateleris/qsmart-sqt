@@ -504,8 +504,13 @@ pub fn render_terminal(report: &Report, run_dir: &Path) -> String {
             let _ =
                 writeln!(out, "    {:<20} {} {}", outcome.metric, outcome_label, outcome.message);
 
-            // For INFRA_ERROR outcomes, surface the error details on the next line.
-            if outcome.outcome_kind == OutcomeKind::InfraError {
+            // Surface what the Runner said beneath an [INFRA] outcome, and
+            // beneath a NOT SUPPORTED one its refusal produced (SRS-REL-003,
+            // #117): the error code, message and structured details.
+            let runner_error = outcome.outcome_kind == OutcomeKind::InfraError
+                || (outcome.outcome_kind == OutcomeKind::NotSupported
+                    && outcome.evidence.contains_key("error_code"));
+            if runner_error {
                 let error_code =
                     outcome.evidence.get("error_code").map_or("UNKNOWN", String::as_str);
                 let error_message =
@@ -922,6 +927,54 @@ mod tests {
         assert_eq!(spec.outcomes[1].operator, "<=");
         assert_eq!(spec.outcomes[1].outcome_kind, OutcomeKind::Fail);
         assert!(spec.outcomes[1].message.contains("does not reduce"));
+    }
+
+    /// Verifies: SRS-REL-003
+    #[test]
+    fn a_not_supported_outcome_keeps_the_runners_code_message_and_details() {
+        // #117: the Runner's refusal of a tooling job must survive into the
+        // persisted report and the terminal summary, exactly as it does for
+        // an INFRA_ERROR.
+        let spec = make_spec("REQ-REL", "/bin/app");
+        let mut evidence = HashMap::new();
+        evidence.insert("outcome".to_string(), "NOT_SUPPORTED".to_string());
+        evidence.insert("error_code".to_string(), "VALIDATION_ERROR".to_string());
+        evidence.insert(
+            "error_message".to_string(),
+            "instrumentation 'asan' is not available".to_string(),
+        );
+        evidence.insert("error_details".to_string(), r#"{"instrumentation":"asan"}"#.to_string());
+        let outcome = ConstraintOutcome {
+            passed: false,
+            actual: f64::NAN,
+            expected: f64::NAN,
+            message: "memory.asan_errors: not supported by this Runner: the Runner refused \
+                      the ASan job: instrumentation 'asan' is not available"
+                .to_string(),
+            evidence,
+        };
+        let result = make_run_result(vec![SpecResult::new(spec, vec![outcome])]);
+        let report = Report::from_run_result(&result, make_provenance());
+
+        assert_eq!(report.results[0].outcome_kind, OutcomeKind::NotSupported);
+        // The persisted report keeps the Runner's error.
+        let json = serde_json::to_string(&report).expect("serialize");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
+        assert_eq!(
+            parsed["results"][0]["outcomes"][0]["evidence"]["error_code"],
+            "VALIDATION_ERROR"
+        );
+        // The terminal summary surfaces it, since #117.
+        let text = render_terminal(&report, Path::new("/out"));
+        assert!(!text.contains("[INFRA]"), "still NOT SUPPORTED, not INFRA: {text}");
+        assert!(
+            text.contains(
+                "error_code=VALIDATION_ERROR \
+                           error_message=instrumentation 'asan' is not available"
+            ),
+            "{text}"
+        );
+        assert!(text.contains(r#"error_details={"instrumentation":"asan"}"#), "{text}");
     }
 
     /// Verifies: SRS-OPS-001

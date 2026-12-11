@@ -1444,7 +1444,8 @@ cpu.avg_normalized_pct = (average CPU used across all cores) / (core_count * 100
 **SQT Reporter behaviour on error responses (SRS-REL-003):** The Reporter surfaces the
 Runner-supplied `error.code`, `error.message`, and `error.details` in both the terminal
 summary and the persisted run evidence (`error_code`, `error_message`, `error_details` of
-the INFRA_ERROR outcome), for an `ErrorResponse` and for a failed job's `JobError` alike;
+the INFRA_ERROR outcome, and — since #117 — of a NOT_SUPPORTED outcome the Runner's
+refusal produced), for an `ErrorResponse` and for a failed job's `JobError` alike;
 `TRANSPORT_ERROR` marks a request the Runner never answered. The three operationally distinct error classes —
 endpoint unreachable (connection error), authentication failure (`UNAUTHORIZED`), and
 request validation failure (`VALIDATION_ERROR`) — shall be distinguishable to the operator
@@ -2211,7 +2212,8 @@ fails its constraints.
 A Runner that cannot provide an instrumentation (no Valgrind image, no build
 mode, no coverage image) refuses the job at submission with 400
 `VALIDATION_ERROR`. The constraints and requested rows that needed it are then
-`NOT_SUPPORTED`: the evidence was not produced, but nothing broke. A spec is
+`NOT_SUPPORTED`: the evidence was not produced, but nothing broke, and the outcome keeps
+the Runner's `error_code`, `error_message` and `error_details` (#117). A spec is
 FAIL if any outcome failed, else NOT_SUPPORTED if any was not supported, else
 PASS; a requirement ranks FAIL > INFRA_ERROR > NOT_SUPPORTED > PASS. A
 NOT_SUPPORTED spec fails the gate (exit 1) — qualification evidence is missing —

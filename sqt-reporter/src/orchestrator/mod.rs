@@ -413,6 +413,31 @@ fn job_error_text(response: &sqt_types::JobStatusResponse) -> String {
     response.error.as_ref().map_or_else(|| "no details".to_string(), ToString::to_string)
 }
 
+/// A `NOT_SUPPORTED` outcome for a tooling job the Runner refused at
+/// submission (#103), built from its whole `ErrorResponse` (SRS-REL-003,
+/// #117): the message names the tool and the Runner's own message, and the
+/// evidence keeps its `error_code`, `error_message` and `error_details`, as
+/// every other Runner failure does through [`Failure::evidence`].
+fn not_supported_outcome(
+    subject: &str,
+    tool: &str,
+    refusal: &crate::api::client::RunnerError,
+) -> ConstraintOutcome {
+    let mut outcome = ConstraintOutcome::not_supported(
+        subject,
+        &format!("the Runner refused the {tool} job: {}", refusal.message),
+    );
+    outcome.evidence.insert("error_code".to_string(), refusal.code.to_string());
+    outcome.evidence.insert("error_message".to_string(), refusal.message.clone());
+    if let Some(details) = &refusal.details {
+        outcome.evidence.insert(
+            "error_details".to_string(),
+            serde_json::Value::Object(details.clone()).to_string(),
+        );
+    }
+    outcome
+}
+
 /// The outcome of `constraint`, whose metric only the tooling job of
 /// `instrumentation` reports. `job` is `None` when the job never ran.
 fn tooling_outcome(
@@ -435,10 +460,7 @@ fn tooling_outcome(
         Ok(r) => r,
         Err(e) => {
             return match crate::api::client::validation_refusal(e) {
-                Some(reason) => ConstraintOutcome::not_supported(
-                    name,
-                    &format!("the Runner refused the {tool} job: {reason}"),
-                ),
+                Some(refusal) => not_supported_outcome(name, tool, refusal),
                 None => failing_outcome(name, &e.to_string()),
             };
         }
@@ -485,10 +507,7 @@ fn requested_outcome(
     };
     match &job.result {
         Err(e) => match crate::api::client::validation_refusal(e) {
-            Some(reason) => ConstraintOutcome::not_supported(
-                &name,
-                &format!("the Runner refused the {tool} job: {reason}"),
-            ),
+            Some(refusal) => not_supported_outcome(&name, tool, refusal),
             None => failing_outcome(&name, &e.to_string()),
         },
         Ok(r) if r.status == JobStatus::Complete => ConstraintOutcome {
