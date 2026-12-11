@@ -1637,6 +1637,7 @@ The SQT Reporter is what the SRS calls the **Orchestrator**.
    - Remaining specs continue to be evaluated
    - `INFRA_ERROR` outcome is distinct from `PASS` / `FAIL` in reports and exit code
    - `NOT_SUPPORTED` (an instrumentation the Runner refuses) is distinct from `FAIL` and `INFRA_ERROR` in reports; it exits 1
+   - `CANCELLED` (a job cancelled on a second signal) is distinct from `INFRA_ERROR` and is counted in `summary.cancelled` separately; it only occurs in an interrupted run, which exits 2 (#119)
 
 9. **Graceful Shutdown (SRS-OPS-008)**
    - On SIGTERM: stop submitting new jobs, await in-flight polls, persist partial run result;
@@ -1644,8 +1645,8 @@ The SQT Reporter is what the SRS calls the **Orchestrator**.
      an infrastructure error (#118)
    - On a second signal: cancel every job still in flight on the Runner and wait up to 30 s for
      each to be acknowledged (`cancelled`, or its final status if it finished first), so no job
-     is left running there; a cancelled spec is shown as CANCELLED (outcome INFRA_ERROR with
-     error code `CANCELLED`), not as FAIL
+     is left running there; a cancelled spec is shown as CANCELLED (its own outcome kind, counted
+     in `summary.cancelled`), not as FAIL or INFRA_ERROR (#119)
    - Exit code 2 (interrupted) — distinct from 0 (all-pass) and 1 (any-fail/infra-error)
 
 10. **Evidence Collection**
@@ -2134,7 +2135,7 @@ per-format on/off switch. `-o <path>` additionally copies `report.json` elsewher
 
 ```text
 <report.output_dir>/runs/<run_id>/       run_id = UTC timestamp, e.g. 20261022T101530123Z
-    report.json                          run report, schema 1.3 (SRS-FUNC-009)
+    report.json                          run report, schema 2.0 (SRS-FUNC-009)
     report.pdf
     traceability.json, traceability.txt  when the Runner serves a baseline
     qdp.zip                              the whole run directory
@@ -2156,14 +2157,18 @@ written.
 #### JSON Report (Machine-Readable) — the primary artefact
 - **Target audience**: CI/CD, automation, downstream tooling
 - **Contents**: one entry per spec with each constraint outcome and measured value,
-  and the workload type it ran (schema 1.2), counts per specification and per
-  requirement (schema 1.3; a requirement run for several workload types passes
-  only if all passed),
+  and the workload type it ran, counts per specification and per requirement
+  (schema 2.0; a requirement run for several workload types passes only if all
+  passed, and a cancelled or not-supported one is counted apart),
   plus run metadata: `schema_version` (SRS-DATA-001), provenance (SQT version,
-  Runner version/target/OS/toolchain, sanitised config — SRS-DATA-003), and the
-  `interrupted` flag (SRS-OPS-008)
+  Runner version/target/OS/toolchain, the effective/configured/Runner-declared
+  concurrency bound — SRS-DATA-003), and the `interrupted` flag (SRS-OPS-008)
 - **Requirement**: SRS-FUNC-009 mandates a single machine-readable report be
   produced for every run
+- **Version**: schema 2.0 is the major bump the 1.x additive rule forced
+  (SRS-DATA-001, #120): the `CANCELLED` outcome and its counts (#119), and the
+  three concurrency-bound fields (#126), all break a consumer with a closed
+  enum or a fixed summary shape
 
 #### PDF Report (ECSS-oriented summary)
 - **Target audience**: ESA, customers, certification
@@ -2178,7 +2183,7 @@ written.
   (SRS-FUNC-010, SRS-DATA-002); produced when the Runner serves a baseline
 
 #### Terminal Summary
-- Printed at the end of every run: per-spec PASS / FAIL / NOT_SUPPORTED / INFRA_ERROR with counts
+- Printed at the end of every run: per-spec PASS / FAIL / NOT_SUPPORTED / CANCELLED / INFRA_ERROR with counts
   and evidence location (SRS-OPS-003)
 
 #### QDP (Quality Data Package)
@@ -2233,11 +2238,13 @@ mode, no coverage image) refuses the job at submission with 400
 `VALIDATION_ERROR`. The constraints and requested rows that needed it are then
 `NOT_SUPPORTED`: the evidence was not produced, but nothing broke, and the outcome keeps
 the Runner's `error_code`, `error_message` and `error_details` (#117). A spec is
-FAIL if any outcome failed, else NOT_SUPPORTED if any was not supported, else
-PASS; a requirement ranks FAIL > INFRA_ERROR > NOT_SUPPORTED > PASS. A
+FAIL if any outcome failed, else CANCELLED if any job was cancelled on the
+Runner (#119), else NOT_SUPPORTED if any was not supported, else
+PASS; a requirement ranks FAIL > INFRA_ERROR > NOT_SUPPORTED > CANCELLED > PASS, so a gate failure found before the run was stopped stays visible. A
 NOT_SUPPORTED spec fails the gate (exit 1) — qualification evidence is missing —
 but is reported apart from a failure, so the operator knows to configure the
-Runner rather than fix the library.
+Runner rather than fix the library. A CANCELLED spec is counted apart too and
+does not fail the gate: it only occurs in an interrupted run, which exits 2.
 
 The report table shows one row per requirement, citing its evidence source:
 
@@ -2258,7 +2265,7 @@ it (§9.1, §9.4).
 
 ```
 Validation Report - Klepsydra AI ML-L v1.0.0
-schema_version: 1.0
+schema_version: 2.0
 ═══════════════════════════════════════════════════════════════
 
 Provenance (SRS-DATA-003):
