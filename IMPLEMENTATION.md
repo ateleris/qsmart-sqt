@@ -75,7 +75,10 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   wrapped in a `Redacted`
   newtype (SRS-OPS-005). A job the Runner reports `failed` is returned to the
   caller and recorded as `RUNNER_JOB_FAILED` with the Runner's error text
-  (SRS-IF-003, SRS-REL-003). Redirects are not followed: the client contacts
+  (SRS-IF-003, SRS-REL-003). A job that stays non-terminal past its bound (its
+  queue wait, or the safety bound for a running job) is returned as a
+  `JobWaitExpired`, so the orchestrator can cancel it on the Runner (#115).
+  Redirects are not followed: the client contacts
   only the configured Runner URL (SRS-RES-002). At the most verbose log level
   every request and response payload is logged, with the token redacted
   (SRS-OPS-002). Every Runner response is recorded as raw bytes for the
@@ -88,7 +91,11 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   including a failed submit, that does not abort the run (SRS-OPS-006); after a
   successful primary job, one tooling job per instrumentation a spec needs
   (valgrind, asan, gprof, coverage), and NOT_SUPPORTED for one the Runner
-  refuses at submission (400 VALIDATION_ERROR); on a first SIGTERM/Ctrl-C it stops
+  refuses at submission (400 VALIDATION_ERROR); a job that runs past the
+  Reporter's safety bound (`runner.job_safety_timeout_secs`, default 4 h) or waits past
+  `runner.queue_timeout_secs` is cancelled on the Runner and recorded as an
+  infrastructure error, since the Runner's own timeouts end a job first (#115);
+  on a first SIGTERM/Ctrl-C it stops
   submitting and awaits the jobs already running, which are evaluated, and a job it
   skipped (primary or tooling) is reported BLOCKED, not as an infrastructure error (#118);
   a second signal stops waiting; the partial run is persisted and the exit status is 2

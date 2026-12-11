@@ -179,6 +179,32 @@ fn skipped_job(tool: &'static str) -> anyhow::Error {
     anyhow::Error::new(JobSkipped(tool))
 }
 
+/// Error code of a job the Orchestrator cancelled because it did not finish
+/// within `runner.job_safety_timeout_secs` (#115).
+const SAFETY_TIMEOUT: &str = "SAFETY_TIMEOUT";
+
+/// Error code of a job the Orchestrator cancelled while it stayed queued past
+/// `runner.queue_timeout_secs` (#115).
+const QUEUE_TIMEOUT: &str = "QUEUE_TIMEOUT";
+
+/// A job the Orchestrator gave up waiting for and cancelled on the Runner
+/// because it stayed non-terminal past its bound (#115, SRS-OPS-008):
+/// reported as an infrastructure error, with `code` naming the bound
+/// ([`SAFETY_TIMEOUT`] or [`QUEUE_TIMEOUT`]).
+#[derive(Debug)]
+struct AbandonedJob {
+    code: &'static str,
+    message: String,
+}
+
+impl std::fmt::Display for AbandonedJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AbandonedJob {}
+
 /// Why a job broke, as the Runner identified it (SRS-REL-003): its error
 /// code, message and structured details, shown in the terminal summary and
 /// persisted in the report.
@@ -204,6 +230,13 @@ impl Failure {
             return Self {
                 code: RUN_ABORTED.to_string(),
                 message: skip.to_string(),
+                details: None,
+            };
+        }
+        if let Some(abandoned) = error.chain().find_map(|e| e.downcast_ref::<AbandonedJob>()) {
+            return Self {
+                code: abandoned.code.to_string(),
+                message: abandoned.message.clone(),
                 details: None,
             };
         }
@@ -379,7 +412,6 @@ fn primary_succeeded(result: &Result<sqt_types::JobStatusResponse>) -> bool {
 async fn run_tooling_job(
     client: &ApiClient,
     request: &JobRequest,
-    timeout_secs: u64,
     shutdown: &CancellationToken,
     abort: &CancellationToken,
 ) -> ToolingJob {
@@ -393,8 +425,7 @@ async fn run_tooling_job(
         Err(e) => return ToolingJob { instrumentation, job_id: None, result: Err(e) },
     };
     tracing::info!(use_case = ?request.use_case, job_id = %job_id, "submitted {tool} job");
-    let poll_timeout = Duration::from_secs(timeout_secs + 60);
-    let result = wait_or_cancel(client, &job_id, poll_timeout, abort).await;
+    let result = wait_or_cancel(client, &job_id, abort).await;
     ToolingJob { instrumentation, job_id: Some(job_id), result }
 }
 
@@ -406,20 +437,60 @@ const CANCEL_WAIT: Duration = Duration::from_secs(30);
 /// (`abort`) stops the waiting and cancels the job on the Runner instead, so
 /// that no job is left running there (SRS-OPS-008, #63); the job's response
 /// is then its `cancelled` status, or its final one if it finished first.
+///
+/// A job that stays non-terminal past its bound — its queue wait, or the
+/// Reporter's safety bound for a running job ([`ApiClient::job_safety_timeout`])
+/// — is cancelled on the Runner too, so none is left behind (#115,
+/// SRS-OPS-008): the job is no longer awaited, and one still queued or running
+/// there would go on without a result.
 async fn wait_or_cancel(
     client: &ApiClient,
     job_id: &str,
-    poll_timeout: Duration,
     abort: &CancellationToken,
 ) -> Result<sqt_types::JobStatusResponse> {
     tokio::select! {
-        res = client.wait_for_job(job_id, poll_timeout) => res,
+        res = client.wait_for_job(job_id, client.job_safety_timeout()) => match res {
+            Ok(resp) => Ok(resp),
+            Err(e) => Err(cancel_expired(client, job_id, &e).await),
+        },
         () = abort.cancelled() => {
             tracing::warn!(job_id, "second shutdown signal: cancelling the job on the Runner");
             client.cancel_and_settle(job_id, CANCEL_WAIT).await.with_context(|| {
                 format!("second shutdown signal received; cancelling job {job_id} failed")
             })
         }
+    }
+}
+
+/// Cancel job `job_id` on the Runner after [`ApiClient::wait_for_job`] gave it
+/// up, and return the error to record (#115, SRS-OPS-008). A transport error
+/// is returned as it is: the Runner never answered a poll, so nothing could
+/// acknowledge a cancellation either. A job that stayed non-terminal past its
+/// bound is cancelled and settled here instead of being left to run.
+async fn cancel_expired(client: &ApiClient, job_id: &str, error: &anyhow::Error) -> anyhow::Error {
+    let Some(expired) = crate::api::client::job_wait_expired(error) else {
+        return anyhow::anyhow!("{error:#}");
+    };
+    let code = match expired.phase {
+        crate::api::client::WaitPhase::Queue => QUEUE_TIMEOUT,
+        crate::api::client::WaitPhase::Run => SAFETY_TIMEOUT,
+    };
+    let reason = expired.to_string();
+    match client.cancel_and_settle(job_id, CANCEL_WAIT).await {
+        Ok(settled) => {
+            tracing::warn!(job_id, "{reason}; cancelled the job on the Runner");
+            anyhow::Error::new(AbandonedJob {
+                code,
+                message: format!(
+                    "{reason}; cancelled it on the Runner (it reports {:?})",
+                    settled.status
+                ),
+            })
+        }
+        Err(cancel_error) => anyhow::Error::new(AbandonedJob {
+            code,
+            message: format!("{reason}; cancelling it on the Runner failed: {cancel_error:#}"),
+        }),
     }
 }
 
@@ -671,9 +742,10 @@ pub fn blocked_run(
 /// so at most `max_concurrent_jobs` are in flight at once (SRS-PERF-001/002).
 ///
 /// On a termination signal (SRS-OPS-008) `shutdown` stops further submissions,
-/// while jobs already submitted are still polled to completion, each bounded
-/// by its job timeout (SRS-PERF-004). `abort` (a second signal) also stops the
-/// polling at once.
+/// while jobs already submitted are still polled to completion, bounded by the
+/// Reporter's safety bound rather than by the job's own timeout, which bounds
+/// only the binary's runs (SRS-PERF-004, #115). `abort` (a second signal) also
+/// stops the polling at once.
 ///
 /// A group's tooling jobs run one after the other after its primary job,
 /// under the same permit, and only if the primary job succeeded (#90, #103):
@@ -725,15 +797,11 @@ async fn submit_and_poll_all(
             };
             tracing::info!(use_case = ?key.0, input = ?key.1, job_id = %job_id, "submitted job");
 
-            let poll_timeout = Duration::from_secs(timeout_secs + 60);
-            let result = wait_or_cancel(client, &job_id, poll_timeout, abort).await;
+            let result = wait_or_cancel(client, &job_id, abort).await;
             let mut tooling = Vec::new();
             if primary_succeeded(&result) {
                 for tooling_request in tooling_requests {
-                    tooling.push(
-                        run_tooling_job(client, tooling_request, timeout_secs, shutdown, abort)
-                            .await,
-                    );
+                    tooling.push(run_tooling_job(client, tooling_request, shutdown, abort).await);
                 }
             }
             JobOutcome { key: key.clone(), job_id: Some(job_id), timeout_secs, result, tooling }
@@ -1591,6 +1659,7 @@ mod tests {
                 poll_interval_max_secs: 1,
                 request_timeout_secs: 30,
                 queue_timeout_secs: 3600,
+                ..crate::api::client::ClientOptions::default()
             },
         )
         .expect("client builds");

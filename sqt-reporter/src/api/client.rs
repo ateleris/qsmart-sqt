@@ -82,6 +82,12 @@ pub struct ClientOptions {
     pub request_timeout_secs: u64,
     /// Upper bound on a job's wait in the Runner's queue (#68).
     pub queue_timeout_secs: u64,
+    /// Upper bound on the Reporter's own wait for a job that has started
+    /// (#115): a safety net for a Runner that stops progressing, not a run
+    /// bound. The Runner bounds every phase itself and ends an overlong job
+    /// `timed_out`; when this is reached, the Reporter cancels the job on the
+    /// Runner (`runner.job_safety_timeout_secs`).
+    pub job_safety_timeout_secs: u64,
 }
 
 impl Default for ClientOptions {
@@ -93,6 +99,7 @@ impl Default for ClientOptions {
             poll_interval_max_secs: 30,
             request_timeout_secs: 30,
             queue_timeout_secs: 3600,
+            job_safety_timeout_secs: 14_400,
         }
     }
 }
@@ -106,6 +113,7 @@ impl From<&crate::config::RunnerConfig> for ClientOptions {
             poll_interval_max_secs: r.poll_interval_max_secs,
             request_timeout_secs: r.request_timeout_secs,
             queue_timeout_secs: r.queue_timeout_secs,
+            job_safety_timeout_secs: r.job_safety_timeout_secs,
         }
     }
 }
@@ -310,6 +318,12 @@ impl ApiClient {
         std::mem::take(
             &mut *self.recorded.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    /// The Reporter's own safety bound for a job that has started
+    /// (`runner.job_safety_timeout_secs`, #115).
+    pub fn job_safety_timeout(&self) -> Duration {
+        Duration::from_secs(self.options.job_safety_timeout_secs)
     }
 
     fn record(
@@ -652,7 +666,9 @@ impl ApiClient {
     /// # Errors
     ///
     /// Returns an error if a poll request fails, or the job stays queued
-    /// longer than `queue_timeout_secs` or runs longer than `timeout`.
+    /// longer than `queue_timeout_secs` or runs longer than `timeout`. The
+    /// latter two are a [`JobWaitExpired`], so the caller can cancel the job
+    /// on the Runner instead of leaving it behind (#115, SRS-OPS-008).
     pub async fn wait_for_job(&self, job_id: &str, timeout: Duration) -> Result<JobStatusResponse> {
         // Clamp to a sane floor so a misconfigured 0 can't busy-loop.
         let max_delay = Duration::from_secs(self.options.poll_interval_max_secs.max(1));
@@ -673,13 +689,22 @@ impl ApiClient {
             let now = Instant::now();
             if resp.status == JobStatus::Accepted {
                 if now >= queue_deadline {
-                    bail!("job {job_id} still queued on the Runner after {queue_timeout:.1?}");
+                    return Err(JobWaitExpired {
+                        job_id: job_id.to_owned(),
+                        phase: WaitPhase::Queue,
+                        bound: queue_timeout,
+                        last_status: resp.status,
+                    }
+                    .into());
                 }
             } else if now >= *run_deadline.get_or_insert(now + timeout) {
-                bail!(
-                    "job {job_id} did not finish within {timeout:.1?} of starting — last status: {:?}",
-                    resp.status
-                );
+                return Err(JobWaitExpired {
+                    job_id: job_id.to_owned(),
+                    phase: WaitPhase::Run,
+                    bound: timeout,
+                    last_status: resp.status,
+                }
+                .into());
             }
 
             tokio::time::sleep(delay).await;
@@ -691,6 +716,57 @@ impl ApiClient {
 /// How often [`ApiClient::cancel_and_settle`] asks whether a cancelled job
 /// has stopped. A cancelled job stops within moments, so no backoff.
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Which bound [`JobWaitExpired`] reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitPhase {
+    /// The job never started: it stayed `accepted` past `queue_timeout_secs`.
+    Queue,
+    /// The job started but did not become terminal within the caller's bound.
+    Run,
+}
+
+/// A job the Reporter stopped waiting for because it did not reach a terminal
+/// status within its bound: it stayed queued past `queue_timeout_secs`, or it
+/// ran past the bound passed to [`ApiClient::wait_for_job`].
+///
+/// The caller is expected to cancel the job on the Runner
+/// ([`ApiClient::cancel_and_settle`]) rather than leave it behind (#115,
+/// SRS-OPS-008).
+#[derive(Debug)]
+pub struct JobWaitExpired {
+    /// The job.
+    pub job_id: String,
+    /// Which bound was reached.
+    pub phase: WaitPhase,
+    /// The bound reached.
+    pub bound: Duration,
+    /// The job's last observed status.
+    pub last_status: JobStatus,
+}
+
+impl std::fmt::Display for JobWaitExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.phase {
+            WaitPhase::Queue => {
+                write!(f, "job {} still queued on the Runner after {:.1?}", self.job_id, self.bound)
+            }
+            WaitPhase::Run => write!(
+                f,
+                "job {} did not finish within {:.1?} of starting — last status: {:?}",
+                self.job_id, self.bound, self.last_status
+            ),
+        }
+    }
+}
+
+impl std::error::Error for JobWaitExpired {}
+
+/// The [`JobWaitExpired`] of an error, if it is one: the job the Reporter gave
+/// up on and must cancel on the Runner (#115).
+pub fn job_wait_expired(error: &anyhow::Error) -> Option<&JobWaitExpired> {
+    error.chain().find_map(|e| e.downcast_ref::<JobWaitExpired>())
+}
 
 /// An error response of the Runner in the contract's `ErrorResponse` form.
 #[derive(Debug)]
@@ -937,6 +1013,7 @@ mod tests {
             poll_interval_max_secs: 45,
             request_timeout_secs: 7,
             queue_timeout_secs: 3600,
+            job_safety_timeout_secs: 7200,
         };
         let client = ApiClient::new("http://localhost:9999", Some("tok"), options)
             .expect("client should build");
@@ -946,6 +1023,8 @@ mod tests {
         assert_eq!(client.options.poll_interval_initial_secs, 3);
         assert_eq!(client.options.poll_interval_max_secs, 45);
         assert_eq!(client.options.request_timeout_secs, 7);
+        // #115: the safety bound for a running job comes from config too.
+        assert_eq!(client.job_safety_timeout(), Duration::from_hours(2));
     }
 
     // -----------------------------------------------------------------------
