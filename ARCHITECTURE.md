@@ -82,7 +82,7 @@ The SQT Reporter is a CLI application that **orchestrates the full qualification
 
 - **Fetches the Runner-declared requirements** and their compliance evidence (ECSS documentation baseline, static test results) from the SQT Runner
 - **Partitions them by verification method** before any job is submitted: non-Test requirements are recorded as compliant by Runner declaration, Test requirements must be covered by a registered specification (SRS-FUNC-018)
-- **Submits all test jobs concurrently** to the SQT Runner via REST API (receives job IDs immediately; a configurable concurrency bound limits in-flight submissions) and polls all outstanding jobs concurrently until completion
+- **Submits all test jobs concurrently** to the SQT Runner via REST API (receives job IDs immediately; a configurable concurrency bound, lowered to the Runner's declared `max_concurrent_jobs`, limits in-flight submissions) and polls all outstanding jobs concurrently until completion
 - **Evaluates metric constraints** against returned results (declarative test specifications), with unit-aware comparison
 - **Reports API-profile coverage**: relates the workload outcomes to the declared API profile and reports which of its elements were exercised and which were not (SRS-FUNC-021 to SRS-FUNC-023, from SQT-SW-1)
 - **Generates the qualification record**: per-run evidence, a machine-readable JSON report, a PDF summary, the dual-audience traceability matrix and the QDP (Quality Data Package) bundle (§9)
@@ -221,7 +221,8 @@ SQT Reporter                            SQT Runner
    Gate: Test requirement without a spec → UNCOVERED → non-zero exit
    before any job is submitted (see §13.2 item 9)
 
-5. Submit ALL jobs concurrently (up to max_concurrent_jobs in flight):
+5. Submit ALL jobs concurrently (up to max_concurrent_jobs in flight, or the
+   Runner's declared `max_concurrent_jobs` when that is lower):
    POST /api/v1/jobs  ─────────────────────────────────────────────►
                             ◄── 202 Accepted { job_id, queue_position }
    (Repeat for each spec; Runner queues them, executes one at a time)
@@ -370,7 +371,9 @@ runner:
                                      # at startup or the Reporter exits non-zero (SRS-IF-006).
 
   # Operational tuning (defaults shown):
-  max_concurrent_jobs: 8             # in-flight submission bound (SRS-PERF-002)
+  max_concurrent_jobs: 8             # in-flight submission bound (SRS-PERF-002);
+                                     # the Reporter never exceeds the bound the
+                                     # Runner declares in /version either
   job_timeout_secs: 300              # project-default per-job timeout; overridable per spec (SRS-PERF-004)
   retry_max: 3                       # transient-error retry ceiling (SRS-FUNC-020)
   retry_backoff_initial_secs: 1      # initial retry backoff (SRS-FUNC-020)
@@ -1475,8 +1478,12 @@ maximum delay: 30 s (configurable: runner.poll_interval_max_secs)
 (receiving job IDs via 202 Accepted), then polls all outstanding IDs
 concurrently — one async task per job. When the total number of in-flight jobs
 exceeds `max_concurrent_jobs` (SRS-PERF-002), further submissions queue until
-in-flight slots free up. The per-job polling tasks run independently; a job
-completing early does not delay evaluation of subsequent specs.
+in-flight slots free up. The effective bound is the configured one, lowered to
+whatever the Runner declares in its `/version` response (`max_concurrent_jobs`),
+so a serial Runner gets one job at a time; a declared 0 is refused as a
+non-conformant response before any job is submitted (SRS-IF-007). The per-job
+polling tasks run independently; a job completing early does not delay
+evaluation of subsequent specs.
 
 **Runner-side execution:** The Runner currently executes one job at a time
 (concurrency limit = 1 on the Runner). This is a valid initial implementation:
@@ -1607,7 +1614,8 @@ The SQT Reporter is what the SRS calls the **Orchestrator**.
 
 6. **REST API Client (to SQT Runner)**
    - Concurrent job submission: submit all jobs, receive job IDs (202 Accepted) (SRS-PERF-001)
-   - Bounded concurrency: `max_concurrent_jobs` semaphore (SRS-PERF-002)
+   - Bounded concurrency: `max_concurrent_jobs` semaphore, lowered to the Runner's declared
+     `max_concurrent_jobs` (SRS-PERF-002)
    - Concurrent polling of all outstanding IDs with exponential backoff (SRS-PERF-003)
    - Per-job timeout enforcement; project-default applied when spec omits one (SRS-PERF-004)
    - Response schema validation before consuming (SRS-IF-007)

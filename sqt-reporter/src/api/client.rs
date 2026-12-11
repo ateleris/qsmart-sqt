@@ -853,14 +853,18 @@ fn validate_job_status(resp: &sqt_types::JobStatusResponse) -> anyhow::Result<()
 
 /// Validate required fields of a `VersionResponse`.
 ///
-/// Both `api_version` and `runner_version` must be non-empty for the response
-/// to be considered conformant.
+/// Both `api_version` and `runner_version` must be non-empty, and a declared
+/// `max_concurrent_jobs` must be at least 1 (the contract's `minimum: 1`), for
+/// the response to be considered conformant (SRS-IF-007).
 fn validate_version_response(resp: &sqt_types::VersionResponse) -> anyhow::Result<()> {
     if resp.api_version.is_empty() {
         anyhow::bail!("schema: api_version field is empty in VersionResponse");
     }
     if resp.runner_version.is_empty() {
         anyhow::bail!("schema: runner_version field is empty in VersionResponse");
+    }
+    if resp.max_concurrent_jobs == Some(0) {
+        anyhow::bail!("schema: max_concurrent_jobs must be at least 1 in VersionResponse");
     }
     Ok(())
 }
@@ -1101,6 +1105,26 @@ mod tests {
     #[test]
     fn validate_version_response_accepts_valid_response() {
         let resp = make_version_resp("v1", "1.2.3");
+        assert!(validate_version_response(&resp).is_ok());
+    }
+
+    /// Verifies: SRS-IF-007
+    #[test]
+    fn validate_version_response_rejects_zero_max_concurrent_jobs() {
+        let mut resp = make_version_resp("2.1", "1.0.0");
+        resp.max_concurrent_jobs = Some(0);
+        let err = validate_version_response(&resp).unwrap_err();
+        assert!(
+            err.to_string().contains("max_concurrent_jobs"),
+            "error should mention max_concurrent_jobs: {err}"
+        );
+    }
+
+    /// Verifies: SRS-IF-007
+    #[test]
+    fn validate_version_response_accepts_a_positive_max_concurrent_jobs() {
+        let mut resp = make_version_resp("2.1", "1.0.0");
+        resp.max_concurrent_jobs = Some(1);
         assert!(validate_version_response(&resp).is_ok());
     }
 }
