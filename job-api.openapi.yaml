@@ -77,8 +77,8 @@ info:
     order. The sequence is an obligation on the **client**:
 
     1. `GET /api/v1/version`: **first, required.** The client checks
-       `api_version` against the major versions it supports and stops on a
-       mismatch, before any other operation (SRS-IF-008).
+       `api_version` against the major.minor contract versions it supports and
+       stops on a mismatch, before any other operation (SRS-IF-008).
     2. `GET /api/v1/docs`: required before the first job submission. It
        establishes the requirement baseline (SRS-FUNC-018).
     3. `POST /api/v1/jobs` and `GET /api/v1/jobs/{job_id}`: any number of
@@ -804,18 +804,20 @@ components:
             marks changes to the documentation only (wording, examples) and is
             not reported.
 
-            SQT Reporter checks the major part against the major versions it
-            supports and exits before submitting any job on a mismatch
+            SQT Reporter checks `api_version` against the contract version it
+            was built for and exits before submitting any job on a mismatch
             (SRS-IF-008).
 
-            Compatibility rule (SRS-DATA-001, SRS-IF-008): within one major
-            version, changes are additive only: new operations, new optional
-            request fields, new optional response fields. Removing or renaming
-            a field, changing its type or meaning, or making a request field
-            required needs a new major version. Response objects are closed:
-            the client rejects a response with a field it does not know
-            (SRS-IF-007). A new optional response field is therefore
-            introduced together with a client release that knows it.
+            Compatibility rule (SRS-IF-007, SRS-IF-008): the client accepts
+            only the minor versions it knows, because it validates every
+            response strictly: response objects are closed (`deny_unknown_fields`)
+            and the enums are closed, so a field or enum value the client does
+            not know is refused (SRS-IF-007). A new response field or enum value
+            therefore needs a new minor version, which a client must adopt
+            before it can talk to that Runner. Within one major version, other
+            changes are additive: new operations, new optional request fields.
+            Removing or renaming a field, changing its type or meaning, or
+            making a request field required needs a new major version.
           example: "2.1"
         runner_version:
           type: string

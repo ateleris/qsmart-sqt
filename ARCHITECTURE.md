@@ -991,9 +991,10 @@ verbatim. The contract has no such operation yet; how it is expressed is open
 (§13.2 item 8).
 
 **Session start protocol (SRS-IF-008):** Before submitting any job, the Reporter
-calls `GET /api/v1/version` to verify the Runner's API version is within the set
-declared by the Reporter binary. An incompatible version causes an immediate
-non-zero exit with a clear mismatch message.
+calls `GET /api/v1/version` to verify the Runner's API contract version is
+exactly the one declared by the Reporter binary (major 2, minor 1). An
+incompatible version causes an immediate non-zero exit with a clear mismatch
+message.
 
 **Response schema validation (SRS-IF-007):** Every Runner response is validated
 against the published contract schema before consumption. A non-conformant response
@@ -1133,7 +1134,7 @@ Called before any job submission to verify API contract compatibility (SRS-IF-00
 **Response** (200 OK):
 ```json
 {
-  "api_version": "2.0",
+  "api_version": "2.1",
   "runner_version": "1.2.3",
   "target_id": "x86_64-linux",
   "os": "Ubuntu 22.04",
@@ -1145,8 +1146,12 @@ Called before any job submission to verify API contract compatibility (SRS-IF-00
 }
 ```
 
-The Reporter declares its supported `api_version` set at compile time. A mismatch
-causes immediate non-zero exit before any job is submitted. The Runner-supplied
+The Reporter declares the one contract version it supports at compile time: the
+`api_version` must be exactly major 2, minor 1. A mismatch causes immediate
+non-zero exit before any job is submitted. The gate is strict because response
+validation is strict (SRS-IF-007): a newer minor may add a response field or an
+enum value the client would refuse, and an older minor lacks the cancel
+operation. The Runner-supplied
 fields (`runner_version`, `target_id`, `os`, `toolchain_versions`) are stamped
 into every report for provenance (SRS-DATA-003).
 
@@ -1943,7 +1948,7 @@ is derived at a single point, in `main.rs` (C-ORC-09, LLR-029):
 | ADD terminal state | Reached when | Exit code today |
 |---|---|---|
 | ConfigRejected | A configuration field is invalid (SRS-FUNC-002) | 1 |
-| VersionRejected | Runner API major version unsupported (SRS-IF-008) | 1 |
+| VersionRejected | Runner API contract version unsupported (SRS-IF-008) | 1 |
 | AuthRejected | `runner.token_env` set but the variable is absent or empty (SRS-IF-006) | 1 |
 | PreflightComplete | Pre-flight finished, no job submitted (SRS-OPS-007) | 0, or 1 if a check failed |
 | RunPassed | Every specification passed (SRS-OPS-001) | 0 |
