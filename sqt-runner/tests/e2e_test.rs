@@ -40,11 +40,11 @@ const RUN_IMAGE: &str =
 const BINARY: &str = "#!/bin/sh\nread -r mode || true\nif [ \"$mode\" = slow ]; then sleep 30; fi\necho '[0.1, 0.9]'\n";
 
 const BASELINE_SDOC: &str = "[DOCUMENT]\nTITLE: E2E requirements\n\n\
-[REQUIREMENT]\nUID: REQ-E2E-PASS\nTITLE: Exits cleanly\nVERIFICATION: Test\n\n\
-[REQUIREMENT]\nUID: REQ-E2E-FAIL\nTITLE: Exits with 1\nVERIFICATION: Test\n\n\
-[REQUIREMENT]\nUID: REQ-E2E-SLOW\nTITLE: Finishes in time\nVERIFICATION: Test\n\n\
-[REQUIREMENT]\nUID: REQ-E2E-PROCESS\nTITLE: Developed per ECSS\nVERIFICATION: Inspection\n\n\
-[REQUIREMENT]\nUID: REQ-E2E-DELETED\nTITLE: Withdrawn\nSTATUS: Deleted\nVERIFICATION: Test\n";
+[REQUIREMENT]\nUID: REQ-E2E-PASS\nTITLE: Exits cleanly\nVERIFICATION_METHOD: Test\n\n\
+[REQUIREMENT]\nUID: REQ-E2E-FAIL\nTITLE: Exits with 1\nVERIFICATION_METHOD: Test\n\n\
+[REQUIREMENT]\nUID: REQ-E2E-SLOW\nTITLE: Finishes in time\nVERIFICATION_METHOD: Test\n\n\
+[REQUIREMENT]\nUID: REQ-E2E-PROCESS\nTITLE: Developed per ECSS\nVERIFICATION_METHOD: Inspection\n\n\
+[REQUIREMENT]\nUID: REQ-E2E-DELETED\nTITLE: Withdrawn\nSTATUS: Deleted\nVERIFICATION_METHOD: Test\n";
 
 /// Kills the Runner when the test ends, however it ends.
 struct RunnerProcess(Child);

@@ -87,3 +87,11 @@ reported in every job with it, whatever the instrumentation.
 
 These fields stay in the contract for Runners on target hardware, where they
 can be measured.
+
+## Response fields that are not metrics
+
+| Field | Method | Absent or `null` when |
+|---|---|---|
+| `asan_findings` | `instrumentation: asan` only. The distinct errors AddressSanitizer (and LeakSanitizer) reported, one per type/access/location; an error a later repetition repeats counts once. Its length is `memory.asan_errors`. | Another instrumentation, or before the job has run. An `asan` job that reported nothing has an empty list, not an absent one. |
+| `profile` | `instrumentation: gprof` only. `gprof -b -p` over the `gmon.out` the last measured run left, so the flat profile of that run; `format` is `gprof-flat`. | Another instrumentation, or when the run left no `gmon.out` (the binary did not exit normally) or gprof failed. |
+| `output.result_consistent` | Whether every measured run wrote bit-identical stdout; compared on the raw bytes, not on the parsed output. | A job that did not complete has no output block. |

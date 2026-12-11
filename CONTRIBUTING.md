@@ -132,7 +132,8 @@ python3 ci/requirements-from-srs.py \
 The release groups are listed in `ci/requirements-from-srs.py`; change them
 there together with the release plan.
 
-On every push, the test job's summary shows, per release, how many Test
+In every CI run (a push to `main` or `dev`, a pull request, or a manual
+dispatch), the test job's summary shows, per release, how many Test
 requirements have a passing test and which are missing. Requirements verified
 by Inspection, Analysis or Review of Design are covered by signed notes in the
 release's evidence package, not by CI.

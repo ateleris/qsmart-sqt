@@ -143,7 +143,9 @@ workspace root. SOW requires ESA Software Community Licence Permissive v2.4.
   and find source files; lcov must exit 0. Otherwise the tool's metric is
   `null`, which fails a constraint on it (SRS-REL-002), and the Runner log
   says why. The contract has no per-metric diagnostics field to carry the
-  reason to the client.
+  reason to the client, but #65 puts the failing tool's name in
+  `JobError.details` (`details.tool`) when the job fails on it; a tool that
+  fails after an already-failed run still leaves a bare `null` (no job error).
 - **F-M2** Submit-path failure aborts the whole session (`orchestrator/mod.rs:214`
   `?`), and a non-conformant submit response does the same — should be per-job
   INFRA_ERROR (SRS-IF-007/FUNC-020). **Fixed** in `fa71128` (#15): a submit
@@ -152,7 +154,9 @@ workspace root. SOW requires ESA Software Community Licence Permissive v2.4.
   (`client.rs:269`), so the `RUNNER_JOB_FAILED` branch is unreachable and failures
   surface as `TRANSPORT_ERROR`; the structured `details` field is dropped
   (SRS-IF-003/REL-003). **Fixed** in #35: `wait_for_job` returns the failed job,
-  which is recorded as `RUNNER_JOB_FAILED` with the Runner's error message.
+  which is recorded as `RUNNER_JOB_FAILED` with the Runner's error message;
+  #65 carries the Runner's own error `code` and `details` into the outcome, not
+  only its text, and #117 keeps them for a NOT_SUPPORTED outcome too.
 - **F-M4** Evidence not run-scoped; JSON report only written with `--output`
   (`main.rs:133`) though SRS-FUNC-009 says "shall produce"; successive runs
   overwrite `report.pdf`/`qdp.zip`/`traceability.*` (SRS-OPS-004). Fix: per-run
@@ -170,8 +174,9 @@ workspace root. SOW requires ESA Software Community Licence Permissive v2.4.
   runs once, `mode` always echoed `latency` (`handlers.rs:221`). `time.avg_ms` is a
   single sample despite the name. **Fixed** in #45, together with
   IF-002 on the Orchestrator side: a spec's `repetitions`, `warmup_repetitions`
-  and `mode` are sent; the Runner runs the warm-up runs, then the measured runs,
-  all within the job timeout, and reports the mean, the p50/p95/p99 latencies, the
+  and `mode` are sent; the Runner runs the warm-up runs, then the measured runs
+  (the runs are bounded by the job timeout, the measurement tools have their own
+  bounds), and reports the mean, the p50/p95/p99 latencies, the
   throughput (throughput mode), the highest peak RSS and `result_consistent`
   across the runs; the status echoes the mode.
 - **F-M7** No default use-case fan-out (SRS-FUNC-019): `use_case` is required, so an
@@ -216,12 +221,104 @@ workspace root. SOW requires ESA Software Community Licence Permissive v2.4.
   buffered whole.
 - SIGTERM handler does not stop the submission loop or cancel in-flight jobs
   server-side (SRS-OPS-008 partial); no cancel operation exists in the API.
+  **Fixed** in #63: a second signal cancels every in-flight job on the Runner and
+  waits for its acknowledgement, and the API has
+  `POST /api/v1/jobs/{job_id}/cancel` (the first signal still drains; see C-3).
 - `sqt-reporter/src/metrics/` legacy collector tree is unwired dead code — delete
   to keep the qualification surface honest (relevant to SRS-PORT-002). **Fixed**
   in #20 (landed via #28); only the target descriptor remains in `metrics/`.
 - `queue_position` hardcoded to 1 (`handlers.rs:148,215`) though jobs genuinely
   queue behind the runner's `Semaphore(1)`. **Fixed** in the runner-robustness
   PR: the place among the waiting jobs, in order of submission.
+
+---
+
+## Work merged after `v0.1.0` — FIXED
+
+Work merged on `dev` after the `v0.1.0` tag that had no entry here. Each item
+names the SRS requirement it serves and what landed it.
+
+- **#54** (PR #89) — `instrumentation` selects the tools: Valgrind runs only for
+  `instrumentation: valgrind`, and a value the Runner cannot provide (Valgrind
+  without an image, `asan`/`gprof`/`coverage` without a build step) is refused at
+  submission with 400 `VALIDATION_ERROR` (SRS-FUNC-005, SRS-INST-001).
+- **#82** (PR #82) — `ErrorResponse.code` is the contract's closed set: the
+  Runner's `JOB_NOT_FOUND` becomes 404 `NOT_FOUND` and `DOCS_READ_ERROR` becomes
+  500 `INTERNAL_ERROR`, and a body with a code outside the set no longer parses
+  as an `ErrorResponse` on the client (SRS-IF-001, SRS-REL-003).
+- **#83** (PR #83) — `outputs_checksum` is SHA-256 over the canonical JSON of
+  `outputs` (RFC 8785), so a client recomputes it exactly (SRS-REL-004,
+  SRS-IF-001).
+- **#86, #57** (PR #86) — a finished job always has an `output` block; empty
+  stdout gives `outputs: []`, the checksum of `[]` and `result_consistent: true`
+  (SRS-REL-004, SRS-INST-001).
+- **#88, #89, #100** (PRs #88/#89/#100) — every refused job submission answers an
+  `ErrorResponse`: an unknown enum value, a missing field, malformed JSON or a
+  wrong content type is 400 `VALIDATION_ERROR`, an oversized body is 413
+  `PAYLOAD_TOO_LARGE`, and `timeout_secs: 0`, an out-of-range `repetitions` and a
+  `check_request` refusal are 400 (SRS-IF-002, SRS-REL-003).
+- **#90** (PR #107) — leaks are measured in a Valgrind job of its own after the
+  primary job, only when the spec asks for it (SRS-FUNC-005).
+- **#94** (PR #94) — a Runner may declare `max_concurrent_jobs` in `/version`; the
+  Orchestrator lowers its in-flight bound to it, and a declared 0 is refused as a
+  non-conformant response (SRS-PERF-002).
+- **#104** (PR #107) — the response carries `asan_findings` and `profile` for the
+  `asan` and `gprof` instrumentations (SRS-FUNC-005).
+- **#91, #93** (PRs #91/#93) — the Orchestrator reads `VERIFICATION_METHOD`
+  (falling back to `VERIFICATION`), and the `/docs` contract text names only what
+  a Runner provides (SRS-FUNC-018, SRS-IF-001).
+- **#61, #74** (PR #113) — `sqt-runner/METRICS.md` documents how the reference
+  Runner measures each `JobMetrics` field and marks the ones it never fills
+  (`time.startup_ms`, `time.first_inference_ms`, `memory.avg_rss_kb`,
+  `memory.heap_allocations`, `memory.stack_kb`, the power and temperature fields)
+  as not measured; those fields stay in the contract for target Runners (draft
+  SRS-FUNC-025).
+- **#65** (PR #113) — a failed job reports the Runner's own error `code`,
+  `message` and `details` (`details.tool` names the failing tool), surfaced in the
+  terminal summary and the evidence (SRS-REL-003).
+- **#68** (PR #113) — a job that does not complete carries a code: `TIMEOUT`
+  (status `timed_out`), `EXECUTION_ERROR`, `TOOL_ERROR` or `INFRASTRUCTURE_ERROR`
+  (SRS-REL-003, SRS-PERF-004).
+- **#103** (PR #113) — a spec's `instrumentation: [...]` selects the tooling jobs
+  that run; an instrumentation the Runner refuses becomes a `NOT_SUPPORTED`
+  outcome (SRS-FUNC-005, SRS-FUNC-007).
+- **#105** (PR #113) — static analysis and SonarQube run once per analysed file
+  and are reused in every later job that analyses it (SRS-FUNC-005).
+
+## SQT-SW-1 stack (2026-12) — FIXED
+
+The stack that closes the issues #115–#127 (except #121 and #122, which are the
+test-gap and documentation tasks of their own branches).
+
+- **#115** — a job that outlives the Reporter's safety bound
+  (`runner.job_safety_timeout_secs`, default 4 h) or its queue bound
+  (`runner.queue_timeout_secs`) is cancelled on the Runner and recorded as an
+  infrastructure error (`SAFETY_TIMEOUT` / `QUEUE_TIMEOUT`), so none is left
+  queued or running there (SRS-OPS-008, SRS-PERF-004).
+- **#116, #127** — the version gate is exact: the Orchestrator accepts only the
+  contract minor it was built for (2.1), matching strict response validation, and
+  refuses anything else before submitting a job (SRS-IF-008, SRS-IF-007).
+- **#117** — a `NOT_SUPPORTED` outcome keeps the Runner's `error_code`,
+  `error_message` and `error_details`, so the operator sees why the Runner refused
+  (SRS-REL-003). See F-M1, F-M3.
+- **#118** — a job the first termination signal skipped (primary or tooling) is
+  reported BLOCKED (`RUN_ABORTED`), not as a transport error (SRS-OPS-008).
+- **#119, #120** — the run report and traceability schema are 2.0: the `CANCELLED`
+  outcome and its counts, and the effective/configured/Runner-declared concurrency
+  bounds, are breaking changes under SRS-DATA-001's additive rule (SRS-OPS-008,
+  SRS-DATA-001).
+- **#123** — plain HTTP is refused to any host but the loopback, on both sides and
+  whether or not a token is configured; the reference Runner refuses to serve
+  plain HTTP on a non-loopback bind (SRS-IF-010). See C-4, R-10.
+- **#124** — a requirement with `STATUS: Deleted` in the Runner's baseline is
+  skipped before the partition, so a withdrawn, testable requirement is never
+  UNCOVERED and the run is not failed for it (SRS-FUNC-018).
+- **#125** — queued jobs start in submission order; `queue_position` is the real
+  place in the line (draft SRS-PERF-005; the test is cited under SRS-INST-001
+  until the SRS revision adds it).
+- **#126** — the report's concurrency bound is the effective one (configured,
+  lowered to the Runner's declared value), with the configured and declared values
+  recorded beside it, and a declared 0 is refused (SRS-PERF-002, SRS-DATA-003).
 
 ---
 
@@ -330,8 +427,11 @@ Left open by the `v0.1.0` release. The documents named here are in
   configuration check that rejects a token with a non-loopback `http://` URL.
   **Implemented** in #42: a token with a plain
   `http://` URL to any host other than localhost is refused, in the
-  configuration check and in `ApiClient::new`. Still open: assigning IF-010 to
-  a release in the SQT-TN-AP plan (then `ci/requirements.csv`).
+  configuration check and in `ApiClient::new`. #97 states the rule and its
+  loopback exception in the contract, and #123 extends the refusal to a plain
+  HTTP URL with or without a token and to the Runner's own bind address (a
+  non-loopback plain bind is refused at startup). Still open: assigning IF-010
+  to a release in the SQT-TN-AP plan (then `ci/requirements.csv`).
 
 ### Review of the SQT-SW-0 notes (docs PR #6, 2026-11-26)
 
@@ -420,7 +520,8 @@ Steps, in this order:
   #45 (repetitions), with the review fixes #46 and #47. The SIGTERM item is
   replaced by C-3 below: SRS-OPS-008 does not require cancellation, so no
   contract change is needed; C-3 and the findings of #44 (C-5) are fixed in
-  #48. R-7 is done in #49.
+  #48. R-7 is done in #49. #63 later added the cancel operation the second
+  signal now uses (#119).
 - **P-4** Features, after the PDR outcome and the release planning: FUNC-006
   (#17); FUNC-014/015 with the contract change; FUNC-021..023; FUNC-011, 013;
   RES-003; HF-002; N-1 and N-2 (review of the SQT-SW-0 notes), required for
@@ -465,7 +566,9 @@ none caused by the recent changes:
   timeout, SRS-PERF-004); a second signal stops at once. This needs no contract
   change; a cancel operation stays optional. **Fixed** in #48: the first signal
   stops submissions and awaits the running jobs, which are evaluated; a second
-  signal stops waiting; the run exits 2.
+  signal stops waiting; the run exits 2. The cancel operation #63 later added
+  gives the second signal more: it cancels the in-flight jobs on the Runner and
+  records them CANCELLED (#119), so none is left running there.
 - **C-4, the reference Runner serves plain HTTP.** SRS-IF-010 (allocation
   Generic) and the ADD: the Runner API contract "shall be carried over TLS".
   The Orchestrator verifies certificates and keeps the token to HTTPS or the
@@ -480,8 +583,11 @@ none caused by the recent changes:
   Without it, the Runner serves plain HTTP and logs a warning when bound to a
   non-loopback address. On the Orchestrator side, the optional
   `runner.ca_cert` lets it verify a Runner certificate issued by a private CA;
-  certificates are always verified. Still open: assigning IF-010 to a release
-  (R-10).
+  certificates are always verified. #97 states the rule and its loopback
+  exception in the contract, and #123 enforces it on both sides: the
+  Orchestrator refuses a remote plain-HTTP URL, and the reference Runner
+  refuses to serve plain HTTP on a non-loopback bind. Still open: assigning
+  IF-010 to a release (R-10).
 - **C-5, open review findings of #44** (reference Runner): job workspaces
   written by root-owned tool containers cannot be removed by the Runner, so
   F-M5's cleanup fails in a real Docker set-up (important); CPU normalisation

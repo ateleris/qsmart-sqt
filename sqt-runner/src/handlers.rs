@@ -1442,7 +1442,7 @@ mod tests {
 
     /// Verifies: SRS-INST-001
     #[tokio::test]
-    async fn get_version_api_version_is_1_0() {
+    async fn get_version_api_version_is_2_1() {
         let app = test_app(None);
         let req = axum::http::Request::builder()
             .uri("/api/v1/version")

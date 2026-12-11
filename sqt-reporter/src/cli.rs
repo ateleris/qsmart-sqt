@@ -13,7 +13,8 @@ use clap::{ArgAction, Parser, Subcommand};
 const RUN_AFTER_HELP: &str = "\
 Exit codes:
   0  every specification passed
-  1  a specification failed or hit an infrastructure error
+  1  a specification failed, hit an infrastructure error, or needed an
+     instrumentation the Runner could not provide (NOT_SUPPORTED)
   2  the run was interrupted (Ctrl-C or SIGTERM); a specification whose job was
      cancelled on the Runner is counted as CANCELLED and also exits 2
 
