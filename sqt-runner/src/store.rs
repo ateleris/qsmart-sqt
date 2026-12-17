@@ -93,11 +93,10 @@ pub fn new_store() -> JobStore {
 /// The place of job `id` among the waiting jobs, in submission order: 1 for
 /// the next job to run, 2 for the one after, and so on. `None` once the job has
 /// started, or if it is unknown. The submission order is assigned under the
-/// store's write lock, so positions are consistent across simultaneous
-/// submissions. The start order follows it closely but not strictly: each job
-/// waits on a first-in, first-out semaphore from its own task, and a task can
-/// reach the semaphore a moment before an earlier one. The value is therefore
-/// the job's position in submission order, a close estimate of when it runs.
+/// store's write lock, and the job is handed to the dispatcher in the same
+/// critical section, so positions are consistent across simultaneous
+/// submissions and the dispatcher starts jobs in exactly this order
+/// (SRS-PERF-005): the value is when the job runs, not an estimate.
 pub fn queue_position(jobs: &HashMap<String, JobState>, id: &str) -> Option<u32> {
     let job = jobs.get(id).filter(|j| j.status == JobStatus::Accepted)?;
     let ahead =
