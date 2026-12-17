@@ -9,6 +9,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::Context as _;
@@ -107,6 +108,16 @@ struct QueuedJob {
     request: JobRequest,
 }
 
+/// Why the queue refused a job `create_job` was about to accept (#148).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueRejection {
+    /// `max_queued_jobs` jobs are already waiting.
+    Full,
+    /// The dispatcher is stopped (the Runner is shutting down): a job accepted
+    /// now would never run.
+    Stopped,
+}
+
 /// The queue of accepted jobs. [`create_job`] submits each job under the
 /// store's write lock, so the queue order is the submission order and a job's
 /// reported `queue_position` is its real place in the line. A single
@@ -115,13 +126,18 @@ struct QueuedJob {
 ///
 /// The dispatcher starts on the first [`submit`](JobQueue::submit) rather than
 /// at construction, so every `AppState` — the server's and the tests' — runs
-/// its jobs without extra wiring.
+/// its jobs without extra wiring. [`stop`](JobQueue::stop) ends it for a
+/// graceful shutdown (#148): no further job is accepted and queued jobs are
+/// left to `shutdown`.
 pub struct JobQueue {
     /// Sends an accepted job to the dispatcher; bounded by `max_queued_jobs`
     /// so the queue itself can never grow without bound (#146).
     sender: mpsc::Sender<QueuedJob>,
     /// The dispatcher's end of the queue; taken when it starts.
     receiver: Mutex<Option<mpsc::Receiver<QueuedJob>>>,
+    /// Set when the Runner shuts down: the dispatcher stops and submissions are
+    /// refused instead of being accepted for a job that never runs (#148).
+    shutdown: tokio::sync::watch::Sender<bool>,
 }
 
 impl JobQueue {
@@ -129,21 +145,36 @@ impl JobQueue {
     /// dispatcher starts with the first job submitted.
     pub fn new(max_queued_jobs: usize) -> Self {
         let (sender, receiver) = mpsc::channel(max_queued_jobs.max(1));
-        Self { sender, receiver: Mutex::new(Some(receiver)) }
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        Self { sender, receiver: Mutex::new(Some(receiver)), shutdown }
+    }
+
+    /// Stop the queue for a graceful shutdown (#148): the dispatcher leaves
+    /// its loop and every later submission is refused.
+    pub fn stop(&self) {
+        let _ = self.shutdown.send(true);
     }
 
     /// Queue `job` and make sure the dispatcher is running. `create_job` calls
     /// this with the store's write lock held, so the queue order is the
-    /// submission order. Returns `false` when the queue is full, in which case
-    /// the job was not queued.
-    fn submit(&self, state: &AppState, job: QueuedJob) -> bool {
+    /// submission order. Returns why the job was not queued when it was not
+    /// (the queue is full, or the dispatcher has stopped).
+    fn submit(&self, state: &AppState, job: QueuedJob) -> Result<(), QueueRejection> {
+        if *self.shutdown.borrow() {
+            return Err(QueueRejection::Stopped);
+        }
         self.start_dispatcher(state);
-        self.sender.try_send(job).is_ok()
+        match self.sender.try_send(job) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => Err(QueueRejection::Full),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(QueueRejection::Stopped),
+        }
     }
 
     /// Start the only dispatcher, once: it takes one submission after another
     /// and starts each only when an execution slot is free, so jobs start in
-    /// submission order (SRS-PERF-005).
+    /// submission order (SRS-PERF-005). It leaves the loop when the queue is
+    /// stopped or the execution semaphore is closed (#148).
     fn start_dispatcher(&self, state: &AppState) {
         let Some(mut receiver) =
             self.receiver.lock().expect("job queue receiver mutex poisoned").take()
@@ -151,8 +182,17 @@ impl JobQueue {
             return; // already running
         };
         let state = state.clone();
+        let mut shutdown = self.shutdown.subscribe();
         tokio::spawn(async move {
-            while let Some(job) = receiver.recv().await {
+            loop {
+                let job = tokio::select! {
+                    biased;
+                    () = wait_for_shutdown(&mut shutdown) => break,
+                    job = receiver.recv() => match job {
+                        Some(job) => job,
+                        None => break,
+                    },
+                };
                 // Wait for an execution slot; the reference Runner runs one
                 // job at a time (sequential queue per AD-022).
                 let Ok(permit) = state.job_semaphore.clone().acquire_owned().await else {
@@ -173,11 +213,23 @@ impl JobQueue {
                         _ => None,
                     }
                 };
-                let Some(cancel) = cancel else { continue };
+                let Some(cancel) = cancel else {
+                    drop(permit);
+                    continue;
+                };
                 tracing::info!(job_id = %job.id, "job started");
                 tokio::spawn(run_job(state.clone(), job, cancel, permit));
             }
         });
+    }
+}
+
+/// Resolve once the queue has been stopped (#148).
+async fn wait_for_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*shutdown.borrow_and_update() {
+        if shutdown.changed().await.is_err() {
+            return; // no sender left: the queue is gone
+        }
     }
 }
 
@@ -203,7 +255,8 @@ impl Default for JobQueue {
 /// no tool for) are refused with 400 `VALIDATION_ERROR`. A submission while
 /// `max_queued_jobs` jobs are already waiting is refused with the closest
 /// response the contract defines for this operation, 500 `INTERNAL_ERROR`
-/// (neither 429 nor 503 is defined here).
+/// (neither 429 nor 503 is defined here); so is a submission while the Runner
+/// is shutting down and its dispatcher has stopped (#148).
 pub async fn create_job(
     State(state): State<AppState>,
     body: Result<Json<JobRequest>, JsonRejection>,
@@ -235,9 +288,20 @@ pub async fn create_job(
         let created_at = job.created_at.clone();
         store.insert(job_id.clone(), job);
         let queue_position = store::queue_position(&store, &job_id).unwrap_or(1);
-        if !state.job_queue.submit(&state, QueuedJob { id: job_id.clone(), request: req }) {
+        if let Err(rejection) =
+            state.job_queue.submit(&state, QueuedJob { id: job_id.clone(), request: req })
+        {
             store.remove(&job_id);
-            return Err(queue_full(state.max_queued_jobs));
+            return Err(match rejection {
+                QueueRejection::Full => queue_full(state.max_queued_jobs),
+                // The dispatcher has stopped (the Runner is shutting down): a
+                // job accepted now would never run (#148).
+                QueueRejection::Stopped => refuse(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ErrorCode::InternalError,
+                    "the Runner is shutting down: the job was not accepted".to_string(),
+                ),
+            });
         }
         (created_at, queue_position)
     };
@@ -262,9 +326,10 @@ fn queue_full(max_queued_jobs: usize) -> (StatusCode, Json<ErrorResponse>) {
 
 /// Run one job the dispatcher started: create its workspace, execute the
 /// backend, store the result and drop the oldest finished jobs. `permit` is
-/// the execution slot, held until the result is stored so the next queued job
-/// starts only then; `cancel` is the flag `cancel_job` sets while the job runs
-/// (#63).
+/// the execution slot: it is held until the result is stored **and** the job's
+/// workspace is cleaned up, so the next queued job starts after the cleanup
+/// (#148); `cancel` is the flag `cancel_job` (or the shutdown) sets while the
+/// job runs (#63).
 async fn run_job(
     state: AppState,
     job: QueuedJob,
@@ -274,32 +339,32 @@ async fn run_job(
     let QueuedJob { id, request } = job;
     let workspace = state.workspace.join(&id); // per-job subdirectory
 
-    // Create the per-job workspace directory.
-    if let Err(e) = std::fs::create_dir_all(&workspace) {
-        tracing::error!(job_id = %id, error = %e, "failed to create workspace");
-        let mut store = state.store.write().await;
-        if let Some(job) = store.get_mut(&id) {
-            job.status = JobStatus::Failed;
-            job.completed_at = Some(crate::now_iso());
-            job.error = Some(sqt_types::JobError::new(
-                sqt_types::JobErrorCode::InfrastructureError,
-                // The path stays in the log above, not in the client's response (#145).
-                "failed to create the job workspace".to_string(),
-            ));
+    // Create the per-job workspace directory. A cancel that arrives while it
+    // is created ends the job `cancelled`, not `failed` (#148).
+    let setup = match std::fs::create_dir_all(&workspace) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            tracing::error!(job_id = %id, error = %e, "failed to create workspace");
+            Err(e)
         }
-        drop(store);
-        // The next queued job may start.
-        drop(permit);
-        return;
-    }
+    };
 
-    let result = tokio::task::spawn_blocking({
-        let workspace = workspace.clone();
-        let executor = state.executor.clone();
-        let cancel = cancel.clone();
-        move || crate::docker::with_cancel(cancel, || executor.execute(&request, &workspace))
-    })
-    .await;
+    let result = if setup.is_err() {
+        // The path stays in the log above, not in the client's response (#145).
+        Ok(Err(anyhow::anyhow!("failed to create the job workspace")))
+    } else if cancel.load(Ordering::SeqCst) {
+        // Cancelled during workspace creation: do not start the job (#148).
+        Ok(Err(anyhow::Error::new(crate::docker::Cancelled)))
+    } else {
+        tokio::task::spawn_blocking({
+            let workspace = workspace.clone();
+            let executor = state.executor.clone();
+            let cancel = cancel.clone();
+            let id = id.clone();
+            move || crate::docker::with_job(cancel, &id, || executor.execute(&request, &workspace))
+        })
+        .await
+    };
 
     // Host paths never reach the client: the message is logged in full and
     // stored with the Runner's own paths replaced (#145).
@@ -307,30 +372,74 @@ async fn run_job(
     host_paths.push(workspace.display().to_string());
     host_paths.push(state.workspace.display().to_string());
 
+    let cancelled = cancel.load(Ordering::SeqCst);
+    let ended_cancelled = decide_end(&result, cancelled) == JobEnd::Cancelled;
     let mut store = state.store.write().await;
     if let Some(job) = store.get_mut(&id) {
-        record_result(job, result, &host_paths);
-        // Cancelled while running: whatever the steps after the kill
-        // returned, the job ends `cancelled` (#63).
-        if cancel.load(Ordering::SeqCst) {
-            mark_cancelled(job, "cancelled while running");
-        }
+        record_result(job, result, cancelled, &host_paths);
     }
     let evicted = store::evict_finished(&mut store, state.max_finished_jobs);
     if evicted > 0 {
         tracing::debug!(evicted, "dropped the oldest finished jobs from the store");
     }
     drop(store);
-    // The result is stored; the next queued job may start.
-    drop(permit);
 
-    if !state.keep_job_workspaces {
+    // Clean up before releasing the execution slot (#148): the next queued
+    // job must not overlap with the removal. A cancelled job's workspace is
+    // removed even when `keep_job_workspaces` is set: it was stopped on
+    // request and left no result to inspect.
+    if workspace.exists() && (!state.keep_job_workspaces || ended_cancelled) {
         remove_workspace(state.executor.clone(), workspace, &id).await;
+    }
+    // The workspace is gone (or was kept on request); the next queued job may start.
+    drop(permit);
+}
+
+/// How a running job ends (#148).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobEnd {
+    /// The job finished and its result is stored.
+    Complete,
+    /// The binary's runs outlasted `timeout_secs` (#68).
+    TimedOut,
+    /// The job could not run or panicked.
+    Failed,
+    /// The job was stopped by its cancel flag before it finished.
+    Cancelled,
+}
+
+/// Decide how a running job ends from the result of its execution and whether
+/// its cancel flag was set (#148):
+///
+/// - A **complete** result wins over a cancel that arrived after it: the job
+///   has finished, so a cancel is too late and the job stays `complete` (the
+///   contract leaves a finished job as it is; `cancel_job` answers 200 with
+///   its final status once it is stored).
+/// - Any other outcome is `cancelled` when the cancel flag is set or the
+///   execution stopped because of it ([`crate::docker::Cancelled`] in the
+///   error chain): a cancel during workspace creation, a cancel after a
+///   failed primary run while an instrumentation tool ran, or one before the
+///   result was stored.
+/// - Otherwise the error decides: `TIMEOUT` ends `timed_out`, anything else
+///   `failed`.
+fn decide_end(
+    result: &Result<anyhow::Result<crate::executor::ExecutionOutcome>, tokio::task::JoinError>,
+    cancelled: bool,
+) -> JobEnd {
+    match result {
+        Ok(Ok(_)) => JobEnd::Complete,
+        Ok(Err(e)) if cancelled || crate::docker::is_cancelled_error(e) => JobEnd::Cancelled,
+        Ok(Err(e)) if crate::executor::job_error(e).code == sqt_types::JobErrorCode::Timeout => {
+            JobEnd::TimedOut
+        }
+        Err(_) if cancelled => JobEnd::Cancelled,
+        Ok(Err(_)) | Err(_) => JobEnd::Failed,
     }
 }
 
 /// Store the outcome of a job's execution in its state: `complete` with the
-/// metrics, `timed_out` (#68) or `failed` with the error.
+/// metrics, `cancelled` when the job was stopped (#63, #148), `timed_out`
+/// (#68) or `failed` with the error.
 ///
 /// The error message is logged in full and stored with the Runner's host paths
 /// (`host_paths`) replaced: the client gets the reason, not the layout of the
@@ -338,10 +447,17 @@ async fn run_job(
 fn record_result(
     job: &mut store::JobState,
     result: Result<anyhow::Result<crate::executor::ExecutionOutcome>, tokio::task::JoinError>,
+    cancelled: bool,
     host_paths: &[String],
 ) {
     let id = job.id.clone();
     job.completed_at = Some(crate::now_iso());
+    let end = decide_end(&result, cancelled);
+    if end == JobEnd::Cancelled {
+        tracing::info!(job_id = %id, "job cancelled");
+        mark_cancelled(job, "cancelled while running");
+        return;
+    }
     match result {
         Ok(Ok(outcome)) => {
             job.status = JobStatus::Complete;
@@ -364,7 +480,7 @@ fn record_result(
         // infrastructure failure (#68). Nothing was measured.
         Ok(Err(e)) => {
             let mut error = crate::executor::job_error(&e);
-            if error.code == sqt_types::JobErrorCode::Timeout {
+            if end == JobEnd::TimedOut {
                 job.status = JobStatus::TimedOut;
                 tracing::warn!(job_id = %id, error = %error, "job timed out");
             } else {
@@ -457,6 +573,57 @@ async fn remove_workspace(
         ),
         Err(e) => tracing::warn!(job_id = %id, error = %e, "workspace removal panicked"),
     }
+}
+
+/// How long a graceful shutdown waits for the running job to stop and clean
+/// up its container and workspace before the process exits (#148).
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+
+/// Stop the Runner gracefully on a termination signal (#148, SRS-OPS-008).
+///
+/// - New submissions are refused: the dispatcher stops and `create_job`
+///   answers 500 `INTERNAL_ERROR` (#148).
+/// - Every queued job ends `cancelled` at once; it never starts.
+/// - Every running job's cancel flag is set: its container is killed and
+///   removed and its workspace deleted, and it ends `cancelled`.
+/// - Waits at most `grace` for the running jobs to finish that cleanup (the
+///   execution slot is released only after the workspace is gone). A job that
+///   outlasts the grace period is logged and left to the startup sweep of the
+///   next start.
+pub async fn shutdown(state: &AppState, grace: Duration) {
+    state.job_queue.stop();
+    state.job_semaphore.close();
+    {
+        let mut store = state.store.write().await;
+        for job in store.values_mut() {
+            match job.status {
+                JobStatus::Accepted => {
+                    mark_cancelled(job, "cancelled while queued: the Runner is shutting down");
+                }
+                JobStatus::Running => {
+                    job.cancel.store(true, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+        let evicted = store::evict_finished(&mut store, state.max_finished_jobs);
+        if evicted > 0 {
+            tracing::debug!(evicted, "dropped the oldest finished jobs from the store");
+        }
+    }
+    let deadline = tokio::time::Instant::now() + grace;
+    let slots = usize::try_from(state.max_concurrent_jobs).unwrap_or(usize::MAX);
+    while state.job_semaphore.available_permits() < slots {
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(
+                grace_secs = grace.as_secs_f64(),
+                "graceful shutdown: a running job did not finish stopping in time; exiting anyway"
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tracing::info!("graceful shutdown complete");
 }
 
 /// Turn a request body that could not be read as a `JobRequest` into an
@@ -667,7 +834,10 @@ pub async fn get_version(State(state): State<AppState>) -> Json<VersionResponse>
 // ---------------------------------------------------------------------------
 
 /// Liveness/readiness probe. Unauthenticated (no Bearer token). Returns 200 for
-/// `healthy`/`degraded` and 503 for `unhealthy` (a critical check failed).
+/// `healthy`/`degraded` and 503 for `unhealthy` (a critical check failed). The
+/// backend is re-checked here (Docker daemon, run image configured), cached
+/// for a short while by the backend; a failing backend check is `degraded`
+/// (#148).
 pub async fn get_health(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
     // job_store: accessible if the read lock can be taken (tokio RwLock never
     // poisons, so this is effectively always ok — but we exercise it for real).
@@ -687,10 +857,32 @@ pub async fn get_health(State(state): State<AppState>) -> (StatusCode, Json<Heal
         Some(_) => HealthCheckValue::Missing,
     };
 
+    // The execution backend (Docker for the reference Runner), re-checked by
+    // the backend itself with a short cache (#148): an unreachable Docker
+    // daemon or no configured run image makes the Runner `degraded`, not
+    // `unhealthy` (the Runner is alive and answers; the contract has no
+    // backend check key). The check runs on a blocking thread because it may
+    // ask the Docker daemon.
+    let executor = state.executor.clone();
+    let backend_ok = match tokio::task::spawn_blocking(move || executor.health()).await {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            tracing::warn!(
+                error = %format!("{e:#}"),
+                "health: the execution backend is not ready"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "health: the backend check panicked");
+            false
+        }
+    };
+
     let critical_ok = job_store == HealthCheckValue::Ok && workspace == HealthCheckValue::Ok;
     let status = if !critical_ok {
         HealthStatus::Unhealthy
-    } else if docs_dir == HealthCheckValue::Ok {
+    } else if docs_dir == HealthCheckValue::Ok && backend_ok {
         HealthStatus::Healthy
     } else {
         HealthStatus::Degraded
@@ -2090,6 +2282,8 @@ mod tests {
                 coverage_image: None,
                 sonar_url: None,
                 sonar_token: None,
+                sonar_connect_timeout: std::time::Duration::from_secs(5),
+                sonar_request_timeout: std::time::Duration::from_secs(10),
                 static_image: None,
             },
             HardwareInfo::default(),
@@ -2303,7 +2497,7 @@ mod tests {
             "valgrind: failed to read XML output /var/sqt/workspace/job-1/valgrind.xml"
         );
         let paths = vec!["/var/sqt".to_string(), "/var/sqt/workspace/job-1".to_string()];
-        record_result(&mut job, Ok(Err(error)), &paths);
+        record_result(&mut job, Ok(Err(error)), false, &paths);
 
         let stored = job.error.expect("a failed job says why");
         assert_eq!(stored.code, sqt_types::JobErrorCode::InfrastructureError);
@@ -2461,5 +2655,251 @@ mod tests {
         let json = body_json(resp.into_body()).await;
         assert_eq!(json["documents"][0]["filename"], "reqs.SDOC");
         assert_eq!(json["documents"][0]["title"], "Linked");
+    }
+
+    // --- Job lifecycle: cancel windows, shutdown, health (#148) -------------
+
+    fn outcome() -> ExecutionOutcome {
+        ExecutionOutcome {
+            metrics: JobMetrics::default(),
+            output: None,
+            asan_findings: None,
+            profile: None,
+        }
+    }
+
+    fn new_job() -> store::JobState {
+        let req = JobRequest {
+            use_case: sqt_types::WorkloadType::Regression,
+            input: None,
+            repetitions: 1,
+            instrumentation: sqt_types::Instrumentation::default(),
+            mode: MeasurementMode::Latency,
+            warmup_repetitions: None,
+            timeout_secs: None,
+            tags: None,
+        };
+        store::JobState::new("job-1".to_string(), &req)
+    }
+
+    /// A cancel that arrives after the job's execution completed is too late:
+    /// the complete result is kept and stored, not discarded (#148). This is
+    /// consistent with the contract's cancel semantics — a finished job is
+    /// left as it is.
+    /// Verifies: SRS-OPS-008
+    #[test]
+    fn a_cancel_after_completion_keeps_the_complete_result() {
+        let result: Result<anyhow::Result<ExecutionOutcome>, tokio::task::JoinError> =
+            Ok(Ok(outcome()));
+        assert_eq!(decide_end(&result, false), JobEnd::Complete);
+        assert_eq!(decide_end(&result, true), JobEnd::Complete, "the cancel is too late");
+
+        let mut job = new_job();
+        job.status = JobStatus::Running;
+        record_result(&mut job, result, true, &[]);
+        assert_eq!(job.status, JobStatus::Complete);
+        assert!(job.error.is_none(), "a late cancel attaches no error");
+    }
+
+    /// A cancel that arrives while the workspace is being created ends the job
+    /// `cancelled`, not `failed` — even when the creation itself failed (#148).
+    /// Verifies: SRS-OPS-008
+    #[test]
+    fn a_cancel_during_workspace_creation_ends_cancelled() {
+        let result: Result<anyhow::Result<ExecutionOutcome>, tokio::task::JoinError> =
+            Ok(Err(anyhow::anyhow!("failed to create the job workspace")));
+        assert_eq!(decide_end(&result, false), JobEnd::Failed);
+
+        let mut job = new_job();
+        job.status = JobStatus::Running;
+        record_result(&mut job, result, true, &[]);
+        assert_eq!(job.status, JobStatus::Cancelled);
+        let error = job.error.expect("a cancelled job says why");
+        assert_eq!(error.code, sqt_types::JobErrorCode::Cancelled);
+        assert!(job.metrics.is_none());
+    }
+
+    /// A cancel that arrives after a failed primary run while an
+    /// instrumentation tool runs is not swallowed: the job ends `cancelled`,
+    /// not `failed` or `complete` (#148).
+    /// Verifies: SRS-OPS-008
+    #[test]
+    fn a_cancel_during_an_instrumentation_tool_after_a_failed_primary_run_ends_cancelled() {
+        let err = anyhow::Error::new(crate::docker::Cancelled).context("valgrind run");
+        let result: Result<anyhow::Result<ExecutionOutcome>, tokio::task::JoinError> = Ok(Err(err));
+        assert_eq!(decide_end(&result, true), JobEnd::Cancelled);
+        // The cancel flag alone is enough, even if the error says something else.
+        let result: Result<anyhow::Result<ExecutionOutcome>, tokio::task::JoinError> =
+            Ok(Err(anyhow::Error::new(crate::executor::ToolFailed {
+                tool: "valgrind",
+                message: "cancelled".into(),
+            })));
+        assert_eq!(decide_end(&result, true), JobEnd::Cancelled);
+
+        let mut job = new_job();
+        job.status = JobStatus::Running;
+        record_result(&mut job, result, true, &[]);
+        assert_eq!(job.status, JobStatus::Cancelled);
+        assert_eq!(job.error.expect("reason").code, sqt_types::JobErrorCode::Cancelled);
+        assert!(job.metrics.is_none());
+    }
+
+    /// Without a cancel, a timed-out job stays `timed_out` and a failed one
+    /// `failed`; a cancel turning the same outcomes before completion makes
+    /// them `cancelled` (#148).
+    /// Verifies: SRS-OPS-008
+    #[test]
+    fn without_a_cancel_the_error_decides_timed_out_or_failed() {
+        let timed_out: Result<anyhow::Result<ExecutionOutcome>, tokio::task::JoinError> =
+            Ok(Err(anyhow::Error::new(crate::executor::TimedOut("timeout of 1s exceeded".into()))));
+        assert_eq!(decide_end(&timed_out, false), JobEnd::TimedOut);
+        assert_eq!(
+            decide_end(&timed_out, true),
+            JobEnd::Cancelled,
+            "cancel wins before completion"
+        );
+
+        let failed: Result<anyhow::Result<ExecutionOutcome>, tokio::task::JoinError> =
+            Ok(Err(anyhow::anyhow!("no run image configured")));
+        assert_eq!(decide_end(&failed, false), JobEnd::Failed);
+
+        let mut job = new_job();
+        job.status = JobStatus::Running;
+        record_result(&mut job, timed_out, false, &[]);
+        assert_eq!(job.status, JobStatus::TimedOut);
+    }
+
+    /// A backend whose `health` check fails (as Docker does when the daemon is
+    /// unreachable), so `/health` can be tested without stopping Docker.
+    struct NotReadyExecutor;
+    impl LifecycleBackend for NotReadyExecutor {
+        type Prepared = ();
+        type RawRun = ();
+
+        fn preflight(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn describe(&self) -> BackendDescriptor {
+            LifecycleBackend::describe(&StubExecutor)
+        }
+        fn health(&self) -> anyhow::Result<()> {
+            anyhow::bail!("Docker daemon is not reachable")
+        }
+        fn prepare(&self, _ctx: &JobContext) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn run(&self, _ctx: &JobContext, _prepared: &()) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn collect(&self, _ctx: &JobContext, _raw: ()) -> anyhow::Result<ExecutionOutcome> {
+            Ok(outcome())
+        }
+    }
+
+    /// `/health` re-checks the backend and reports `degraded` (200) when the
+    /// backend check fails, e.g. Docker is unreachable (#148).
+    /// Verifies: SRS-INST-001
+    #[tokio::test]
+    async fn health_is_degraded_when_the_backend_check_fails() {
+        let docs = tempfile::tempdir().unwrap();
+        let mut state = queue_state(std::path::PathBuf::from("/tmp"), true, 1000, 1);
+        state.executor = Arc::new(NotReadyExecutor);
+        state.docs_dir = Some(docs.path().to_path_buf());
+        let app = router(state, None);
+        let resp = send(app, "GET", "/api/v1/health", None, None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "degraded is a 200");
+        let json = body_json(resp.into_body()).await;
+        assert_eq!(json["status"], "degraded", "{json}");
+        assert_eq!(json["checks"]["job_store"], "ok");
+        assert_eq!(json["checks"]["workspace"], "ok");
+        assert_eq!(json["checks"]["docs_dir"], "ok", "degraded because of the backend check");
+    }
+
+    /// A Runner without any configured run image reports itself `degraded` on
+    /// `/health` and refuses a job with 400 `VALIDATION_ERROR` instead of
+    /// accepting one it cannot run (#148).
+    /// Verifies: SRS-REL-003, SRS-OPS-008
+    #[tokio::test]
+    async fn a_runner_without_a_run_image_is_degraded_and_refuses_jobs() {
+        let executor = crate::executor::docker::DockerExecutor::new(
+            crate::config::BinaryConfig {
+                path: "/opt/sqt/bin/app".into(),
+                args: vec![],
+                env: std::collections::HashMap::new(),
+                input_mode: crate::config::InputMode::Stdin,
+            },
+            None,
+            crate::config::ToolConfig {
+                run_image: None,
+                valgrind_image: None,
+                coverage_image: None,
+                sonar_url: None,
+                sonar_token: None,
+                sonar_connect_timeout: Duration::from_secs(5),
+                sonar_request_timeout: Duration::from_secs(10),
+                static_image: None,
+            },
+            HardwareInfo::default(),
+            "test-target".into(),
+            std::collections::HashMap::new(),
+        );
+        let docs = tempfile::tempdir().unwrap();
+        let mut state = queue_state(std::path::PathBuf::from("/tmp"), true, 1000, 1);
+        state.executor = Arc::new(executor);
+        state.docs_dir = Some(docs.path().to_path_buf());
+        let app = router(state, None);
+
+        let resp = send(app.clone(), "GET", "/api/v1/health", None, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json = body_json(resp.into_body()).await;
+        assert_eq!(json["status"], "degraded", "{json}");
+
+        let body = serde_json::json!({ "use_case": "regression" });
+        let resp = post_jobs(app, "application/json", body.to_string()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let json = body_json(resp.into_body()).await;
+        assert_eq!(json["error"]["code"], "VALIDATION_ERROR");
+        assert!(json["error"]["message"].as_str().unwrap().contains("run image"), "{json}");
+    }
+
+    /// A graceful shutdown cancels the running job and every queued job (they
+    /// end `cancelled`), removes the cancelled job's workspace before releasing
+    /// the slot, and refuses new submissions with 500 `INTERNAL_ERROR` instead
+    /// of accepting jobs that would never run (#148).
+    /// Verifies: SRS-OPS-008
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_cancels_running_and_queued_jobs_and_refuses_new_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = queue_state(root.path().to_path_buf(), true, 1000, 1);
+        state.executor = Arc::new(UntilCancelledExecutor);
+        let app = jobs_app(state.clone());
+        let running = submit(&app).await["job_id"].as_str().unwrap().to_string();
+        let queued = submit(&app).await["job_id"].as_str().unwrap().to_string();
+        until_status(&app, &running, "running").await;
+        assert_eq!(status_of(&app, &queued).await.1["status"], "accepted");
+
+        shutdown(&state, Duration::from_secs(5)).await;
+
+        let (_, json) = status_of(&app, &running).await;
+        assert_eq!(json["status"], "cancelled", "{json}");
+        assert_eq!(json["error"]["code"], "CANCELLED", "{json}");
+        let (_, json) = status_of(&app, &queued).await;
+        assert_eq!(json["status"], "cancelled", "{json}");
+        assert_eq!(json["error"]["code"], "CANCELLED", "{json}");
+        assert!(json["started_at"].is_null(), "the queued job never started: {json}");
+        // Even with keep_job_workspaces on, a job stopped by the shutdown has
+        // its workspace removed before the slot is released.
+        assert!(!root.path().join(&running).exists(), "the cancelled job's workspace is gone");
+        assert_eq!(state.job_semaphore.available_permits(), 1, "the slot is free after cleanup");
+
+        // The dispatcher is stopped: a submission is refused, not accepted for
+        // a job that would never run.
+        let resp =
+            post_jobs(app, "application/json", r#"{"use_case":"regression"}"#.to_string()).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let json = body_json(resp.into_body()).await;
+        assert_eq!(json["error"]["code"], "INTERNAL_ERROR", "{json}");
+        assert!(json["error"]["message"].as_str().unwrap().contains("shutting down"), "{json}");
+        assert_eq!(state.store.read().await.len(), 2, "the refused job is not stored");
     }
 }

@@ -271,7 +271,13 @@ async fn main() {
         .allowed_input_dirs()
         .expect("invalid job_input.allowed_dirs; check the configuration");
     log_config(&server_config, &allowed_input_dirs);
-    docker::configure_container(docker::ContainerSettings::from(&server_config.docker.container));
+    // The workspace path identifies this Runner instance in the `sqt.runner`
+    // label of every container, so the startup sweep removes only this
+    // Runner's leftover containers (#148).
+    let runner_label = server_config.workspace.display().to_string();
+    let mut container_settings = docker::ContainerSettings::from(&server_config.docker.container);
+    container_settings.runner_label.clone_from(&runner_label);
+    docker::configure_container(container_settings);
     docker::configure_output_limits(docker::OutputLimits::from(&server_config.output_limits));
 
     let auth_token = resolve_auth_token(server_config.auth.as_ref());
@@ -298,6 +304,24 @@ async fn main() {
     std::fs::create_dir_all(&server_config.workspace)
         .expect("failed to create workspace directory");
 
+    // Startup sweep (#148): a previous run that crashed or was killed left
+    // containers and per-job workspace directories behind. Only containers
+    // carrying this Runner's label are removed, so another Runner on the same
+    // host is not touched.
+    let removed_containers = docker::sweep_containers(&runner_label);
+    if removed_containers > 0 {
+        tracing::info!(
+            removed_containers,
+            "startup sweep: removed leftover containers of this Runner"
+        );
+    }
+    let removed_workspaces = executor::sweep_stale_workspaces(&server_config.workspace, |dir| {
+        executor.remove_workspace(dir)
+    });
+    if removed_workspaces > 0 {
+        tracing::info!(removed_workspaces, "startup sweep: removed stale job workspaces");
+    }
+
     let state = handlers::AppState {
         store: store::new_store(),
         workspace: server_config.workspace,
@@ -319,7 +343,8 @@ async fn main() {
     // All routes require bearer auth (SRS-IF-006) except /health, the
     // unauthenticated liveness probe. `handlers::router` builds that router,
     // so the tests exercise the routes the server actually serves (#147).
-    let app = handlers::router(state, auth_token);
+    // `state` stays for the graceful shutdown (#148).
+    let app = handlers::router(state.clone(), auth_token);
 
     // Parsed, not formatted and re-parsed: an IPv6 address such as `::1`
     // needs the brackets `SocketAddr` adds (#147).
@@ -329,14 +354,61 @@ async fn main() {
     refuse_plain_http_exposure(addr, certs.is_some());
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    if let (Some(certs), Some(tls_config)) = (certs, tls_config) {
-        tracing::info!("sqt-runner listening on https://{addr} (SIGHUP reloads the certificate)");
-        tokio::spawn(watch_certificate_reload(tls_config, certs.clone()));
-        tls::serve(listener, app, certs).await;
-    } else {
-        tracing::info!("sqt-runner listening on http://{addr}");
-        tls::serve_plain(listener, app).await;
+    // Serve until SIGINT or SIGTERM; dropping the serving future stops
+    // accepting connections, then the running and queued jobs are cancelled
+    // and cleaned up, bounded by the grace period (#148, SRS-OPS-008).
+    let mut terminate = Box::pin(termination_signal());
+    let serve = async {
+        if let (Some(certs), Some(tls_config)) = (certs, tls_config) {
+            tracing::info!(
+                "sqt-runner listening on https://{addr} (SIGHUP reloads the certificate)"
+            );
+            tokio::spawn(watch_certificate_reload(tls_config, certs.clone()));
+            tls::serve(listener, app, certs).await;
+        } else {
+            tracing::info!("sqt-runner listening on http://{addr}");
+            tls::serve_plain(listener, app).await;
+        }
+    };
+    tokio::select! {
+        () = serve => {}
+        () = &mut terminate => {
+            tracing::info!("termination signal received: shutting down gracefully");
+        }
     }
+    handlers::shutdown(&state, handlers::SHUTDOWN_GRACE).await;
+    // Exit explicitly: the runtime might otherwise wait for a blocking job
+    // thread the grace period already gave up on. Everything that is left is
+    // removed by the startup sweep of the next start (#148).
+    std::process::exit(0);
+}
+
+/// Resolve on `SIGINT` (Ctrl-C) or `SIGTERM` (#148).
+async fn termination_signal() {
+    let ctrl_c = async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::warn!(error = %e, "cannot listen for Ctrl-C");
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    () = ctrl_c => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot listen for SIGTERM");
+                ctrl_c.await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    ctrl_c.await;
 }
 
 /// Reload the TLS certificate and key whenever the process receives `SIGHUP`,

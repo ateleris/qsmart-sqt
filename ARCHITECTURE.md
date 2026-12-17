@@ -483,6 +483,8 @@ docker:
     sonarqube:
       url: "http://sonar.local:9000"  # optional; enables static.critical_issues / major_issues
       token_env: SONAR_TOKEN          # env var holding the auth token (default: SONAR_TOKEN)
+      connect_timeout_secs: 5         # connect timeout of a query (default: 5)
+      request_timeout_secs: 10        # overall timeout of one request (default: 10), capped by the job deadline
     static_analysis:
       image: sqt-static:latest        # optional; enables static.warnings
 
@@ -585,7 +587,27 @@ runaway binary or a flood of requests:
 - **Job timeouts.** `timeout_secs` must be at most `max_timeout_secs` (default
   86400, 24 h): above it is 400 `VALIDATION_ERROR`. The deadline is computed
   with checked arithmetic, so even a huge `timeout_secs` never panics on
-  `Instant + Duration`.
+  `Instant + Duration`. Every outbound call is bounded (#148): the Docker
+  query, kill, remove and run calls and the SonarQube HTTP calls (connect
+  timeout 5 s, request timeout 10 s by default, both configurable, and capped
+  by the job's deadline); a hung SonarQube or Docker daemon cannot hold a job
+  slot beyond the job's deadline or hang a startup check.
+- **Job lifecycle and shutdown (#148).** One job at a time (`JOBS_AT_A_TIME =
+  1`); its execution slot is released only after its workspace is cleaned up.
+  Every container is labelled `sqt.runner=<workspace path>` and named
+  deterministically `sqt-<job id>-<n>`, so a cancel during container create
+  removes the container by name (kill and rm are bounded, with errors logged)
+  and a startup sweep removes only this Runner's leftover `sqt-*` containers
+  (by label) and stale workspace directories under the workspace root. On
+  SIGTERM/SIGINT the Runner stops accepting jobs, stops its dispatcher (a
+  submission after that is refused with 500 `INTERNAL_ERROR`), marks queued jobs
+  `cancelled`, sets the cancel flag of the running job (its container and
+  workspace are removed), waits at most 30 s for cleanup, and exits 0. The
+  cancellation windows all end `cancelled` (cancel during workspace creation,
+  during an instrumentation tool after a failed primary run, or with a failure
+  before the result is stored), except that a job whose execution already
+  produced a complete result keeps `complete`: a cancel after completion is too
+  late, consistent with the contract leaving a finished job as it is.
 - **Server timeouts.** Both the HTTPS and the plain-HTTP listener cap the
   connection count (256), the TLS handshake (10 s) and HTTP/1 header reading
   (30 s); a connection idle for 60 s (no byte read or written, HTTP/1
@@ -1252,7 +1274,10 @@ without it the reference Runner uses 60 s, and a value above `max_timeout_secs`
 Building the binary has its own
 bound (`build.compile_timeout_secs`), and every measurement tool (Valgrind,
 coverage, the ASan reports, gprof, static analysis) has one of 10 min, so a
-slow tool cannot make the ML-L look too slow. When the runs exceed the bound,
+slow tool cannot make the ML-L look too slow. A SonarQube query is bounded by
+the configured connect and request timeouts (5 s and 10 s by default, #148) and
+by the job's own deadline, and it checks the job's cancel flag while it waits,
+so a hung server cannot hold the slot beyond the job's deadline. When the runs exceed the bound,
 the container is killed and the job ends `timed_out` with no figures of the
 runs: a number of runs was asked for, and a figure over fewer would not be
 the one requested. The Reporter's `runner.job_safety_timeout_secs` (default
@@ -1455,8 +1480,14 @@ job leaves the queue at once (200, `cancelled`); a running one is stopped (202, 
 `running`) and ends `cancelled` within moments; a finished one is left as it is (200). The
 request is idempotent. A cancelled job reports no metrics or output. The reference Runner
 stops a running job by killing its container: every step of a job runs on one thread, whose
-`docker run` calls watch the job's cancellation flag (`docker::with_cancel`), so a container
-running is killed and none is started after it.
+`docker run` calls watch the job's cancellation flag (`docker::with_job`), so a container
+running is killed and none is started after it; the container's deterministic name
+(`sqt-<job id>-<n>`) lets `docker rm -f` remove it even when the cancel arrives while it is
+still being created (#148). Every cancellation window ends `cancelled` — during workspace
+creation, in an instrumentation tool after a failed primary run, or on a failure before the
+result is stored — except that an execution that already produced a complete result keeps
+`complete`: the cancel arrived too late, and a finished job is left as it is. The execution
+slot is released only after the job's workspace has been cleaned up (#148).
 
 SQT counts a job's time in the Runner's queue apart from its execution: it waits up to
 `runner.queue_timeout_secs` (default 3600) while the job is `accepted`, and once the job
@@ -1490,10 +1521,19 @@ infrastructure can call it without understanding the SQT API.
 | Job queue is operational | In-memory `JobStore` is readable without error |
 | Execution semaphore is available | Semaphore has not been permanently closed |
 | Workspace directory exists | The configured `workspace` path is present on the filesystem |
+| Execution backend ready (#148) | Docker answers and a run image is configured |
 
 If the docs directory is configured, the health check additionally verifies that
 it exists and is readable. A missing docs directory is reported as `degraded`
 rather than `unhealthy` because it does not prevent job execution.
+
+The execution backend is re-checked on every probe (#148): the Docker daemon
+(`docker info`, 3 s bound) is asked again when the cached answer is older than
+10 s, and a Runner without a configured run image is not ready. An unreachable
+Docker daemon or a missing run image reports `degraded` (200), never
+`unhealthy`, and the contract's checks object is left unchanged. A job
+submitted to a Runner without a run image is refused at submission with 400
+`VALIDATION_ERROR`.
 
 **Response** (200 OK — healthy):
 ```json

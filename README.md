@@ -77,8 +77,13 @@ refused at submission. The Runner is bounded against runaway input: captured
 container output is capped (`output_limits`, default 64 MiB stdout / 16 MiB
 stderr, excess drained and discarded; stdout over its cap fails the job),
 `max_queued_jobs` (default 64) bounds the waiting queue, `max_timeout_secs`
-(default 24 h) bounds a job's `timeout_secs`, and HTTP connections have header,
-handshake and idle timeouts.
+(default 24 h) bounds a job's `timeout_secs`, every outbound Docker and
+SonarQube call has a timeout, and HTTP connections have header, handshake and
+idle timeouts. On SIGTERM/SIGINT the Runner stops accepting jobs, cancels the
+running and queued jobs, removes their containers and workspaces and exits
+within a 30 s grace period; at startup it sweeps its own leftover `sqt-*`
+containers and stale workspace directories. `/api/v1/health` reports `degraded`
+when Docker is unreachable or no run image is configured.
 
 The configuration is checked strictly: an unknown key stops the Runner from
 starting (a typo in the `auth:` section cannot silently turn authentication

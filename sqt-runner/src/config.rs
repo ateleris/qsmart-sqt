@@ -137,10 +137,29 @@ pub struct SonarQubeToolConfig {
     /// Name of the environment variable holding the authentication token.
     #[serde(default = "default_sonar_token_env")]
     pub token_env: String,
+
+    /// Connection timeout of a `SonarQube` API call, in seconds (default: 5).
+    /// A hung server cannot hold a job slot beyond this and the request
+    /// timeout below (#148).
+    #[serde(default = "default_sonar_connect_timeout_secs")]
+    pub connect_timeout_secs: u64,
+
+    /// Overall timeout of one `SonarQube` API request, in seconds (default:
+    /// 10); capped further by the job's own deadline (#148).
+    #[serde(default = "default_sonar_request_timeout_secs")]
+    pub request_timeout_secs: u64,
 }
 
 fn default_sonar_token_env() -> String {
     "SONAR_TOKEN".into()
+}
+
+fn default_sonar_connect_timeout_secs() -> u64 {
+    5
+}
+
+fn default_sonar_request_timeout_secs() -> u64 {
+    10
 }
 
 /// Container image for static analysis (`static.warnings`).
@@ -572,6 +591,14 @@ impl ServerConfig {
         if config.max_timeout_secs == 0 {
             anyhow::bail!("max_timeout_secs must be at least 1: a job asks for at least 1 s");
         }
+        if let Some(ref sonar) = config.docker.tools.sonarqube
+            && (sonar.connect_timeout_secs == 0 || sonar.request_timeout_secs == 0)
+        {
+            anyhow::bail!(
+                "docker.tools.sonarqube.connect_timeout_secs and request_timeout_secs must be \
+                 at least 1: a zero timeout would fail every query"
+            );
+        }
         if config.output_limits.max_stdout_bytes == 0 || config.output_limits.max_stderr_bytes == 0
         {
             anyhow::bail!(
@@ -674,6 +701,10 @@ pub struct ToolConfig {
     /// `SonarQube` token, read from the configured environment variable at
     /// startup.
     pub sonar_token: Option<String>,
+    /// `SonarQube` connection timeout (default 5 s, #148).
+    pub sonar_connect_timeout: std::time::Duration,
+    /// `SonarQube` overall request timeout (default 10 s, #148).
+    pub sonar_request_timeout: std::time::Duration,
     /// Static-analysis image; `None` disables static analysis.
     pub static_image: Option<String>,
 }
@@ -690,6 +721,18 @@ impl ToolConfig {
             coverage_image: tools.coverage.as_ref().map(|c| c.image.clone()),
             sonar_url: tools.sonarqube.as_ref().map(|s| s.url.clone()),
             sonar_token,
+            sonar_connect_timeout: std::time::Duration::from_secs(
+                tools
+                    .sonarqube
+                    .as_ref()
+                    .map_or_else(default_sonar_connect_timeout_secs, |s| s.connect_timeout_secs),
+            ),
+            sonar_request_timeout: std::time::Duration::from_secs(
+                tools
+                    .sonarqube
+                    .as_ref()
+                    .map_or_else(default_sonar_request_timeout_secs, |s| s.request_timeout_secs),
+            ),
             static_image: tools.static_analysis.as_ref().map(|s| s.image.clone()),
         }
     }
@@ -912,6 +955,62 @@ docker:
         assert_eq!(tc.sonar_url.as_deref(), Some("http://sonar:9000"));
         assert_eq!(tc.sonar_token.as_deref(), Some("secret-token"));
         unsafe { std::env::remove_var("MY_SONAR_TOKEN") };
+    }
+
+    /// `SonarQube` calls get configurable connect and request timeouts with
+    /// documented defaults (5 s / 10 s) (#148).
+    /// Verifies: SRS-INST-001
+    #[test]
+    fn sonarqube_timeouts_have_defaults_and_can_be_configured() {
+        let yaml = r"
+binary:
+  path: app
+docker:
+  tools:
+    sonarqube:
+      url: http://sonar:9000
+";
+        let config: ServerConfig = serde_saphyr::from_str(yaml).unwrap();
+        let sonar = config.docker.tools.sonarqube.as_ref().unwrap();
+        assert_eq!((sonar.connect_timeout_secs, sonar.request_timeout_secs), (5, 10));
+        let tc = ToolConfig::from_tools(&config.docker.tools);
+        assert_eq!(tc.sonar_connect_timeout, std::time::Duration::from_secs(5));
+        assert_eq!(tc.sonar_request_timeout, std::time::Duration::from_secs(10));
+
+        let yaml = r"
+binary:
+  path: app
+docker:
+  tools:
+    sonarqube:
+      url: http://sonar:9000
+      connect_timeout_secs: 2
+      request_timeout_secs: 3
+";
+        let config: ServerConfig = serde_saphyr::from_str(yaml).unwrap();
+        let sonar = config.docker.tools.sonarqube.as_ref().unwrap();
+        assert_eq!((sonar.connect_timeout_secs, sonar.request_timeout_secs), (2, 3));
+    }
+
+    /// A zero `SonarQube` timeout is refused when the configuration loads, not
+    /// left to fail every query at run time (#148).
+    /// Verifies: SRS-FUNC-002
+    #[test]
+    fn a_zero_sonarqube_timeout_is_refused_at_load() {
+        for field in ["connect_timeout_secs: 0", "request_timeout_secs: 0"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sqt-runner.yaml");
+            std::fs::write(
+                &path,
+                format!(
+                    "binary:\n  path: app\nrunner_hardware:\n  target_id: t\n\
+                     docker:\n  tools:\n    sonarqube:\n      url: http://sonar:9000\n      {field}\n"
+                ),
+            )
+            .unwrap();
+            let err = ServerConfig::load(&path).expect_err("a zero timeout is refused");
+            assert!(format!("{err:#}").contains("timeout"), "{err:#}");
+        }
     }
 
     /// Verifies: SRS-INST-001

@@ -56,6 +56,27 @@ const BASELINE_SDOC: &str = "[DOCUMENT]\nTITLE: E2E requirements\n\n\
 /// Kills the Runner when the test ends, however it ends.
 struct RunnerProcess(Child);
 
+impl RunnerProcess {
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+
+    /// Wait up to `within` for the Runner process to exit, returning its exit
+    /// status if it did.
+    fn wait_exit(&mut self, within: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Ok(Some(status)) = self.0.try_wait() {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
 impl Drop for RunnerProcess {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -63,9 +84,81 @@ impl Drop for RunnerProcess {
     }
 }
 
+/// A container the test creates, removed when it drops, however the test ends.
+struct Container(String);
+
+impl Drop for Container {
+    fn drop(&mut self) {
+        let _ = Command::new("docker").args(["rm", "-f", &self.0]).output();
+    }
+}
+
+fn docker_stdout(args: &[&str]) -> String {
+    let out = Command::new("docker").args(args).output().expect("run docker");
+    assert!(
+        out.status.success(),
+        "docker {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// The IDs of containers whose name belongs to job `job_id`
+/// (`sqt-<job id>-<n>`, #148). Empty once the job's container is gone.
+fn containers_of_job(job_id: &str) -> Vec<String> {
+    let filter = format!("name=^/sqt-{job_id}-");
+    let out = Command::new("docker")
+        .args(["ps", "-aq", "--filter", &filter])
+        .output()
+        .expect("run docker ps");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Wait until job `job_id` has a container (the running binary's container or
+/// a tool's), up to `within`.
+async fn wait_for_job_container(job_id: &str, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        if !containers_of_job(job_id).is_empty() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Wait until job `job_id` is `running`, up to `within`.
+async fn wait_until_running(
+    client: &ApiClient,
+    job_id: &str,
+    within: Duration,
+) -> JobStatusResponse {
+    let deadline = Instant::now() + within;
+    loop {
+        let status = client.get_job_status(job_id).await.expect("job status");
+        if status.status == JobStatus::Running {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "job never started: {status:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A fresh directory for one test. Tests run in parallel, each with its own
+/// Runner and workspace root, so a directory per test keeps their files,
+/// workspace sweeps and `sqt.runner` labels apart.
 fn workdir() -> (Option<tempfile::TempDir>, PathBuf) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(dir) = std::env::var("SQT_E2E_WORKDIR") {
-        let path = PathBuf::from(dir).join(format!("e2e-{}", std::process::id()));
+        let path = PathBuf::from(dir).join(format!("e2e-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         (None, path)
     } else {
@@ -468,4 +561,165 @@ async fn an_input_outside_the_allowed_directories_is_refused() {
     assert!(!message.contains(&dir.join("inputs").display().to_string()), "{message}");
 
     assert!(client.submit_job(&request("/".to_string())).await.is_err(), "`/` is no input");
+}
+
+/// Cancelling a running job kills and removes its container and its workspace,
+/// and the job ends `cancelled` (#148, SRS-OPS-008).
+/// Verifies: SRS-OPS-008
+#[tokio::test]
+#[ignore = "needs Docker; run with --ignored"]
+async fn cancelling_a_running_job_removes_its_container_and_workspace() {
+    let (_tmp, dir) = workdir();
+    let (_runner, url) = start_runner(&dir, None);
+    let client = ApiClient::new(&url, None, ClientOptions::default()).unwrap();
+    let slow = dir.join("inputs/slow.txt");
+    write(&slow, "slow\n");
+    let request = JobRequest {
+        use_case: WorkloadType::Regression,
+        input: Some(serde_json::Value::from(slow.display().to_string())),
+        repetitions: 1,
+        instrumentation: Instrumentation::None,
+        mode: MeasurementMode::Latency,
+        warmup_repetitions: None,
+        timeout_secs: Some(60),
+        tags: None,
+    };
+    let id = client.submit_job(&request).await.expect("job accepted");
+    wait_until_running(&client, &id, Duration::from_mins(1)).await;
+    assert!(wait_for_job_container(&id, Duration::from_secs(30)).await, "container never started");
+
+    let cancelled = client.cancel_and_settle(&id, Duration::from_mins(1)).await.expect("cancelled");
+    assert_eq!(cancelled.status, JobStatus::Cancelled, "{cancelled:?}");
+    assert_eq!(cancelled.error.as_ref().unwrap().code, JobErrorCode::Cancelled);
+
+    // The container and workspace are removed once the job ended.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let container_left = !containers_of_job(&id).is_empty();
+        let workspace_left = dir.join("runner-workspace").join(&id).exists();
+        if !container_left && !workspace_left {
+            break;
+        }
+        assert!(Instant::now() < deadline, "leftover container or workspace for {id}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The Runner still serves the next job after the cancel.
+    let normal = dir.join("inputs/normal.txt");
+    write(&normal, "normal\n");
+    let next = JobRequest {
+        input: Some(serde_json::Value::from(normal.display().to_string())),
+        ..request
+    };
+    let id = client.submit_job(&next).await.expect("next job accepted");
+    let status = client.wait_for_job(&id, Duration::from_mins(2)).await.expect("next job ends");
+    assert_eq!(status.status, JobStatus::Complete, "{status:?}");
+}
+
+/// On SIGTERM the Runner stops accepting jobs, cancels the running job and the
+/// queued jobs, removes the running job's container and workspace, and exits
+/// within the grace period (#148, SRS-OPS-008).
+/// Verifies: SRS-OPS-008
+#[tokio::test]
+#[ignore = "needs Docker; run with --ignored"]
+async fn graceful_shutdown_cancels_running_and_queued_jobs() {
+    let (_tmp, dir) = workdir();
+    let (mut runner, url) = start_runner(&dir, None);
+    let client = ApiClient::new(&url, None, ClientOptions::default()).unwrap();
+    let slow = dir.join("inputs/slow.txt");
+    write(&slow, "slow\n");
+    let request = JobRequest {
+        use_case: WorkloadType::Regression,
+        input: Some(serde_json::Value::from(slow.display().to_string())),
+        repetitions: 1,
+        instrumentation: Instrumentation::None,
+        mode: MeasurementMode::Latency,
+        warmup_repetitions: None,
+        timeout_secs: Some(60),
+        tags: None,
+    };
+    let running = client.submit_job(&request).await.expect("job accepted");
+    wait_until_running(&client, &running, Duration::from_mins(1)).await;
+    assert!(
+        wait_for_job_container(&running, Duration::from_secs(30)).await,
+        "container never started"
+    );
+    let queued = client.submit_job(&request).await.expect("queued job accepted");
+
+    let killed = Command::new("kill")
+        .args(["-TERM", &runner.pid().to_string()])
+        .status()
+        .expect("send SIGTERM");
+    assert!(killed.success(), "cannot send SIGTERM");
+    let status = runner.wait_exit(Duration::from_secs(35)).expect("the Runner exits after SIGTERM");
+    assert!(status.success(), "a graceful shutdown exits 0: {status:?}");
+
+    // The running job's container and workspace are gone; the queued job never
+    // started a container. The workspace root holds no leftover directory.
+    assert!(containers_of_job(&running).is_empty(), "the running job's container remains");
+    assert!(containers_of_job(&queued).is_empty(), "the queued job never ran");
+    assert!(!dir.join("runner-workspace").join(&running).exists());
+    assert!(!dir.join("runner-workspace").join(&queued).exists());
+    let left: Vec<_> = std::fs::read_dir(dir.join("runner-workspace"))
+        .expect("workspace root exists")
+        .filter_map(Result::ok)
+        .collect();
+    assert!(left.is_empty(), "leftover workspace entries: {left:?}");
+}
+
+/// At startup the Runner removes the leftover `sqt-*` containers carrying its
+/// own `sqt.runner` label and stale workspace directories, and leaves another
+/// Runner's containers alone (#148).
+/// Verifies: SRS-OPS-008
+#[tokio::test]
+#[ignore = "needs Docker; run with --ignored"]
+async fn startup_sweep_removes_only_this_runners_leftovers() {
+    let (_tmp, dir) = workdir();
+    let pulled = Command::new("docker").args(["pull", "-q", RUN_IMAGE]).status().unwrap();
+    assert!(pulled.success(), "cannot pull {RUN_IMAGE}");
+    let workspace = dir.join("runner-workspace");
+    let runner_label = workspace.display().to_string();
+    let stale_name = format!("sqt-stale-{}", std::process::id());
+    let foreign_name = format!("sqt-foreign-{}", std::process::id());
+    let label = format!("sqt.runner={runner_label}");
+    let foreign_label = format!("sqt.runner=/some/other/runner-{}", std::process::id());
+
+    // A leftover container of this Runner (its label is this Runner's
+    // workspace) and one of a different Runner on the same host.
+    docker_stdout(&[
+        "run",
+        "-d",
+        "--name",
+        &stale_name,
+        "--label",
+        &label,
+        RUN_IMAGE,
+        "sleep",
+        "300",
+    ]);
+    let _stale_guard = Container(stale_name.clone());
+    docker_stdout(&[
+        "run",
+        "-d",
+        "--name",
+        &foreign_name,
+        "--label",
+        &foreign_label,
+        RUN_IMAGE,
+        "sleep",
+        "300",
+    ]);
+    let _foreign_guard = Container(foreign_name.clone());
+    // And a stale workspace directory from the crashed run.
+    write(&workspace.join("stale-job/evidence.txt"), "x");
+
+    let (_runner, _url) = start_runner_with(&dir, RUN_IMAGE, None);
+
+    // The startup sweep ran before the Runner served; stale leftovers are gone,
+    // the other Runner's container is untouched.
+    assert!(docker_stdout(&["ps", "-aq", "--filter", &format!("name=^/{stale_name}$")]).is_empty());
+    assert!(
+        !docker_stdout(&["ps", "-aq", "--filter", &format!("name=^/{foreign_name}$")]).is_empty()
+    );
+    assert!(!workspace.join("stale-job").exists(), "the stale workspace directory is gone");
 }
