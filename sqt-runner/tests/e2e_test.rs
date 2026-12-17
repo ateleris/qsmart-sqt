@@ -24,10 +24,14 @@ use std::{
 };
 
 use sqt_reporter::{
-    api::ApiClient,
+    api::{ApiClient, client::ClientOptions},
     config, evidence, orchestrator, outputs,
     report::{OutcomeKind, Report},
     specs,
+};
+use sqt_types::{
+    Instrumentation, JobErrorCode, JobRequest, JobStatus, JobStatusResponse, MeasurementMode,
+    WorkloadType,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -83,7 +87,16 @@ fn free_port() -> u16 {
 fn start_runner(dir: &Path, valgrind_image: Option<&str>) -> (RunnerProcess, String) {
     let status = Command::new("docker").args(["pull", "-q", RUN_IMAGE]).status().unwrap();
     assert!(status.success(), "cannot pull {RUN_IMAGE}");
+    start_runner_with(dir, RUN_IMAGE, valgrind_image)
+}
 
+/// As [`start_runner`], with `run_image` as the image the binary runs in; the
+/// image must already be present locally.
+fn start_runner_with(
+    dir: &Path,
+    run_image: &str,
+    valgrind_image: Option<&str>,
+) -> (RunnerProcess, String) {
     let binary = dir.join("bin/fake-ml.sh");
     write(&binary, BINARY);
     #[cfg(unix)]
@@ -104,7 +117,7 @@ fn start_runner(dir: &Path, valgrind_image: Option<&str>) -> (RunnerProcess, Str
         &config,
         &format!(
             "backend: docker\nbinary:\n  path: {binary}\n  input_mode: stdin\n\
-             workspace: {workspace}\ndocker:\n  tools:\n    run:\n      image: {RUN_IMAGE}\n\
+             workspace: {workspace}\ndocker:\n  tools:\n    run:\n      image: {run_image}\n\
              {valgrind_tool}\
              docs:\n  directory: {docs}\nhardware:\n  type: cpu\n  os: busybox\n\
              runner_hardware:\n  target_id: e2e\n  toolchain_versions: {{}}\n",
@@ -274,4 +287,79 @@ async fn orchestrator_against_the_reference_runner() {
     );
     assert_eq!(*outcome_of(&report, "REQ-E2E-PASS"), OutcomeKind::Pass);
     assert!(report.summary.is_gate_failure(), "an infrastructure error fails the gate");
+}
+
+/// Submit one plain job to `client` and wait for it to end.
+async fn run_one_job(client: &ApiClient) -> JobStatusResponse {
+    let request = JobRequest {
+        use_case: WorkloadType::Regression,
+        input: None,
+        repetitions: 1,
+        instrumentation: Instrumentation::None,
+        mode: MeasurementMode::Latency,
+        warmup_repetitions: None,
+        timeout_secs: Some(60),
+        tags: None,
+    };
+    let id = client.submit_job(&request).await.expect("job accepted");
+    client.wait_for_job(&id, Duration::from_mins(2)).await.expect("job ends")
+}
+
+/// A job whose binary never ran is `failed` with `EXECUTION_ERROR`, reports no
+/// figure at all, and says on its message what stopped the binary.
+fn assert_never_ran(status: &JobStatusResponse, evidence: &str) {
+    assert_eq!(status.status, JobStatus::Failed, "{status:?}");
+    let error = status.error.as_ref().expect("a failed job says why");
+    assert_eq!(error.code, JobErrorCode::ExecutionError, "{error:?}");
+    assert!(error.message.contains("never ran"), "{}", error.message);
+    assert!(error.message.contains(evidence), "message {:?} names {evidence}", error.message);
+    assert_eq!(status.metrics.return_code, None, "no exit code is the binary's");
+    assert_eq!(status.metrics.time_avg_ms, None, "nothing was measured");
+    assert_eq!(status.metrics.memory_peak_rss_kb, None, "nothing was measured");
+    assert!(status.output.is_none(), "a job that never ran has no output");
+}
+
+/// Runner side of #144: a binary that never ran fails the job with
+/// `EXECUTION_ERROR` instead of completing with metrics — a non-executable
+/// binary, a missing binary, and an image that is gone when the job runs. No
+/// one of them may report a `return_code`, a time or a memory figure, since
+/// those would let a timing- or memory-only spec PASS.
+///
+/// Verifies: SRS-FUNC-005, SRS-REL-002, SRS-OPS-001
+#[tokio::test]
+#[ignore = "needs Docker; run with --ignored"]
+async fn a_binary_that_never_ran_fails_the_job() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (_tmp, dir) = workdir();
+    let binary_dir = dir.join("never-ran");
+    let (_runner, url) = start_runner(&binary_dir, None);
+    let client = ApiClient::new(&url, None, ClientOptions::default()).unwrap();
+    let binary = binary_dir.join("bin/fake-ml.sh");
+
+    // Not executable: the shell of the run container cannot start it. The run
+    // image has no GNU time, so the shell itself reports the failure.
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let status = run_one_job(&client).await;
+    assert_never_ran(&status, "Permission denied");
+
+    // Gone: the shell reports the command as not found.
+    std::fs::remove_file(&binary).unwrap();
+    let status = run_one_job(&client).await;
+    assert_never_ran(&status, "not found");
+
+    // An image the Runner accepted at preflight that is gone when the job
+    // runs: `docker run` fails before any container exists. A tag of its own
+    // names the image, so removing it leaves the other tests' image in place.
+    let gone_dir = dir.join("gone-image");
+    std::fs::create_dir_all(&gone_dir).unwrap();
+    let gone_image = "sqt-e2e-gone:latest";
+    let tag = Command::new("docker").args(["tag", RUN_IMAGE, gone_image]).status().unwrap();
+    assert!(tag.success(), "cannot tag {RUN_IMAGE} as {gone_image}");
+    let (_gone_runner, gone_url) = start_runner_with(&gone_dir, gone_image, None);
+    let gone_client = ApiClient::new(&gone_url, None, ClientOptions::default()).unwrap();
+    let removed = Command::new("docker").args(["rmi", gone_image]).status().unwrap();
+    assert!(removed.success(), "cannot remove the tag {gone_image}");
+    let status = run_one_job(&gone_client).await;
+    assert_never_ran(&status, "docker run failed");
 }

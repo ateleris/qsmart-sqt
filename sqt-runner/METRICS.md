@@ -27,12 +27,23 @@ their own.
   instrumented binary.
 - **`timed_out`, `failed`, `cancelled`.** A job that does not complete reports
   no figures at all.
+- **A binary that never ran fails the job.** The `return_code` is the
+  binary's own exit code, never docker's. When the `docker run` call ends with
+  docker's failure codes 125 to 127 and its stderr says docker, the
+  container's shell or GNU time could not start the binary (missing or
+  non-executable binary, missing or bad image, `exec format error`), the job
+  ends `failed` with `EXECUTION_ERROR` and reports no figure — no exit code,
+  no time, no memory — instead of measuring the failed start (#144). The exit
+  code alone does not decide this, as the binary under test may exit with 125
+  to 127 itself; the evidence on stderr is required. GNU time cannot exec the
+  binary and still prints its report, with exit 127: its
+  `/usr/bin/time: cannot run ./app: …` line marks that run the same way.
 
 ## Execution
 
 | Metric | Method | `null` when |
 |---|---|---|
-| `return_code` | Exit code of the last measured run, as the run container reports it. | The container reported no exit code. |
+| `return_code` | Exit code of the last measured run, as the run container reports it — never the `docker run` call's own failure code, which fails the job (#144). | The container reported no exit code. |
 | `time.avg_ms` | Mean over the measured runs of GNU time's (`/usr/bin/time -v`, inside the run container) "Elapsed (wall clock) time" of the binary, so container start-up is excluded. Resolution 10 ms. Without GNU time in the image, the outer `docker run` wall clock is used instead, which includes container start-up. | Never for a completed job. |
 | `time.latency_p50_ms` / `_p95_ms` / `_p99_ms` | Nearest-rank percentiles of the runs' elapsed times (as for `time.avg_ms`). | `mode: throughput`, or fewer than 2 / 20 / 100 measured runs. |
 | `time.throughput_fps` | Inference results of all measured runs divided by their total elapsed time. The results of a run are the length of the JSON array the binary writes to stdout, else 1. | `mode: latency`. |

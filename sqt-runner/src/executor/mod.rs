@@ -55,6 +55,21 @@ impl std::fmt::Display for BuildFailed {
 
 impl std::error::Error for BuildFailed {}
 
+/// The binary under test never ran (#144): `docker run`, the container's
+/// shell or GNU time could not start it, so the exit code is not the binary's
+/// and there are no figures to report. The job ends `failed` with
+/// `EXECUTION_ERROR`.
+#[derive(Debug)]
+pub struct BinaryNotRun(pub String);
+
+impl std::fmt::Display for BinaryNotRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BinaryNotRun {}
+
 /// The tool of the job's instrumentation failed after the binary ran (#65):
 /// the job ends `failed` with `TOOL_ERROR`, `details.tool` naming the tool.
 #[derive(Debug)]
@@ -85,7 +100,7 @@ pub fn job_error(error: &anyhow::Error) -> JobError {
         if cause.is::<TimedOut>() {
             return JobError::new(JobErrorCode::Timeout, message);
         }
-        if cause.is::<BuildFailed>() {
+        if cause.is::<BuildFailed>() || cause.is::<BinaryNotRun>() {
             return JobError::new(JobErrorCode::ExecutionError, message);
         }
         if let Some(tool) = cause.downcast_ref::<ToolFailed>() {
