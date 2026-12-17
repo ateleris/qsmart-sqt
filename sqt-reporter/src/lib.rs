@@ -25,6 +25,7 @@ pub mod metrics;
 pub mod orchestrator;
 pub mod outputs;
 pub mod preflight;
+pub mod progress;
 pub mod report;
 pub mod schema;
 pub mod signals;

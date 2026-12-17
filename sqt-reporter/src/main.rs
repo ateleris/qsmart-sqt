@@ -7,9 +7,10 @@
 use anyhow::Result;
 use clap::Parser;
 use sqt_reporter::cli::{Cli, Commands, SchemaKind};
+use sqt_reporter::progress::Step;
 use sqt_reporter::{
-    api, config, console, evidence, orchestrator, outputs, preflight, report, schema, signals,
-    specs,
+    api, config, console, evidence, orchestrator, outputs, preflight, progress, report, schema,
+    signals, specs,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -34,123 +35,180 @@ async fn main() -> Result<()> {
         .init();
 
     match cli.command {
-        Commands::Schema { schema: kind } => print_schema(kind),
-
-        Commands::Preflight { config } => {
-            let cfg = config::load_config(&config)?;
-            cfg.print_summary();
-
-            let client = build_client(&cfg)?;
-
-            match preflight::preflight(&cfg, &client).await {
-                Ok(()) => {
-                    tracing::info!("Pre-flight OK");
-                }
-                Err(e) => {
-                    console::error(format_args!("Pre-flight FAILED: {e}"));
-                    std::process::exit(1);
-                }
-            }
+        Commands::Schema { schema: kind } => {
+            print_schema(kind);
+            Ok(())
         }
+        Commands::Preflight { config } => preflight_command(&config).await,
+        Commands::Run { config, output, preflight } => {
+            run_command(&config, output.as_deref(), preflight).await
+        }
+    }
+}
 
-        Commands::Run { config, output, preflight: do_preflight } => {
-            let cfg = config::load_config(&config)?;
-            // Refuse a bad `-o` target at startup, before any job is
-            // submitted (#157).
-            if let Some(path) = output.as_deref() {
-                outputs::validate_report_copy(path)?;
-            }
-            cfg.print_summary();
+/// `sqt preflight`: the pre-flight checks and the progress lines of the steps
+/// they perform (SRS-OPS-007, SRS-FUNC-012).
+async fn preflight_command(config: &std::path::Path) -> Result<()> {
+    let cfg = config::load_config(config)?;
+    cfg.print_summary();
 
-            let specs = specs::loader::load_specs(
-                &cfg.test_specs.files,
-                cfg.runner.job_timeout_secs,
-                cfg.runner.job_safety_timeout_secs,
-            )?;
-            if specs.is_empty() {
-                tracing::warn!("No specs defined - nothing to run");
+    let client = build_client(&cfg)?;
+
+    match preflight::preflight(&cfg, &client).await {
+        Ok(()) => {
+            tracing::info!("Pre-flight OK");
+            Ok(())
+        }
+        Err(e) => {
+            console::error(format_args!("Pre-flight FAILED: {e}"));
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `sqt run`: one qualification run, or its pre-flight check.
+async fn run_command(
+    config: &std::path::Path,
+    output: Option<&std::path::Path>,
+    do_preflight: bool,
+) -> Result<()> {
+    let cfg = config::load_config(config)?;
+    // Refuse a bad `-o` target at startup, before any job is submitted (#157).
+    if let Some(path) = output {
+        outputs::validate_report_copy(path)?;
+    }
+    cfg.print_summary();
+
+    let specs = specs::loader::load_specs(
+        &cfg.test_specs.files,
+        cfg.runner.job_timeout_secs,
+        cfg.runner.job_safety_timeout_secs,
+    )?;
+    if specs.is_empty() {
+        tracing::warn!("No specs defined - nothing to run");
+        progress::halted(
+            Step::ConfigAndSpecs,
+            format!(
+                "project {} {} declares no specification in test_specs.files",
+                cfg.project.name, cfg.project.version
+            ),
+            "add at least one specification file to test_specs.files, then re-run; nothing was \
+             submitted",
+        );
+        return Ok(());
+    }
+
+    // -----------------------------------------------------------------------
+    // Graceful shutdown: SIGTERM + Ctrl-C (SRS-OPS-008)
+    // -----------------------------------------------------------------------
+    let (token, abort) = spawn_signal_handler();
+
+    let client = build_client(&cfg)?;
+
+    if do_preflight {
+        match preflight::preflight(&cfg, &client).await {
+            Ok(()) => {
+                tracing::info!("Pre-flight OK");
                 return Ok(());
             }
-
-            // ---------------------------------------------------------------
-            // Graceful shutdown: SIGTERM + Ctrl-C (SRS-OPS-008)
-            // ---------------------------------------------------------------
-            let (token, abort) = spawn_signal_handler();
-
-            let client = build_client(&cfg)?;
-
-            if do_preflight {
-                match preflight::preflight(&cfg, &client).await {
-                    Ok(()) => {
-                        tracing::info!("Pre-flight OK");
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        console::error(format_args!("Pre-flight FAILED: {e}"));
-                        std::process::exit(1);
-                    }
-                }
-            }
-
-            // Everything this run writes goes into its own directory (SRS-FUNC-008).
-            let run_dir = evidence::RunDir::create(&cfg.report.output_dir)?;
-            let mut ev_store = evidence::EvidenceStore::new(run_dir)?;
-
-            let run =
-                orchestrator::run_with_abort(&specs, &client, &cfg, token, abort, &mut ev_store)
-                    .await;
-            let (mut result, provenance, stopped) = match run {
-                Ok((result, provenance)) => (result, provenance, None),
-                Err(stopped) => {
-                    // The run stopped before any specification was evaluated.
-                    // The report and the summary still list every specification,
-                    // as blocked (SRS-OPS-003, SRS-FUNC-009).
-                    let reason = stopped.to_string();
-                    let (result, provenance) = orchestrator::blocked_run(
-                        &specs,
-                        &cfg,
-                        &reason,
-                        stopped.version.as_ref(),
-                        stopped.interrupted,
-                        stopped.requirement_set,
-                        stopped.discovery,
-                    );
-                    (result, provenance, Some(reason))
-                }
-            };
-            orchestrator::persist_runner_responses(&client, &mut ev_store);
-
-            let (rep, written) = outputs::write_run_outputs(
-                &mut result,
-                provenance,
-                &mut ev_store,
-                output.as_deref(),
-            );
-            report::print_terminal(&rep, &written.run_dir);
-            let code = report::exit_code(result.interrupted, &rep.summary);
-            if let Some(reason) = &stopped {
-                console::line(format_args!("Run stopped before evaluation: {reason}"));
-                // A run a termination signal stopped exits like any interrupted
-                // run (SRS-OPS-008).
-                std::process::exit(code);
-            }
-            tracing::info!("Report: {}", written.report_json.display());
-            if let Some(ref path) = output {
-                tracing::info!("Report copied to {}", path.display());
-            }
-            tracing::info!("QDP bundle: {}", written.qdp.display());
-
-            // Exit code 2 for interrupted, 1 for any failed, infra-errored,
-            // not-supported or un-signalled-cancelled spec, or an evidence or
-            // output write failure (#157), and 0 only when everything passed
-            // and every output was written (SRS-OPS-001/006).
-            if code != 0 {
-                std::process::exit(code);
+            Err(e) => {
+                console::error(format_args!("Pre-flight FAILED: {e}"));
+                std::process::exit(1);
             }
         }
     }
 
+    // Step 1: the configuration and the specifications are loaded and
+    // validated (SRS-FUNC-012). `run --preflight` reports this step from the
+    // pre-flight checks instead.
+    progress::ok(
+        Step::ConfigAndSpecs,
+        format!(
+            "project {} {} is valid and {} specification(s) were loaded from test_specs.files",
+            cfg.project.name,
+            cfg.project.version,
+            specs.len()
+        ),
+    );
+
+    // Everything this run writes goes into its own directory (SRS-FUNC-008).
+    let run_dir = evidence::RunDir::create(&cfg.report.output_dir)?;
+    let mut ev_store = evidence::EvidenceStore::new(run_dir)?;
+
+    let run =
+        orchestrator::run_with_abort(&specs, &client, &cfg, token, abort, &mut ev_store).await;
+    let (mut result, provenance, stopped) = match run {
+        Ok((result, provenance)) => (result, provenance, None),
+        Err(stopped) => {
+            // The run stopped before any specification was evaluated. The
+            // report and the summary still list every specification, as
+            // blocked (SRS-OPS-003, SRS-FUNC-009).
+            let reason = stopped.to_string();
+            let (result, provenance) = orchestrator::blocked_run(
+                &specs,
+                &cfg,
+                &reason,
+                stopped.version.as_ref(),
+                stopped.interrupted,
+                stopped.requirement_set,
+                stopped.discovery,
+            );
+            (result, provenance, Some(reason))
+        }
+    };
+    orchestrator::persist_runner_responses(&client, &mut ev_store);
+
+    let (rep, written) = outputs::write_run_outputs(&mut result, provenance, &mut ev_store, output);
+    report::print_terminal(&rep, &written.run_dir);
+    let code = report::exit_code(result.interrupted, &rep.summary);
+    report_outputs(&rep, &written, code);
+    if let Some(reason) = &stopped {
+        console::line(format_args!("Run stopped before evaluation: {reason}"));
+        // A run a termination signal stopped exits like any interrupted run
+        // (SRS-OPS-008).
+        std::process::exit(code);
+    }
+    tracing::info!("Report: {}", written.report_json.display());
+    if let Some(path) = output {
+        tracing::info!("Report copied to {}", path.display());
+    }
+    tracing::info!("QDP bundle: {}", written.qdp.display());
+
+    // Exit code 2 for interrupted, 1 for any failed, infra-errored,
+    // not-supported or un-signalled-cancelled spec, or an evidence or output
+    // write failure (#157), and 0 only when everything passed and every output
+    // was written (SRS-OPS-001/006).
+    if code != 0 {
+        std::process::exit(code);
+    }
     Ok(())
+}
+
+/// The last process step's progress line (SRS-FUNC-012): what was written
+/// where, and — when a write failed — the intervention that names it.
+fn report_outputs(rep: &report::Report, written: &outputs::RunOutputs, code: i32) {
+    if rep.summary.output_errors.is_empty() {
+        progress::ok_end(
+            Step::ReportAndEvidence,
+            format!(
+                "report.json, report.pdf, traceability, the evidence bundle with its manifest, \
+                 qdp.zip and the COMPLETE marker are in {}",
+                written.run_dir.display()
+            ),
+            format!("end of run — see the terminal summary above; exit code {code}"),
+        );
+    } else {
+        progress::failed(
+            Step::ReportAndEvidence,
+            format!(
+                "{} output(s) or evidence file(s) could not be written: {}",
+                rep.summary.output_errors.len(),
+                rep.summary.output_errors.join("; ")
+            ),
+            "check the permissions and the free space of the evidence directory (report.output_dir); \
+             a run directory without its COMPLETE marker is incomplete",
+        );
+    }
 }
 
 /// The Runner client for `cfg`: the bearer token from the environment variable

@@ -126,6 +126,33 @@ redacted from every response the reporter records (even when a Runner echoes
 it), and from the report, PDF, traceability files, QDP archive and terminal
 output (SRS-OPS-005).
 
+## What the operator sees
+
+The reporter guides the operator through the qualification process itself: each
+process step prints one progress line at the default log level, naming the step,
+its outcome, and what happens next or what the operator must do:
+
+```
+step 4/9 Specification coverage check (SRS-FUNC-018): OK — all 12 testable requirement(s) have a specification (12 specification(s) loaded); next: step 5/9 Job execution and measurement (SRS-SEC-003 activity 3); no action needed
+step 5/9 Job execution and measurement (SRS-SEC-003 activity 3): FAILED — 3 of 12 job(s) failed in 41.2s: job-4, job-7, job-9; next: step 6/9 External verification-activity triggering (SRS-SEC-003 activity 4); intervention: check that the Runner is healthy and inspect its logs; the failed job's error code and message are in the report as INFRA_ERROR
+```
+
+The steps are the activities of SRS-SEC-003: configuration and specifications,
+Runner contract version check, requirements discovery and baseline,
+specification coverage check, job execution and measurement, external
+verification-activity triggering, API-profile qualification, constraint
+evaluation, and report/evidence/traceability/QDP. The two activities the SQT
+does not perform yet — triggering verification activities and API-profile
+qualification — are named as `NOT PERFORMED` where a run reaches them.
+
+A blocked step says why the run stopped and names the intervention: a coverage
+check lists the requirement UIDs that need a specification; a failed job points
+at the Runner's health and logs; a failed output write points at the evidence
+directory. While jobs run, every job prints a line as it finishes and a count of
+jobs done, running and queued follows every 30 s. `preflight` prints the same
+lines for the steps it performs and ends with `end of pre-flight — no job was
+submitted`. The lines share the reporter's log output; `-q` silences them.
+
 ## Documentation
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — target design.

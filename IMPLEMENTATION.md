@@ -184,7 +184,31 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   if a termination signal had arrived it exits 2 like any interrupted run. A
   stop after discovery carries the requirement set and discovery record
   through `RunStopped`, so the blocked report keeps its `discovery` block and
-  the matrix is written with `Uncovered` rows (#158); per-step progress logging (a start on SRS-FUNC-012, operator guidance).
+  the matrix is written with `Uncovered` rows (#158). It emits the operator
+  progress signal of every process step it performs (see **Progress** below,
+  SRS-FUNC-012).
+- **Progress** (`progress.rs`, SRS-FUNC-012): the qualification process of
+  SRS-SEC-003 is a `Step` enum in run order — configuration and specifications
+  (activity 2), Runner contract version check, requirements discovery and
+  baseline (activity 1), specification coverage check, job execution and
+  measurement (activity 3), external verification-activity triggering
+  (activity 4, `NOT PERFORMED`, #62), API-profile qualification (activity 5,
+  `NOT PERFORMED`, #161-#163), constraint evaluation (activities 6 and 7) and
+  report/evidence/traceability/QDP (activity 8). The two activities the SQT
+  does not perform yet stay in the step list and get a `NOT PERFORMED` line
+  where the run reaches them, never silently skipped. Each step emits one line
+  at INFO — `step 3/9 Requirements discovery and baseline (SRS-SEC-003
+  activity 1): OK — …; next: step 4/9 …; no action needed` — naming the step,
+  its outcome and the next step, the required intervention, or (for a step
+  that stops the run) the intervention alone: a blocked coverage check names
+  the uncovered UIDs and the spec file to add, a failed job names the Runner
+  health and logs, a failed output write names the evidence directory. While
+  the jobs run, every job emits a line as it finishes (not after all have
+  finished) and a periodic line (`N of M job(s) done, K running, Q queued`)
+  goes out every 30 s. `preflight` emits the same lines for the steps it
+  performs (configuration and specifications, version check, discovery,
+  coverage check) and
+  ends with `next: end of pre-flight — no job was submitted`.
 - **Accuracy/precision** (`accuracy/`): client-side accuracy metrics and
   element-wise precision comparison against spec-declared references (SRS-FUNC-016,
   SRS-FUNC-017), fed by the output the runner now returns. Classification
@@ -459,8 +483,7 @@ and the Runner-declared concurrency bound, SRS-FUNC-014/015 and the closed
 instrumentation set, LLR-DER-004 and instrumentation refusal).
 
 **SQT-SW-1 requirements without a test yet** (the fulfilment matrix lists them on
-in every CI run): FUNC-011, FUNC-012, FUNC-014, FUNC-021, FUNC-022, FUNC-023,
-HF-002. Among them:
+in every CI run): FUNC-014, FUNC-021, FUNC-022, FUNC-023, HF-002. Among them:
 - API-profile qualification (SRS-FUNC-021 to SRS-FUNC-023): declared API profile,
   generic workload set, coverage report; target design in `ARCHITECTURE.md` §4.7.
 - Triggering verification activities through the Runner API (SRS-FUNC-014/015):
