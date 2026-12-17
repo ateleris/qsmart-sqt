@@ -85,7 +85,7 @@ info:
     2. `GET /api/v1/docs`: required before the first job submission. It
        establishes the requirement baseline (SRS-FUNC-018).
     3. `POST /api/v1/jobs` and `GET /api/v1/jobs/{job_id}`: any number of
-       times.
+       times; `POST /api/v1/jobs/{job_id}/cancel` to end a session early.
 
     HTTP carries no session state, so a Runner does not enforce the sequence:
     it answers every authenticated request on its own and does not refuse a
@@ -301,9 +301,11 @@ paths:
 
         The job is placed in the Runner's queue. The client receives a job ID
         immediately (status: `accepted`) and polls until the job reaches a
-        terminal state (`complete`, `timed_out` or `failed`). Only one job executes at a
-        time; queued jobs wait with status `accepted` and a `queue_position`
-        indicating their place in the queue.
+        terminal state (`complete`, `timed_out`, `failed` or `cancelled`). A
+        Runner executes jobs one at a time or several at once (see
+        `max_concurrent_jobs` in `GET /api/v1/version`); queued jobs wait with
+        status `accepted` and a `queue_position` indicating their place in the
+        queue.
       tags: [Jobs]
       requestBody:
         required: true
@@ -438,7 +440,7 @@ paths:
                         - {label: "solar_panel", confidence: 0.971}
                       outputs_checksum: "a3f1c2d4e5b6..."
                 pixel_segmentation_complete:
-                  summary: Pixel segmentation - large output, only sample transferred
+                  summary: Pixel segmentation job - complete
                   value:
                     job_id: "job-def456"
                     use_case: "pixel_segmentation"
@@ -1167,7 +1169,8 @@ components:
             warm-up and the measured repetitions combined. When it is
             exceeded, the Runner stops the run, releases its resources and
             ends the job as `timed_out`, with `error` saying what timed out
-            and `metrics` holding what was measured before (often nothing).
+            and no metrics: a job that does not run to completion reports no
+            figures (see `JobStatusEnum`).
 
             Building the binary and the measurement tools (Valgrind, coverage,
             static analysis, ...) are not bounded by this value, so a slow
@@ -1775,8 +1778,8 @@ components:
           if the corresponding tool was unavailable or not configured.
         - `timed_out`: The binary's runs exceeded `timeout_secs` and were
           stopped. An ordinary run outcome (the ML-L was too slow), not an
-          infrastructure failure. `error` says what timed out; `metrics`
-          hold what was measured before.
+          infrastructure failure. `error` says what timed out; `metrics` are
+          all null (a job that does not complete reports no figures).
         - `failed`: Infrastructure-level failure; the job could not run.
           The `error` field contains a human-readable description.
         - `cancelled`: The client cancelled the job
@@ -1799,7 +1802,8 @@ components:
           description: |
             StrictDoc (`.sdoc`) files containing requirements. SQT Reporter
             parses these client-side to extract `[REQUIREMENT]` blocks, UIDs,
-            and `VERIFICATION` fields. May be empty if no `.sdoc` files are
+            and `VERIFICATION_METHOD` fields (falling back to the older
+            `VERIFICATION` field). May be empty if no `.sdoc` files are
             configured.
           items:
             $ref: "#/components/schemas/StrictdocDocument"
@@ -1838,8 +1842,9 @@ components:
           type: string
           description: |
             Full raw StrictDoc document text. SQT Reporter parses this
-            client-side to extract `[REQUIREMENT]` blocks, UIDs, titles,
-            statements, and `VERIFICATION` methods.
+            client-side to extract `[REQUIREMENT]` blocks, UIDs, titles, and
+            `VERIFICATION_METHOD` methods (falling back to the older
+            `VERIFICATION` field).
 
             The string is UTF-8 encoded and uses LF line endings. It may
             be large for documents with many requirements; no size limit is
@@ -1877,8 +1882,9 @@ components:
       additionalProperties: true
       description: |
         Optional structured context of an error, with free-form keys, e.g.
-        `{"field": "repetitions"}` for a validation error or
-        `{"tool": "valgrind"}` for a failed tool. A client shows it to the
+        `{"tool": "valgrind"}` for a failed tool. The reference Runner fills it
+        for a failed tool's `JobError` only, not for the validation errors of an
+        `ErrorResponse`, which carry a message alone. A client shows it to the
         operator as it is (SRS-REL-003); it does not depend on any key.
 
     JobError:
@@ -1940,7 +1946,11 @@ components:
                 - UNAUTHORIZED
                 - PAYLOAD_TOO_LARGE
                 - INTERNAL_ERROR
-              description: Machine-readable error code.
+              description: |
+                Machine-readable error code. `TIMEOUT` is reserved: no operation
+                returns it today; a job that outlasts `timeout_secs` ends
+                `timed_out` with `JobError.code` `TIMEOUT`, not an
+                `ErrorResponse`.
             message:
               type: string
               description: Human-readable error description.

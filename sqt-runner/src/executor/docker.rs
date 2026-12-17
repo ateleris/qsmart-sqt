@@ -726,7 +726,7 @@ pub enum InstrumentationPlan {
 /// | `valgrind` | a Valgrind image | timed runs, then one run under memcheck | `memory.leaks_bytes` |
 /// | `asan` | build mode (compiled with `-fsanitize=address`) | timed runs of the `ASan` binary | `memory.asan_errors`, `asan_findings` |
 /// | `gprof` | build mode (compiled with `-pg`) | timed runs of the profiled binary | `profile` (of the last run) |
-/// | `coverage` | build mode (compiled with `--coverage`) and a coverage image | timed runs of the gcov binary, then lcov | `coverage.line_pct` |
+/// | `coverage` | build mode (compiled with `--coverage`) and a coverage image | timed runs of the gcov binary, then lcov | `coverage.*` |
 ///
 /// # Errors
 ///

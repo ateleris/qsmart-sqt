@@ -527,7 +527,7 @@ pub struct JobStatusResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VersionResponse {
-    /// API major.minor version string, e.g. `"1.0"`.
+    /// API major.minor version string, e.g. `"2.1"`.
     pub api_version: String,
     /// Crate version of the runner binary (from `CARGO_PKG_VERSION`).
     pub runner_version: String,
@@ -682,7 +682,9 @@ pub enum ErrorCode {
     ValidationError,
     /// The resource, e.g. a job, does not exist (HTTP 404).
     NotFound,
-    /// An operation exceeded its time limit.
+    /// An operation exceeded its time limit. Reserved: no route returns this
+    /// today; a job that outlasts `timeout_secs` ends `timed_out` with
+    /// `JobErrorCode::Timeout`, not an `ErrorResponse`.
     Timeout,
     /// Missing or invalid credentials (HTTP 401).
     Unauthorized,

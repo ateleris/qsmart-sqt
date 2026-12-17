@@ -44,7 +44,7 @@ pub struct JobState {
     pub started_at: Option<String>,
     /// End of execution.
     pub completed_at: Option<String>,
-    /// Why the job did not complete (`failed` or `timed_out`).
+    /// Why the job did not complete (`failed`, `timed_out` or `cancelled`).
     pub error: Option<sqt_types::JobError>,
     /// Metrics, once the job has run.
     pub metrics: Option<JobMetrics>,

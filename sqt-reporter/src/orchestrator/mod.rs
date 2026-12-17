@@ -785,7 +785,8 @@ pub fn blocked_run(
 /// while jobs already submitted are still polled to completion, bounded by the
 /// Reporter's safety bound rather than by the job's own timeout, which bounds
 /// only the binary's runs (SRS-PERF-004, #115). `abort` (a second signal) also
-/// stops the polling at once.
+/// cancels each job on the Runner and settles it as `cancelled` rather than
+/// waiting for it ([`wait_or_cancel`]).
 ///
 /// A group's tooling jobs run one after the other after its primary job,
 /// under the same permit, and only if the primary job succeeded (#90, #103):

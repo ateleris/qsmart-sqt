@@ -23,7 +23,7 @@ STATEMENT: >>>
 All unit tests in the ML-L test suite shall pass. A minimum pass rate of
 100% is required for qualification.
 <<<
-VERIFICATION: Test
+VERIFICATION_METHOD: Test
 
 [FREETEXT]
 Results (replace with actual output from ML-L Provider test run):

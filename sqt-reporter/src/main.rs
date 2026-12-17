@@ -114,8 +114,8 @@ async fn main() -> Result<()> {
             }
             tracing::info!("QDP bundle: {}", written.qdp.display());
 
-            // Exit code 2 for interrupted, 1 for any failed or infra-errored
-            // spec (SRS-OPS-001/006), 0 only when everything passed.
+            // Exit code 2 for interrupted, 1 for any failed, infra-errored or
+            // not-supported spec (SRS-OPS-001/006), 0 only when everything passed.
             if result.interrupted {
                 std::process::exit(2);
             }
