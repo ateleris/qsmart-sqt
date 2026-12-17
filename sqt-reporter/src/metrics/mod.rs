@@ -21,9 +21,6 @@ pub enum Platform {
 /// What a specification runs and with which limits.
 #[derive(Debug, Clone)]
 pub struct Target {
-    /// Path of the binary under test. The Runner configures the binary, so the
-    /// Orchestrator leaves this empty; the report shows it as given.
-    pub binary: PathBuf,
     /// Execution platform; always [`Platform::Local`].
     pub platform: Platform,
     /// Input file of the specification, sent with the job.
@@ -38,7 +35,6 @@ pub struct Target {
 impl Default for Target {
     fn default() -> Self {
         Self {
-            binary: PathBuf::new(),
             platform: Platform::Local,
             input: None,
             working_dir: PathBuf::from("."),

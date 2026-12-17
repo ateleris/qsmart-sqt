@@ -113,6 +113,13 @@ allowed values and the loader's bounds (SRS-FUNC-013). Committed copies live in
 editor's YAML language server, as the `# yaml-language-server: $schema=...`
 hints in the examples do).
 
+The report and the traceability matrix both carry the run's provenance (SQT
+version, Runner version/target/OS/toolchain, project name/version and the
+effective config); the matrix lists every declared requirement and every
+project-declared result UID, with the constraint values; `traceability.json`
+and `traceability.txt` carry the same facts. A duplicate requirement UID declared
+by the Runner is kept once and recorded in the report's `discovery` block.
+
 Credentials live only in the environment variable named by `runner.token_env`;
 a `runner.url` with a user name or password is refused. The bearer token is
 redacted from every response the reporter records (even when a Runner echoes

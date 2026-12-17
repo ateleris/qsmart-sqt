@@ -372,7 +372,8 @@ async fn a_run_that_stops_before_evaluation_still_reports_every_spec() {
         .await
         .expect_err("an incompatible contract version stops the run");
     let reason = format!("{err:#}");
-    let (mut result, provenance) = orchestrator::blocked_run(&specs, &cfg, &reason, None, false);
+    let (mut result, provenance) =
+        orchestrator::blocked_run(&specs, &cfg, &reason, None, false, None, None);
     let (rep, written) = outputs::write_run_outputs(&mut result, provenance, &mut store, None);
     let text = report::render_terminal(&rep, &written.run_dir);
 
@@ -428,6 +429,8 @@ async fn a_stopped_run_keeps_the_runner_version_and_the_signal() {
         &stopped.to_string(),
         stopped.version.as_ref(),
         stopped.interrupted,
+        stopped.requirement_set,
+        stopped.discovery,
     );
     assert!(result.interrupted, "a signalled stop exits as interrupted");
     assert_eq!(provenance.runner_version, "0.1.0-test", "the Runner that refused is named");

@@ -178,10 +178,13 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   against the discovered requirement set, so it fails exactly when a run would
   be blocked before submitting a job (SRS-OPS-007).
   A run that stops before evaluation (incompatible contract
-  version, failed discovery) still writes its report and prints the summary
-  with every specification BLOCKED (SRS-OPS-003); its provenance names the
-  Runner when `/version` answered, and if a termination signal had arrived it
-  exits 2 like any interrupted run; per-step progress logging (a start on SRS-FUNC-012, operator guidance).
+  version, failed discovery, or an UNCOVERED requirement after discovery) still
+  writes its report and prints the summary with every specification BLOCKED
+  (SRS-OPS-003); its provenance names the Runner when `/version` answered, and
+  if a termination signal had arrived it exits 2 like any interrupted run. A
+  stop after discovery carries the requirement set and discovery record
+  through `RunStopped`, so the blocked report keeps its `discovery` block and
+  the matrix is written with `Uncovered` rows (#158); per-step progress logging (a start on SRS-FUNC-012, operator guidance).
 - **Accuracy/precision** (`accuracy/`): client-side accuracy metrics and
   element-wise precision comparison against spec-declared references (SRS-FUNC-016,
   SRS-FUNC-017), fed by the output the runner now returns. Classification
@@ -197,8 +200,11 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   declares (`GET /api/v1/docs`), drops requirements with `STATUS: Deleted`
   (withdrawn ones need no specification and are not in the matrix), classifies
   the rest by verification method and keeps the documents and attachments
-  verbatim as evidence. A failed fetch stops the run before any job is
-  submitted; an empty set proceeds with a diagnostic (SRS-FUNC-018).
+  verbatim as evidence. A duplicate UID across documents is kept once, logged
+  as a warning and recorded in `discovery.duplicate_uids` (#158). A failed
+  fetch stops the run before any job is submitted; an empty requirement set
+  (decided by the requirement count, not the document count) proceeds with a
+  diagnostic (SRS-FUNC-018, #158).
 - **Evidence / report / traceability** (`evidence/`, `report.rs`,
   `traceability/`, `outputs.rs`): one directory per run (`runs/<run_id>/`),
   Runner responses kept as evidence — submit and cancel responses, non-2xx/
@@ -212,18 +218,30 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   sanitised evidence names get a numeric suffix so the manifest has no
   duplicate ids, and a run directory ends with a `COMPLETE` marker (run id +
   manifest SHA-256) written last and only when every output was written;
-  `Report` (schema 2.1) with run id, manifest, per-spec evidence ids and
+  `Report` (schema 3.0, #158) with run id, manifest, per-spec evidence ids and
   workload type, specification and requirement counts (cancelled and
   not-supported counted apart), and
-  provenance (SRS-DATA-001/003); a failed evidence or output write is an
-  infrastructure failure collected in `summary.output_errors`, which fails the
-  gate (exit 1, or 2 if interrupted) while the remaining outputs are still
-  written (#157); JSON + PDF (`printpdf`, long lines word-wrapped) + terminal
-  outputs; `target.result_consistent` is taken from the primary job response and
-  combined over the requirement's jobs (all true → true, any false → false,
-  otherwise null), so a tooling or unavailable-metric outcome cannot hide it
-  (SRS-REL-004); dual-audience traceability matrix; `qdp.zip` of the run directory
-  (streamed entries, ZIP64, unreadable entry fails the archive).
+  provenance (SRS-DATA-001/003) carrying project name/version and the
+  sanitised config summary; each spec entry carries its measurement settings
+  (`repetitions`, `warmup_repetitions`, `mode`) and the always-empty
+  `target.binary` is gone (#158); an `INFRA_ERROR` or `CANCELLED` spec reports
+  one outcome per declared constraint with its metric, operator and threshold
+  (SRS-FUNC-009, #158); `target.result_consistent` is taken from the primary job
+  response and combined over the requirement's jobs (all true → true, any false →
+  false, otherwise null), so a tooling or unavailable-metric outcome cannot hide
+  it (SRS-REL-004); a failed evidence or
+  output write is an infrastructure failure collected in
+  `summary.output_errors`, which fails the gate (exit 1, or 2 if interrupted)
+  while the remaining outputs are still written (#157); JSON + PDF (`printpdf`,
+  long lines word-wrapped) + terminal outputs; dual-audience traceability
+  matrix (schema 3.0) built from the report and the requirement set as the
+  union of declared requirements and result UIDs — `unclassified` and
+  `project_declared` rows included, a compliant-by-declaration requirement's
+  spec results shown and a `FAIL` counted, per-requirement constraint values
+  and measurement settings, and the report's provenance — with the JSON and
+  text rendered from one shared fact set (#158, SRS-FUNC-010/018,
+  SRS-DATA-002/003); `qdp.zip` of the run directory (streamed entries, ZIP64,
+  unreadable entry fails the archive).
 - **CLI** (`cli.rs`, `main.rs`, `signals.rs`): `sqt run` and `sqt preflight` (also
   `run --preflight`); exit codes 0/1/2 via `report::exit_code`, stated in
   `sqt run --help` (SRS-HF-001); the `-o` target is validated at startup before
@@ -524,7 +542,6 @@ defining one would be a contract change. `sqt-runner` tests cite SRS-RES-003.
   without a bearer token and never through a proxy, and the Runner refuses to
   serve plain HTTP on a non-loopback bind. SQT-TN-AP assigns IF-010 to
   SQT-SW-1.
-- Robustness item F-M8 (traceability provenance).
 - Credential redaction (#155, end-to-end review 2026-12-17): fixed — Runner
   response bodies are redacted before they are recorded or parsed, so an echoed
   token reaches no evidence file, report, PDF, traceability output, QDP or
@@ -546,6 +563,18 @@ defining one would be a contract change. `sqt-runner` tests cite SRS-RES-003.
   lines word-wrap; job grouping, evidence numbering and report rows follow the
   spec list instead of `HashMap` order; per-outcome evidence carries
   `schema_version` (report schema 2.1). No known deviation remains there.
+- Traceability and report content (#158, end-to-end review 2026-12-17): fixed —
+  the matrix rows are the union of declared requirements and result UIDs
+  (compliant-by-declaration with results, unclassified and project-declared
+  rows, duplicate UIDs once and recorded in discovery), each row carries the
+  evaluated constraint values, measurement settings and the report's
+  provenance, and the JSON and text are rendered from one fact set; the report's
+  config summary carries project name/version and per-spec measurement
+  settings, `target.binary` is removed (the contract has no binary field), an
+  `INFRA_ERROR` or `CANCELLED` spec reports one outcome per declared
+  constraint, and a run blocked after discovery keeps its discovery block and
+  writes the matrix with `Uncovered` rows; report and traceability schema 3.0.
+  No known deviation remains there (F-M8 closed).
 - Reporter memory and evidence volume (#156, end-to-end review 2026-12-17):
   fixed — Runner response bodies are streamed up to `runner.max_response_bytes`
   (default 256 MiB) and an over-limit body is an infrastructure error naming

@@ -174,7 +174,7 @@ pub fn write_run_outputs(
         errors.push(message);
     }
     if let Some(ref req_set) = result.requirement_set {
-        let matrix = traceability::build(req_set, result, &rep.timestamp);
+        let matrix = traceability::build(&rep, req_set);
         if let Err(e) = traceability::write_json(&matrix, &run_dir.join("traceability.json")) {
             let message = format!("{e:#}");
             tracing::error!("{message}");

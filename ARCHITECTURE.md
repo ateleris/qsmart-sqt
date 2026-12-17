@@ -2477,7 +2477,7 @@ copy never prevents the artefacts in the run directory from being written (#157)
 
 ```text
 <report.output_dir>/runs/<run_id>/       run_id = UTC timestamp, e.g. 20261022T101530123Z
-    report.json                          run report, schema 2.1 (SRS-FUNC-009)
+    report.json                          run report, schema 3.0 (SRS-FUNC-009)
     report.pdf
     traceability.json, traceability.txt  when the Runner serves a baseline
     qdp.zip                              the whole run directory
@@ -2523,20 +2523,32 @@ responses received so far and the manifest are still written.
 #### JSON Report (Machine-Readable) — the primary artefact
 - **Target audience**: CI/CD, automation, downstream tooling
 - **Contents**: one entry per spec with each constraint outcome and measured value,
-  and the workload type it ran, counts per specification and per requirement
+  the workload type and measurement settings it ran (`repetitions`,
+  `warmup_repetitions`, `mode`), counts per specification and per requirement
   (a requirement run for several workload types passes only if all
-  passed, and a cancelled or not-supported one is counted apart),
+  passed, and a cancelled or not-supported one is counted apart), the
+  Runner-declared requirements and their discovery record (`discovery`,
+  including `duplicate_uids` when the Runner declares a UID twice),
   plus run metadata: `schema_version` (SRS-DATA-001), provenance (SQT version,
-  Runner version/target/OS/toolchain, the effective/configured/Runner-declared
-  concurrency bound — SRS-DATA-003), the `interrupted` flag (SRS-OPS-008), and
-  `summary.output_errors` when a write failed (#157)
+  Runner version/target/OS/toolchain, the project name/version, the
+  effective/configured/Runner-declared concurrency bound — SRS-DATA-003), the
+  `interrupted` flag (SRS-OPS-008), and `summary.output_errors` when a write
+  failed (#157). An `INFRA_ERROR` or `CANCELLED` specification reports one
+  outcome per declared constraint (metric, operator, threshold, outcome kind,
+  message) instead of a synthetic `infra` row (SRS-FUNC-009, #158). The
+  always-empty `target.binary` field is gone: the contract carries no binary
+  identifier (SRS-DATA-001, #158).
 - **Requirement**: SRS-FUNC-009 mandates a single machine-readable report be
   produced for every run
 - **Version**: schema 2.0 is the major bump the 1.x additive rule forced
   (SRS-DATA-001, #120): the `CANCELLED` outcome and its counts (#119), and the
   three concurrency-bound fields (#126), all break a consumer with a closed
   enum or a fixed summary shape. 2.1 adds the optional `summary.output_errors`
-  list (#157); the per-spec outcome evidence files carry the same version
+  list (#157). 3.0 is the major bump #158 forces: removing `target.binary` and
+  changing the outcome rows of an unevaluated specification are not additive;
+  the new optional fields (project identity, measurement settings, discovery
+  duplicates) are included. The per-spec outcome evidence files carry the same
+  version
 
 #### PDF Report (ECSS-oriented summary)
 - **Target audience**: ESA, customers, certification
@@ -2547,11 +2559,28 @@ responses received so far and the manifest are still written.
   summary, per-requirement detail
 
 #### Traceability Matrix (dual-audience)
-- Emitted as both `traceability.json` and `traceability.txt` from one data model
-  (SRS-FUNC-010, SRS-DATA-002); produced when the Runner serves a baseline
-- `traceability.json` carries its own `schema_version`, bumped with the report
-  (2.0 in #120); the summary counts a cancelled or not-supported requirement
-  apart
+- Emitted as both `traceability.json` and `traceability.txt` from one fact set
+  (SRS-FUNC-010, SRS-DATA-002); produced when the Runner serves a baseline.
+  Both representations carry the same facts: status, methods, outcome,
+  evidence ids, constraint values, measurement settings and provenance.
+- Rows are the union of the declared requirements (`testable`,
+  `compliant_by_declaration`, `unclassified`) and the UIDs that have results
+  (#158). A requirement the Runner declares compliant by declaration that also
+  has project specifications shows their outcome, evidence and constraint
+  values, and a `FAIL` is counted in the matrix summary. An unclassified
+  requirement is listed as `unclassified`, not dropped; a result UID the Runner
+  did not declare gets a `project_declared` row. A UID declared in two
+  documents is one row, logged as a warning and recorded in
+  `discovery.duplicate_uids`.
+- Each row carries the values of its evaluated constraints (`metric`,
+  `operator`, `expected`, `actual`, `unit`, `outcome`, `message`), the
+  measurement settings of its specifications (`repetitions`,
+  `warmup_repetitions`, `mode`), and the provenance record of the report
+  (SRS-DATA-002, SRS-DATA-003).
+- `traceability.json` carries its own `schema_version` (3.0, #158: the new
+  `unclassified` and `project_declared` status values are not additive to a
+  closed enum, so it is a major bump); the summary counts a cancelled,
+  not-supported, unclassified or project-declared requirement apart
 
 #### Terminal Summary
 - Printed at the end of every run: per-spec PASS / FAIL / NOT_SUPPORTED / CANCELLED / INFRA_ERROR with counts
@@ -2643,7 +2672,7 @@ it (§9.1, §9.4).
 
 ```
 Validation Report - Klepsydra AI ML-L v1.0.0
-schema_version: 2.1
+schema_version: 3.0
 ═══════════════════════════════════════════════════════════════
 
 Provenance (SRS-DATA-003):
@@ -2719,10 +2748,11 @@ rendered to each output:
 - `write_pdf` — the PDF summary via `printpdf`; long lines word-wrap to the page
   width instead of being clipped (#157)
 - `print_terminal` — the end-of-run terminal summary
-- `traceability::write_json` / `write_text` — the dual-audience matrix; both come
-  from one matrix model, but that model is built from the `RunResult` and the
-  requirement set rather than from `Report` (ADD LLR-026 asks for one model behind
-  every output) and does not yet carry provenance (F-M8)
+- `traceability::write_json` / `write_text` — the dual-audience matrix; both
+  come from one matrix model built from the `Report` and the requirement set,
+  rendered from one shared fact set (`TraceabilityMatrix::facts`) so the JSON
+  and text cannot drift, and stamped with the report's provenance (SRS-DATA-002,
+  SRS-DATA-003, #158)
 - `write_qdp` — streams the run directory into `qdp.zip` (ZIP64, atomic rename)
 - `outputs::write_run_outputs` — persists outcomes, writes the manifest, then all of the above
   atomically, continues past a failed write, collects every failure into

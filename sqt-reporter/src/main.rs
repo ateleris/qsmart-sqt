@@ -13,6 +13,16 @@ use sqt_reporter::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Print the JSON Schema of the configuration or specification format
+/// (SRS-FUNC-013).
+fn print_schema(kind: SchemaKind) {
+    let json = match kind {
+        SchemaKind::Config => schema::config_schema_json(),
+        SchemaKind::Spec => schema::spec_schema_json(),
+    };
+    console::text(format_args!("{json}"));
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -24,13 +34,7 @@ async fn main() -> Result<()> {
         .init();
 
     match cli.command {
-        Commands::Schema { schema: kind } => {
-            let json = match kind {
-                SchemaKind::Config => schema::config_schema_json(),
-                SchemaKind::Spec => schema::spec_schema_json(),
-            };
-            console::text(format_args!("{json}"));
-        }
+        Commands::Schema { schema: kind } => print_schema(kind),
 
         Commands::Preflight { config } => {
             let cfg = config::load_config(&config)?;
@@ -108,6 +112,8 @@ async fn main() -> Result<()> {
                         &reason,
                         stopped.version.as_ref(),
                         stopped.interrupted,
+                        stopped.requirement_set,
+                        stopped.discovery,
                     );
                     (result, provenance, Some(reason))
                 }

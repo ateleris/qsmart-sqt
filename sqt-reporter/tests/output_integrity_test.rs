@@ -244,6 +244,8 @@ fn provenance() -> report::RunProvenance {
         runner_os: "linux".into(),
         runner_toolchain_versions: HashMap::new(),
         config_summary: ConfigSummary {
+            project_name: "test".into(),
+            project_version: "1.0.0".into(),
             runner_url: "http://127.0.0.1:1".into(),
             token_env: None,
             max_concurrent_jobs: 1,

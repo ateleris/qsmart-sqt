@@ -32,10 +32,18 @@ use sqt_types::WorkloadType;
 /// break on.
 /// 2.1 adds `summary.output_errors`: the writes that failed, when a run could
 /// not save all its evidence or outputs (#157).
+/// 3.0 is the major bump #158 forced: the always-empty `target.binary` field
+/// is removed because the contract carries no binary identifier
+/// (SRS-DATA-001), and an `INFRA_ERROR` or `CANCELLED` specification now
+/// reports one outcome per declared constraint (SRS-FUNC-009) instead of a
+/// synthetic `metric: "infra"` row. It also adds the project identity and the
+/// per-specification measurement settings (`repetitions`,
+/// `warmup_repetitions`, `mode`), the discovery duplicate list and the
+/// extended config summary (SRS-DATA-003).
 ///
 /// The per-specification evidence files (`evidence/outcomes/*.json`) carry the
 /// same version in their own `schema_version` field (#157).
-pub const SCHEMA_VERSION: &str = "2.1";
+pub const SCHEMA_VERSION: &str = "3.0";
 
 // ---------------------------------------------------------------------------
 // Provenance
@@ -47,6 +55,10 @@ pub const SCHEMA_VERSION: &str = "2.1";
 /// so that operators can see which secret was in use without leaking it.
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfigSummary {
+    /// `project.name` from the configuration (SRS-DATA-003).
+    pub project_name: String,
+    /// `project.version` from the configuration (SRS-DATA-003).
+    pub project_version: String,
     /// Runner URL from the configuration.
     pub runner_url: String,
     /// Name of the bearer-token env var, or `null` when unauthenticated.
@@ -257,14 +269,18 @@ pub struct TargetReport {
     /// Schema 1.2.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub workload_fan_out: bool,
-    /// Binary under test as given in the specification; empty when the Runner
-    /// configures it.
-    pub binary: String,
     /// Input file of the specification.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
     /// Timeout of the job in seconds.
     pub timeout_secs: u64,
+    /// Measured runs of the job (SRS-IF-002, SRS-DATA-003).
+    pub repetitions: u32,
+    /// Runs before measurement starts, whose results are discarded
+    /// (SRS-IF-002, SRS-DATA-003).
+    pub warmup_repetitions: u32,
+    /// Latency or throughput measurement (SRS-IF-002, SRS-DATA-003).
+    pub mode: sqt_types::MeasurementMode,
     /// Whether all repetitions of the job produced bit-identical outputs, as the
     /// Runner reported it in `output.result_consistent` (SRS-REL-004).
     ///
@@ -410,28 +426,87 @@ pub(crate) fn instrumentation_name(instrumentation: &sqt_types::Instrumentation)
         .unwrap_or_default()
 }
 
-/// The synthetic outcome of a specification the run did not evaluate normally:
-/// an infrastructure error, or a job cancelled on the Runner (#119). One
-/// outcome per recorded outcome, carrying its message and evidence.
-fn synthetic_outcomes(sr: &SpecResult) -> Vec<OutcomeReport> {
-    let (metric, kind) = match sr.outcome {
-        crate::specs::OutcomeKind::Cancelled => ("cancelled", OutcomeKind::Cancelled),
-        _ => ("infra", OutcomeKind::InfraError),
-    };
-    sr.outcomes
-        .iter()
-        .map(|outcome| OutcomeReport {
-            metric: metric.to_owned(),
-            operator: "n/a".to_owned(),
+/// One outcome per declared constraint for a specification the run did not
+/// evaluate normally: an infrastructure error, or a job cancelled on the Runner
+/// (SRS-FUNC-009, #158). Each outcome keeps the declared constraint's metric,
+/// operator and threshold, and carries the failure message and evidence.
+fn unevaluated_outcomes(sr: &SpecResult, kind: &OutcomeKind) -> Vec<OutcomeReport> {
+    use crate::specs::OutcomeKind as SpecOutcomeKind;
+
+    let mut outcomes = Vec::new();
+    let declared = sr.spec.constraints.len() + sr.spec.unreconcilable.len();
+    if declared == 0 {
+        // A specification without declared constraints still gets the
+        // recorded outcomes (or one synthetic row, if it has none).
+        let fallback_metric = match sr.outcome {
+            SpecOutcomeKind::Cancelled => "cancelled",
+            _ => "infra",
+        };
+        let recorded: Vec<_> = sr
+            .outcomes
+            .iter()
+            .map(|o| OutcomeReport {
+                metric: fallback_metric.to_owned(),
+                operator: "n/a".to_owned(),
+                outcome_kind: kind.clone(),
+                passed: false,
+                actual: o.actual,
+                expected: o.expected,
+                unit: String::new(),
+                message: o.message.clone(),
+                evidence: o.evidence.clone(),
+            })
+            .collect();
+        return if recorded.is_empty() {
+            vec![OutcomeReport {
+                metric: fallback_metric.to_owned(),
+                operator: "n/a".to_owned(),
+                outcome_kind: kind.clone(),
+                passed: false,
+                actual: f64::NAN,
+                expected: f64::NAN,
+                unit: String::new(),
+                message: String::new(),
+                evidence: HashMap::new(),
+            }]
+        } else {
+            recorded
+        };
+    }
+
+    let fallback = sr.outcomes.first();
+    let mut at = 0usize;
+    for constraint in &sr.spec.constraints {
+        let recorded = sr.outcomes.get(at).or(fallback);
+        at += 1;
+        outcomes.push(OutcomeReport {
+            metric: constraint.metric_name().to_owned(),
+            operator: constraint.op().to_string(),
             outcome_kind: kind.clone(),
             passed: false,
-            actual: f64::NAN,
+            actual: recorded.map_or(f64::NAN, |o| o.actual),
+            expected: constraint.expected(),
+            unit: constraint.unit().to_owned(),
+            message: recorded.map_or_else(String::new, |o| o.message.clone()),
+            evidence: recorded.map_or_else(HashMap::new, |o| o.evidence.clone()),
+        });
+    }
+    for unreconcilable in &sr.spec.unreconcilable {
+        let recorded = sr.outcomes.get(at).or(fallback);
+        at += 1;
+        outcomes.push(OutcomeReport {
+            metric: unreconcilable.metric.clone(),
+            operator: unreconcilable.operator.clone(),
+            outcome_kind: kind.clone(),
+            passed: false,
+            actual: recorded.map_or(f64::NAN, |o| o.actual),
             expected: f64::NAN,
             unit: String::new(),
-            message: outcome.message.clone(),
-            evidence: outcome.evidence.clone(),
-        })
-        .collect()
+            message: recorded.map_or_else(String::new, |o| o.message.clone()),
+            evidence: recorded.map_or_else(HashMap::new, |o| o.evidence.clone()),
+        });
+    }
+    outcomes
 }
 
 pub(crate) fn spec_report(sr: &SpecResult, result_consistent: Option<bool>) -> SpecReport {
@@ -446,13 +521,12 @@ pub(crate) fn spec_report(sr: &SpecResult, result_consistent: Option<bool>) -> S
     };
 
     // For normal Pass/Fail results, zip constraints with outcomes so the
-    // metric name and operator are available.  For InfraError and Cancelled
-    // results the synthetic outcome carries all relevant information already,
-    // so we fall back to iterating `outcomes` directly without zipping
-    // constraints.
+    // metric name and operator are available. For InfraError and Cancelled
+    // results, emit one outcome per declared constraint with its metric,
+    // operator and threshold (SRS-FUNC-009, #158).
     let outcomes: Vec<OutcomeReport> =
         if matches!(sr.outcome, SpecOutcomeKind::InfraError | SpecOutcomeKind::Cancelled) {
-            synthetic_outcomes(sr)
+            unevaluated_outcomes(sr, &report_outcome_kind)
         } else {
             // One outcome per constraint, followed by one per unreconcilable
             // constraint (SRS-FUNC-004) and one per requested instrumentation
@@ -519,9 +593,11 @@ pub(crate) fn spec_report(sr: &SpecResult, result_consistent: Option<bool>) -> S
         target: TargetReport {
             workload_type: sr.spec.workload_type.clone(),
             workload_fan_out: sr.spec.fan_out,
-            binary: sr.spec.target.binary.to_string_lossy().into_owned(),
             input: sr.spec.target.input.as_ref().map(|p| p.to_string_lossy().into_owned()),
             timeout_secs: sr.spec.target.timeout.as_secs(),
+            repetitions: sr.spec.measurement.repetitions,
+            warmup_repetitions: sr.spec.measurement.warmup_repetitions,
+            mode: sr.spec.measurement.mode.clone(),
             result_consistent,
         },
         outcomes,
@@ -1035,6 +1111,7 @@ pub fn write_pdf(report: &Report, path: &Path) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "constraint thresholds and measured test values are exact")]
 mod tests {
     use std::{path::PathBuf, time::Duration};
 
@@ -1045,9 +1122,8 @@ mod tests {
         specs::{RunResult, SpecResult, TestSpec},
     };
 
-    fn make_target(binary: &str) -> Target {
+    fn make_target(_binary: &str) -> Target {
         Target {
-            binary: PathBuf::from(binary),
             input: None,
             platform: Platform::Local,
             working_dir: PathBuf::from("."),
@@ -1072,6 +1148,8 @@ mod tests {
             runner_os: "linux".to_string(),
             runner_toolchain_versions: HashMap::new(),
             config_summary: ConfigSummary {
+                project_name: "SQT Test".to_string(),
+                project_version: "1.0.0".to_string(),
                 runner_url: "http://localhost:8080".to_string(),
                 token_env: None,
                 max_concurrent_jobs: 8,
@@ -1388,6 +1466,88 @@ mod tests {
         );
         assert_eq!(parsed["summary"]["infra_errors"], 1);
         assert_eq!(parsed["summary"]["failed"], 0);
+    }
+
+    /// Verifies: SRS-FUNC-009
+    #[test]
+    fn infra_error_and_cancelled_report_one_outcome_per_declared_constraint() {
+        let mut spec = make_spec("REQ-INFRA", "/bin/app");
+        spec.constraints =
+            vec![Constraint::return_code(Op::Eq, 0), Constraint::execution_time(Op::Lte, 100.0)];
+        let mut evidence = HashMap::new();
+        evidence.insert("error_code".to_string(), "RUNNER_TIMEOUT".to_string());
+        let infra =
+            SpecResult::infra_error(spec.clone(), "job timed out".to_string(), evidence.clone());
+        let cancelled = SpecResult::cancelled(spec, "CANCELLED: stopped".to_string(), evidence);
+        for (sr, kind, outcome_name) in [
+            (infra, OutcomeKind::InfraError, "INFRA_ERROR"),
+            (cancelled, OutcomeKind::Cancelled, "CANCELLED"),
+        ] {
+            let report = Report::from_run_result(&make_run_result(vec![sr]), make_provenance());
+            let outcomes = &report.results[0].outcomes;
+            assert_eq!(outcomes.len(), 2, "one outcome per declared constraint");
+            assert_eq!(outcomes[0].metric, "return_code");
+            assert_eq!(outcomes[0].operator, "==");
+            assert_eq!(outcomes[0].expected, 0.0);
+            assert_eq!(outcomes[0].outcome_kind, kind);
+            assert!(!outcomes[0].passed);
+            assert!(
+                outcomes[0].message.contains("timed out")
+                    || outcomes[0].message.contains("stopped")
+            );
+            assert_eq!(outcomes[1].metric, "time.avg_ms");
+            assert_eq!(outcomes[1].operator, "<=");
+            assert_eq!(outcomes[1].expected, 100.0);
+            assert_eq!(outcomes[1].unit, "ms");
+            assert_eq!(outcomes[1].outcome_kind, kind);
+            let json = serde_json::to_value(&report).unwrap();
+            assert_eq!(json["results"][0]["outcomes"][1]["outcome_kind"], outcome_name);
+            assert!(
+                outcomes.iter().all(|o| o.metric != "infra" && o.metric != "cancelled"),
+                "no single synthetic infra row"
+            );
+        }
+    }
+
+    /// Verifies: SRS-DATA-003
+    #[test]
+    fn target_carries_the_measurement_settings_and_no_binary_field() {
+        let mut spec = make_spec("REQ-MEASURE", "/bin/app");
+        spec.measurement = crate::specs::Measurement {
+            repetitions: 5,
+            warmup_repetitions: 2,
+            mode: sqt_types::MeasurementMode::Throughput,
+        };
+        let sr = SpecResult::new(
+            spec,
+            vec![ConstraintOutcome {
+                passed: true,
+                actual: 0.0,
+                expected: 0.0,
+                message: "0 == 0: PASS".to_string(),
+                evidence: HashMap::new(),
+            }],
+        );
+        let report = Report::from_run_result(&make_run_result(vec![sr]), make_provenance());
+        let json = serde_json::to_value(&report).unwrap();
+        let target = &json["results"][0]["target"];
+        assert!(target.get("binary").is_none(), "the always-empty binary field is gone: {target}");
+        assert_eq!(target["repetitions"], 5);
+        assert_eq!(target["warmup_repetitions"], 2);
+        assert_eq!(target["mode"], "throughput");
+    }
+
+    /// Verifies: SRS-DATA-003
+    #[test]
+    fn config_summary_carries_the_project_identity() {
+        let report = Report::from_run_result(
+            &make_run_result(vec![passing_spec_result("REQ-001", "/bin/app")]),
+            make_provenance(),
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        let cfg = &json["provenance"]["config_summary"];
+        assert_eq!(cfg["project_name"], "SQT Test");
+        assert_eq!(cfg["project_version"], "1.0.0");
     }
 
     /// Verifies: SRS-OPS-003, SRS-OPS-006, SRS-DATA-001
