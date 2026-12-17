@@ -29,8 +29,12 @@ use crate::{
     specs::{Measurement, RunResult, SpecResult, TestSpec},
 };
 
-/// The API major version the Reporter was compiled against.
-const SUPPORTED_API_MAJOR: &str = "2";
+/// The API contract version (major, minor) the Reporter was compiled against.
+/// The gate accepts exactly this version: the Orchestrator validates every
+/// Runner response strictly (`deny_unknown_fields`, closed enums, SRS-IF-007),
+/// so a newer minor that adds a field or an enum value would fail every job,
+/// and an older minor lacks the cancel operation the Orchestrator relies on.
+const SUPPORTED_API: (u32, u32) = (2, 1);
 
 type GroupKey = (WorkloadType, Option<String>, Measurement);
 
@@ -645,19 +649,45 @@ fn jobs_in_flight(configured: u32, runner_declares: Option<u32>) -> u32 {
     }
 }
 
-/// Refuse a Runner whose contract major version this Orchestrator does not
-/// support (SRS-IF-008). Used at the start of a run and by pre-flight.
+/// Parse a Runner `api_version` (`major.minor`) into its two numbers. A value
+/// that is not exactly two dot-separated numbers is refused, so a malformed
+/// version cannot slip past the gate.
+fn parse_api_version(api_version: &str) -> Option<(u32, u32)> {
+    let (major, minor) = api_version.split_once('.')?;
+    if minor.contains('.') {
+        return None;
+    }
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// Refuse a Runner whose contract version is not the one this Orchestrator
+/// supports (SRS-IF-008). Used at the start of a run and by pre-flight. The
+/// Orchestrator accepts exactly `SUPPORTED_API` (major 2, minor 1): an older
+/// minor lacks the cancel operation, and a newer one may carry response fields
+/// or enum values the strict client validation (SRS-IF-007) would reject.
 ///
 /// # Errors
 ///
-/// Returns an error naming both versions when the majors differ.
+/// Returns an error naming both versions when they differ, and naming the
+/// malformed value when `api_version` is not a `major.minor` version.
 pub fn check_api_version(version: &VersionResponse) -> Result<()> {
-    let runner_major = version.api_version.split('.').next().unwrap_or("0");
-    if runner_major != SUPPORTED_API_MAJOR {
+    let Some((major, minor)) = parse_api_version(&version.api_version) else {
         anyhow::bail!(
-            "Runner API version {} incompatible with supported {}.x",
+            "Runner API version {:?} is not a major.minor version; the Orchestrator \
+             supports exactly {}.{} (SRS-IF-008)",
             version.api_version,
-            SUPPORTED_API_MAJOR,
+            SUPPORTED_API.0,
+            SUPPORTED_API.1,
+        );
+    };
+    if (major, minor) != SUPPORTED_API {
+        anyhow::bail!(
+            "Runner API version {} incompatible with the supported {}.{}: the Orchestrator \
+             accepts exactly the contract version it knows, because it validates responses \
+             strictly (SRS-IF-008)",
+            version.api_version,
+            SUPPORTED_API.0,
+            SUPPORTED_API.1,
         );
     }
     Ok(())
@@ -1320,11 +1350,12 @@ fn now_iso8601() -> String {
 mod tests {
     use std::{path::PathBuf, time::Duration};
 
-    use sqt_types::{JobMetrics, WorkloadType};
+    use sqt_types::{JobMetrics, VersionResponse, WorkloadType};
 
     use super::{
-        Failure, GroupItem, build_job_request, client_side_metric_unavailable_reason,
-        failing_outcome, group_key, jobs_in_flight, submit_and_poll_all, tooling_job_request,
+        Failure, GroupItem, build_job_request, check_api_version,
+        client_side_metric_unavailable_reason, failing_outcome, group_key, jobs_in_flight,
+        submit_and_poll_all, tooling_job_request,
     };
     use crate::{
         constraint::{Constraint, Op, evaluator::evaluate},
@@ -1374,6 +1405,38 @@ mod tests {
         assert_eq!(failure.code, super::RUN_ABORTED);
         assert!(failure.to_string().contains("interrupted"), "{failure}");
         assert_eq!(failure.evidence(None)["error_code"], super::RUN_ABORTED);
+    }
+
+    fn version_reporting(api_version: &str) -> VersionResponse {
+        VersionResponse {
+            api_version: api_version.into(),
+            runner_version: "0.1.0-test".into(),
+            target_id: "test-x86".into(),
+            os: "linux".into(),
+            toolchain_versions: std::collections::HashMap::new(),
+            max_concurrent_jobs: None,
+        }
+    }
+
+    /// Verifies: SRS-IF-008
+    #[test]
+    fn version_gate_accepts_exactly_the_known_contract_minor() {
+        // The Orchestrator validates responses strictly, so it accepts only
+        // the one contract version it was compiled against.
+        assert!(check_api_version(&version_reporting("2.1")).is_ok());
+        for refused in ["2.0", "2.2", "3.0", "1.9", "0.1"] {
+            assert!(
+                check_api_version(&version_reporting(refused)).is_err(),
+                "{refused} must be refused"
+            );
+        }
+        // A version that is not a `major.minor` pair is malformed, not a match.
+        for malformed in ["2", "2.1.0", "2.x", "", "garbage", "-2.1", "2.", ".1"] {
+            assert!(
+                check_api_version(&version_reporting(malformed)).is_err(),
+                "{malformed:?} must be refused"
+            );
+        }
     }
 
     fn make_target(input: Option<&str>, timeout_secs: u64) -> Target {

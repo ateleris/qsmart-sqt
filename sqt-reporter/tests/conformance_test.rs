@@ -446,7 +446,7 @@ fn cancel_after_submissions(m: &Arc<Mock>, n: usize, token: &CancellationToken) 
 async fn a_termination_signal_awaits_the_running_jobs_and_submits_no_more() {
     // The job completes on its third poll, so it is still running when the
     // signal arrives right after its submission.
-    let m = mock("2.0", 2);
+    let m = mock("2.1", 2);
     let url = spawn(m.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config_for(&url, dir.path(), &["regression", "classification"]);
@@ -475,7 +475,7 @@ async fn a_termination_signal_awaits_the_running_jobs_and_submits_no_more() {
 /// Verifies: SRS-OPS-008
 #[tokio::test]
 async fn a_second_signal_stops_waiting_for_running_jobs() {
-    let m = mock("2.0", usize::MAX);
+    let m = mock("2.1", usize::MAX);
     let url = spawn(m.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config_for(&url, dir.path(), &["regression"]);

@@ -16,7 +16,7 @@ use crate::specs::loader::load_specs;
 ///
 /// Checks performed (in order):
 /// 1. `GET /api/v1/version` — Runner connectivity and auth, and the contract
-///    major version (SRS-IF-008, ADD LLR-017)
+///    version (SRS-IF-008, ADD LLR-017)
 /// 2. `GET /api/v1/docs`   — Document discovery (warns if empty)
 /// 3. Load spec files from `config.test_specs.files`
 ///

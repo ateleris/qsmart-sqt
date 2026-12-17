@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Spawn a mock Runner on an ephemeral port. Returns the base URL.
 async fn spawn_mock_runner() -> String {
-    spawn_mock_runner_with("2.0", Arc::new(AtomicUsize::new(0))).await
+    spawn_mock_runner_with("2.1", Arc::new(AtomicUsize::new(0))).await
 }
 
 /// Like [`spawn_mock_runner`], but reporting `api_version` and counting job
@@ -280,7 +280,7 @@ async fn runner_side_job_failure_is_recorded_with_the_runners_error() {
     job.error = Some(error);
     job.metrics = JobMetrics::default();
     let no_docs = sqt_types::DocsResponse { documents: vec![], attachments: vec![] };
-    let url = spawn_mock_runner_job("2.0", Arc::new(AtomicUsize::new(0)), Some(no_docs), job).await;
+    let url = spawn_mock_runner_job("2.1", Arc::new(AtomicUsize::new(0)), Some(no_docs), job).await;
     let dir = tempfile::tempdir().unwrap();
 
     let spec_path = dir.path().join("failed.spec.yaml");
@@ -570,7 +570,7 @@ async fn discovered_documents_and_attachments_are_preserved_verbatim() {
             },
         ],
     };
-    let url = spawn_mock_runner_full("2.0", Arc::new(AtomicUsize::new(0)), Some(docs)).await;
+    let url = spawn_mock_runner_full("2.1", Arc::new(AtomicUsize::new(0)), Some(docs)).await;
     let dir = tempfile::tempdir().unwrap();
     let spec_path = dir.path().join("disc.spec.yaml");
     std::fs::write(
@@ -621,7 +621,7 @@ async fn discovered_documents_and_attachments_are_preserved_verbatim() {
 #[tokio::test]
 async fn failed_discovery_stops_the_run_before_any_submission() {
     let submitted = Arc::new(AtomicUsize::new(0));
-    let url = spawn_mock_runner_full("2.0", submitted.clone(), None).await;
+    let url = spawn_mock_runner_full("2.1", submitted.clone(), None).await;
     let dir = tempfile::tempdir().unwrap();
     let spec_path = dir.path().join("disc.spec.yaml");
     std::fs::write(
