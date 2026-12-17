@@ -78,13 +78,16 @@ pub struct UnreconcilableConstraint {
     pub reason: String,
 }
 
-/// Outcome of a spec: pass, fail, not supported, or infrastructure error.
+/// Outcome of a spec: pass, fail, not supported, cancelled, or
+/// infrastructure error.
 ///
 /// `InfraError` means the Runner failed to execute the job (network failure,
 /// internal server error). It is distinct from a constraint `Fail`, which
 /// means the binary-under-test did not meet its requirement, and from
 /// `NotSupported`, which means this Runner cannot measure what the spec needs
-/// (#103).
+/// (#103). `Cancelled` means the job was cancelled on the Runner after a
+/// second termination signal (#63, #119): nothing broke, the operator
+/// stopped the run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutcomeKind {
     /// Every constraint passed.
@@ -96,6 +99,9 @@ pub enum OutcomeKind {
     NotSupported,
     /// The Runner could not execute the job.
     InfraError,
+    /// The job was cancelled on the Runner after a second termination signal
+    /// (#63, #119). Distinct from an infrastructure error: nothing broke.
+    Cancelled,
 }
 
 /// Result of one specification.
@@ -152,6 +158,30 @@ impl SpecResult {
             spec,
             outcomes: vec![outcome],
             outcome: OutcomeKind::InfraError,
+            passed: false,
+            evidence: Vec::new(),
+        }
+    }
+
+    /// Construct a synthetic `SpecResult` for a specification whose job was
+    /// cancelled on the Runner after a second termination signal (Runner error
+    /// code `CANCELLED`; #63, #119).
+    ///
+    /// Distinct from [`SpecResult::infra_error`]: nothing broke, the operator
+    /// stopped the run. The single outcome carries the Runner's structured
+    /// error fields as evidence.
+    pub fn cancelled(spec: TestSpec, message: String, evidence: HashMap<String, String>) -> Self {
+        let outcome = ConstraintOutcome {
+            passed: false,
+            actual: f64::NAN,
+            expected: f64::NAN,
+            message,
+            evidence,
+        };
+        Self {
+            spec,
+            outcomes: vec![outcome],
+            outcome: OutcomeKind::Cancelled,
             passed: false,
             evidence: Vec::new(),
         }
@@ -268,6 +298,21 @@ mod tests {
         assert_eq!(
             result.outcomes[0].evidence.get("error_code").map(String::as_str),
             Some("RUNNER_TIMEOUT")
+        );
+    }
+
+    /// Verifies: SRS-OPS-008
+    #[test]
+    fn cancelled_spec_is_not_an_infrastructure_error() {
+        let mut evidence = std::collections::HashMap::new();
+        evidence.insert("error_code".to_string(), "CANCELLED".to_string());
+        let result = SpecResult::cancelled(make_spec(), "CANCELLED: stopped".to_string(), evidence);
+        assert!(!result.passed);
+        assert_eq!(result.outcome, OutcomeKind::Cancelled);
+        assert_eq!(result.outcomes.len(), 1);
+        assert_eq!(
+            result.outcomes[0].evidence.get("error_code").map(String::as_str),
+            Some("CANCELLED")
         );
     }
 

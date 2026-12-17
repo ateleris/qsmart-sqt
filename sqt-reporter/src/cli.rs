@@ -14,7 +14,8 @@ const RUN_AFTER_HELP: &str = "\
 Exit codes:
   0  every specification passed
   1  a specification failed or hit an infrastructure error
-  2  the run was interrupted (Ctrl-C or SIGTERM)
+  2  the run was interrupted (Ctrl-C or SIGTERM); a specification whose job was
+     cancelled on the Runner is counted as CANCELLED and also exits 2
 
 Each run writes its report, PDF, traceability matrix, QDP archive and evidence
 into <report.output_dir>/runs/<run_id>/ and prints that location at the end.";

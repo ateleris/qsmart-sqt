@@ -99,7 +99,9 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   on a first SIGTERM/Ctrl-C it stops
   submitting and awaits the jobs already running, which are evaluated, and a job it
   skipped (primary or tooling) is reported BLOCKED, not as an infrastructure error (#118);
-  a second signal stops waiting; the partial run is persisted and the exit status is 2
+  a second signal stops waiting and cancels the jobs still in flight on the Runner,
+  which are reported as CANCELLED, counted apart from infrastructure errors (#119);
+  the partial run is persisted and the exit status is 2
   (SRS-OPS-008). A run that stops before evaluation (incompatible contract
   version, failed discovery) still writes its report and prints the summary
   with every specification BLOCKED (SRS-OPS-003); its provenance names the
@@ -116,8 +118,9 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
 - **Evidence / report / traceability** (`evidence/`, `report.rs`,
   `traceability/`, `outputs.rs`): one directory per run (`runs/<run_id>/`), raw
   Runner responses and per-spec outcomes as evidence with a SHA-256 manifest;
-  `Report` (schema 1.3) with run id, manifest, per-spec evidence ids and
-  workload type, specification and requirement counts, and
+  `Report` (schema 2.0) with run id, manifest, per-spec evidence ids and
+  workload type, specification and requirement counts (cancelled and
+  not-supported counted apart), and
   provenance (SRS-DATA-001/003); JSON + PDF (`printpdf`) + terminal outputs;
   dual-audience traceability matrix; `qdp.zip` of the run directory.
 - **CLI** (`cli.rs`, `main.rs`): `sqt run` and `sqt preflight` (also

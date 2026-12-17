@@ -24,7 +24,13 @@ use sqt_types::WorkloadType;
 /// `requirements_passed`, `requirements_failed` and `requirements_infra_errors`.
 /// 1.4 adds the outcome `NOT_SUPPORTED` (#103) with the counts
 /// `summary.not_supported` and `summary.requirements_not_supported`.
-pub const SCHEMA_VERSION: &str = "1.4";
+/// 2.0 is the major bump the 1.x additive rule forced (SRS-DATA-001, #120): it
+/// adds the `CANCELLED` outcome and the `summary.cancelled` /
+/// `summary.requirements_cancelled` counts (#119), and the provenance's
+/// effective, configured and Runner-declared concurrency bounds (SRS-PERF-002,
+/// #126), which a consumer with a closed enum or a fixed summary shape would
+/// break on.
+pub const SCHEMA_VERSION: &str = "2.0";
 
 // ---------------------------------------------------------------------------
 // Provenance
@@ -77,7 +83,7 @@ pub struct RunProvenance {
 // Outcome kind
 // ---------------------------------------------------------------------------
 
-/// Three-state outcome category for a single constraint check.
+/// Outcome category for a single constraint check or a whole specification.
 ///
 /// * `Pass` — constraint satisfied.
 /// * `Fail` — constraint violated (binary-under-test did not meet the requirement).
@@ -85,6 +91,8 @@ pub struct RunProvenance {
 ///   needs, so it cannot be verified on this Runner (#103).
 /// * `InfraError` — the Runner could not execute the job (network failure, internal
 ///   server error). Distinct from a constraint `Fail`.
+/// * `Cancelled` — the job was cancelled on the Runner after a second
+///   termination signal (#63, #119). Distinct from `InfraError`: nothing broke.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum OutcomeKind {
@@ -96,6 +104,8 @@ pub enum OutcomeKind {
     NotSupported,
     /// The Runner could not execute the job.
     InfraError,
+    /// The job was cancelled on the Runner after a second termination signal.
+    Cancelled,
 }
 
 // ---------------------------------------------------------------------------
@@ -146,6 +156,9 @@ pub struct Summary {
     pub not_supported: usize,
     /// Specifications whose job hit an infrastructure error.
     pub infra_errors: usize,
+    /// Specifications whose job was cancelled on the Runner after a second
+    /// termination signal (#119); only in an interrupted run.
+    pub cancelled: usize,
     /// Distinct ML-L requirements run.
     pub requirements_total: usize,
     /// Requirements every specification of which passed.
@@ -158,6 +171,9 @@ pub struct Summary {
     /// Requirements with neither a failure nor an infrastructure error, but a
     /// specification this Runner cannot measure.
     pub requirements_not_supported: usize,
+    /// Requirements with no failure and no infrastructure error, but at least
+    /// one specification whose job was cancelled (#119).
+    pub requirements_cancelled: usize,
 }
 
 impl Summary {
@@ -167,7 +183,8 @@ impl Summary {
     /// measured on this Runner is a gate failure (SRS-OPS-001, SRS-OPS-006):
     /// only verified requirements let the run pass. Checking only `failed`
     /// would let a run where every spec is an `INFRA_ERROR` — `failed == 0` —
-    /// exit 0 (F-C4).
+    /// exit 0 (F-C4). A cancelled spec is deliberately not counted: it only
+    /// occurs in an interrupted run, which exits 2 (SRS-OPS-008).
     pub fn is_gate_failure(&self) -> bool {
         self.failed > 0 || self.infra_errors > 0 || self.not_supported > 0
     }
@@ -259,7 +276,8 @@ impl Report {
             results.iter().filter(|r| r.outcome_kind == OutcomeKind::InfraError).count();
         let not_supported =
             results.iter().filter(|r| r.outcome_kind == OutcomeKind::NotSupported).count();
-        let failed = total - passed - infra_errors - not_supported;
+        let cancelled = results.iter().filter(|r| r.outcome_kind == OutcomeKind::Cancelled).count();
+        let failed = total - passed - infra_errors - not_supported - cancelled;
 
         // One outcome per requirement, combined over its specifications as the
         // traceability matrix combines them
@@ -270,13 +288,15 @@ impl Report {
                 uids.push(&r.spec.requirement_uid);
             }
         }
-        let (mut req_passed, mut req_failed, mut req_infra, mut req_unsupported) = (0, 0, 0, 0);
+        let (mut req_passed, mut req_failed, mut req_infra, mut req_unsupported, mut req_cancelled) =
+            (0, 0, 0, 0, 0);
         for uid in &uids {
             let of_uid: Vec<_> =
                 result.results.iter().filter(|r| r.spec.requirement_uid == *uid).collect();
             match crate::traceability::combined_outcome(&of_uid) {
                 Some("PASS") => req_passed += 1,
                 Some("FAIL") => req_failed += 1,
+                Some("CANCELLED") => req_cancelled += 1,
                 Some("NOT_SUPPORTED") => req_unsupported += 1,
                 Some(_) => req_infra += 1,
                 None => {}
@@ -297,11 +317,13 @@ impl Report {
                 failed,
                 not_supported,
                 infra_errors,
+                cancelled,
                 requirements_total: uids.len(),
                 requirements_passed: req_passed,
                 requirements_failed: req_failed,
                 requirements_infra_errors: req_infra,
                 requirements_not_supported: req_unsupported,
+                requirements_cancelled: req_cancelled,
             },
             results,
         }
@@ -327,6 +349,30 @@ pub(crate) fn instrumentation_name(instrumentation: &sqt_types::Instrumentation)
         .unwrap_or_default()
 }
 
+/// The synthetic outcome of a specification the run did not evaluate normally:
+/// an infrastructure error, or a job cancelled on the Runner (#119). One
+/// outcome per recorded outcome, carrying its message and evidence.
+fn synthetic_outcomes(sr: &SpecResult) -> Vec<OutcomeReport> {
+    let (metric, kind) = match sr.outcome {
+        crate::specs::OutcomeKind::Cancelled => ("cancelled", OutcomeKind::Cancelled),
+        _ => ("infra", OutcomeKind::InfraError),
+    };
+    sr.outcomes
+        .iter()
+        .map(|outcome| OutcomeReport {
+            metric: metric.to_owned(),
+            operator: "n/a".to_owned(),
+            outcome_kind: kind.clone(),
+            passed: false,
+            actual: f64::NAN,
+            expected: f64::NAN,
+            unit: String::new(),
+            message: outcome.message.clone(),
+            evidence: outcome.evidence.clone(),
+        })
+        .collect()
+}
+
 pub(crate) fn spec_report(sr: &SpecResult) -> SpecReport {
     use crate::specs::OutcomeKind as SpecOutcomeKind;
 
@@ -335,85 +381,75 @@ pub(crate) fn spec_report(sr: &SpecResult) -> SpecReport {
         SpecOutcomeKind::Fail => OutcomeKind::Fail,
         SpecOutcomeKind::NotSupported => OutcomeKind::NotSupported,
         SpecOutcomeKind::InfraError => OutcomeKind::InfraError,
+        SpecOutcomeKind::Cancelled => OutcomeKind::Cancelled,
     };
 
     // For normal Pass/Fail results, zip constraints with outcomes so the
-    // metric name and operator are available.  For InfraError results the
-    // synthetic outcome carries all relevant information already, so we
-    // fall back to iterating `outcomes` directly without zipping constraints.
-    let outcomes: Vec<OutcomeReport> = if sr.outcome == SpecOutcomeKind::InfraError {
-        sr.outcomes
-            .iter()
-            .map(|outcome| OutcomeReport {
-                metric: "infra".to_owned(),
-                operator: "n/a".to_owned(),
-                outcome_kind: OutcomeKind::InfraError,
-                passed: false,
-                actual: f64::NAN,
-                expected: f64::NAN,
-                unit: String::new(),
-                message: outcome.message.clone(),
-                evidence: outcome.evidence.clone(),
-            })
-            .collect()
-    } else {
-        // One outcome per constraint, followed by one per unreconcilable
-        // constraint (SRS-FUNC-004) and one per requested instrumentation
-        // (#103).
-        debug_assert_eq!(
-            sr.spec.constraints.len()
-                + sr.spec.unreconcilable.len()
-                + sr.spec.instrumentation.len(),
-            sr.outcomes.len(),
-            "constraint and outcome counts must match — orchestrator bug"
-        );
-        let (evaluated, rest) =
-            sr.outcomes.split_at(sr.spec.constraints.len().min(sr.outcomes.len()));
-        let (unreconcilable, requested) =
-            rest.split_at(sr.spec.unreconcilable.len().min(rest.len()));
-        sr.spec
-            .constraints
-            .iter()
-            .zip(evaluated)
-            .map(|(constraint, outcome)| OutcomeReport {
-                metric: constraint.metric_name().to_owned(),
-                operator: constraint.op().to_string(),
-                outcome_kind: kind_of(outcome),
-                passed: outcome.passed,
-                actual: outcome.actual,
-                expected: outcome.expected,
-                unit: constraint.unit().to_owned(),
-                message: outcome.message.clone(),
-                evidence: outcome.evidence.clone(),
-            })
-            .chain(sr.spec.unreconcilable.iter().zip(unreconcilable).map(|(u, outcome)| {
-                OutcomeReport {
-                    metric: u.metric.clone(),
-                    operator: u.operator.clone(),
-                    outcome_kind: OutcomeKind::Fail,
-                    passed: false,
-                    actual: outcome.actual,
-                    expected: outcome.expected,
-                    unit: String::new(),
-                    message: outcome.message.clone(),
-                    evidence: outcome.evidence.clone(),
-                }
-            }))
-            .chain(sr.spec.instrumentation.iter().zip(requested).map(|(i, outcome)| {
-                OutcomeReport {
-                    metric: format!("instrumentation.{}", instrumentation_name(i)),
-                    operator: "n/a".to_owned(),
+    // metric name and operator are available.  For InfraError and Cancelled
+    // results the synthetic outcome carries all relevant information already,
+    // so we fall back to iterating `outcomes` directly without zipping
+    // constraints.
+    let outcomes: Vec<OutcomeReport> =
+        if matches!(sr.outcome, SpecOutcomeKind::InfraError | SpecOutcomeKind::Cancelled) {
+            synthetic_outcomes(sr)
+        } else {
+            // One outcome per constraint, followed by one per unreconcilable
+            // constraint (SRS-FUNC-004) and one per requested instrumentation
+            // (#103).
+            debug_assert_eq!(
+                sr.spec.constraints.len()
+                    + sr.spec.unreconcilable.len()
+                    + sr.spec.instrumentation.len(),
+                sr.outcomes.len(),
+                "constraint and outcome counts must match — orchestrator bug"
+            );
+            let (evaluated, rest) =
+                sr.outcomes.split_at(sr.spec.constraints.len().min(sr.outcomes.len()));
+            let (unreconcilable, requested) =
+                rest.split_at(sr.spec.unreconcilable.len().min(rest.len()));
+            sr.spec
+                .constraints
+                .iter()
+                .zip(evaluated)
+                .map(|(constraint, outcome)| OutcomeReport {
+                    metric: constraint.metric_name().to_owned(),
+                    operator: constraint.op().to_string(),
                     outcome_kind: kind_of(outcome),
                     passed: outcome.passed,
                     actual: outcome.actual,
                     expected: outcome.expected,
-                    unit: String::new(),
+                    unit: constraint.unit().to_owned(),
                     message: outcome.message.clone(),
                     evidence: outcome.evidence.clone(),
-                }
-            }))
-            .collect()
-    };
+                })
+                .chain(sr.spec.unreconcilable.iter().zip(unreconcilable).map(|(u, outcome)| {
+                    OutcomeReport {
+                        metric: u.metric.clone(),
+                        operator: u.operator.clone(),
+                        outcome_kind: OutcomeKind::Fail,
+                        passed: false,
+                        actual: outcome.actual,
+                        expected: outcome.expected,
+                        unit: String::new(),
+                        message: outcome.message.clone(),
+                        evidence: outcome.evidence.clone(),
+                    }
+                }))
+                .chain(sr.spec.instrumentation.iter().zip(requested).map(|(i, outcome)| {
+                    OutcomeReport {
+                        metric: format!("instrumentation.{}", instrumentation_name(i)),
+                        operator: "n/a".to_owned(),
+                        outcome_kind: kind_of(outcome),
+                        passed: outcome.passed,
+                        actual: outcome.actual,
+                        expected: outcome.expected,
+                        unit: String::new(),
+                        message: outcome.message.clone(),
+                        evidence: outcome.evidence.clone(),
+                    }
+                }))
+                .collect()
+        };
 
     // Extract result_consistent from evidence (the orchestrator records it there).
     let result_consistent = sr
@@ -490,15 +526,12 @@ pub fn render_terminal(report: &Report, run_dir: &Path) -> String {
                     .all(|o| o.evidence.get("error_code").is_some_and(|c| c == code))
         };
         let blocked = all_coded(crate::orchestrator::RUN_ABORTED);
-        // Its job was cancelled on a second termination signal (#63): no
-        // result, which is neither a failure nor a broken Runner.
-        let cancelled = all_coded("CANCELLED");
         let status = match spec.outcome_kind {
             _ if blocked => "BLOCKED",
-            _ if cancelled => "CANCELLED",
             OutcomeKind::Pass => "PASS",
             OutcomeKind::Fail => "FAIL",
             OutcomeKind::NotSupported => "NOT SUPPORTED",
+            OutcomeKind::Cancelled => "CANCELLED",
             OutcomeKind::InfraError => "[INFRA]",
         };
         let _ = writeln!(out, "{:<60} {status}", spec_label(spec));
@@ -507,6 +540,7 @@ pub fn render_terminal(report: &Report, run_dir: &Path) -> String {
                 OutcomeKind::Pass => "PASS",
                 OutcomeKind::Fail => "FAIL",
                 OutcomeKind::NotSupported => "NOT SUPPORTED",
+                OutcomeKind::Cancelled => "CANCELLED",
                 OutcomeKind::InfraError => "[INFRA]",
             };
             let _ =
@@ -572,37 +606,41 @@ fn render_counts(out: &mut String, report: &Report) {
     let interrupted_note = if report.interrupted { " [INTERRUPTED]" } else { "" };
     let _ = writeln!(
         out,
-        "{}/{} specs passed, {} failed, {} not supported, {} infra errors{interrupted_note}",
+        "{}/{} specs passed, {} failed, {} not supported, {} cancelled, {} infra errors{interrupted_note}",
         report.summary.passed,
         report.summary.total,
         report.summary.failed,
         report.summary.not_supported,
+        report.summary.cancelled,
         report.summary.infra_errors,
     );
     let s = &report.summary;
     let _ = writeln!(
         out,
-        "{}/{} requirements passed, {} failed, {} not supported, {} infra errors",
+        "{}/{} requirements passed, {} failed, {} not supported, {} cancelled, {} infra errors",
         s.requirements_passed,
         s.requirements_total,
         s.requirements_failed,
         s.requirements_not_supported,
+        s.requirements_cancelled,
         s.requirements_infra_errors,
     );
-    let (mut passed, mut failed, mut unsupported, mut infra) = (0usize, 0usize, 0usize, 0usize);
+    let (mut passed, mut failed, mut unsupported, mut cancelled, mut infra) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
     for outcome in report.results.iter().flat_map(|spec| &spec.outcomes) {
         match outcome.outcome_kind {
             OutcomeKind::Pass => passed += 1,
             OutcomeKind::Fail => failed += 1,
             OutcomeKind::NotSupported => unsupported += 1,
+            OutcomeKind::Cancelled => cancelled += 1,
             OutcomeKind::InfraError => infra += 1,
         }
     }
     let _ = writeln!(
         out,
         "{passed}/{} constraints passed, {failed} failed, {unsupported} not supported, \
-         {infra} infra errors",
-        passed + failed + unsupported + infra,
+         {cancelled} cancelled, {infra} infra errors",
+        passed + failed + unsupported + cancelled + infra,
     );
 }
 
@@ -714,18 +752,20 @@ fn report_lines(report: &Report) -> Vec<PdfLine> {
         PdfLine::bold(
             format!(
                 "Summary: {}/{} requirements passed, {} failed, {} not supported, \
-                 {} infra errors{interrupted}",
+                 {} cancelled, {} infra errors{interrupted}",
                 s.requirements_passed,
                 s.requirements_total,
                 s.requirements_failed,
                 s.requirements_not_supported,
+                s.requirements_cancelled,
                 s.requirements_infra_errors
             ),
             12.0,
         ),
         PdfLine::normal(format!(
-            "Specifications: {}/{} passed, {} failed, {} not supported, {} infra errors",
-            s.passed, s.total, s.failed, s.not_supported, s.infra_errors
+            "Specifications: {}/{} passed, {} failed, {} not supported, {} cancelled, \
+             {} infra errors",
+            s.passed, s.total, s.failed, s.not_supported, s.cancelled, s.infra_errors
         )),
         PdfLine::blank(),
     ];
@@ -735,6 +775,7 @@ fn report_lines(report: &Report) -> Vec<PdfLine> {
             OutcomeKind::Pass => "PASS",
             OutcomeKind::Fail => "FAIL",
             OutcomeKind::NotSupported => "NOT SUPPORTED",
+            OutcomeKind::Cancelled => "CANCELLED",
             OutcomeKind::InfraError => "INFRA",
         };
         lines.push(PdfLine::bold(format!("{}  [{status}]", spec_label(spec)), 11.0));
@@ -1098,7 +1139,7 @@ mod tests {
         let report = Report::from_run_result(&run_result, make_provenance());
         let json = serde_json::to_string(&report).expect("serialize");
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
-        assert_eq!(parsed["schema_version"], "1.4", "schema_version must be present and correct");
+        assert_eq!(parsed["schema_version"], "2.0", "schema_version must be present and correct");
     }
 
     /// Verifies: SRS-DATA-001
@@ -1144,6 +1185,50 @@ mod tests {
         );
         assert_eq!(parsed["summary"]["infra_errors"], 1);
         assert_eq!(parsed["summary"]["failed"], 0);
+    }
+
+    /// Verifies: SRS-OPS-003, SRS-OPS-006, SRS-DATA-001
+    #[test]
+    fn cancelled_spec_is_counted_apart_from_infra_errors() {
+        use crate::specs::SpecResult;
+        let spec = make_spec("REQ-CANCELLED", "/bin/app");
+        let mut evidence = HashMap::new();
+        evidence.insert("error_code".to_string(), "CANCELLED".to_string());
+        evidence.insert("error_message".to_string(), "cancelled while running".to_string());
+        let sr =
+            SpecResult::cancelled(spec, "CANCELLED: cancelled while running".to_string(), evidence);
+        let mut run_result = make_run_result(vec![sr]);
+        run_result.interrupted = true;
+        let report = Report::from_run_result(&run_result, make_provenance());
+
+        let s = &report.summary;
+        assert_eq!((s.total, s.cancelled, s.infra_errors, s.failed), (1, 1, 0, 0));
+        assert_eq!(s.requirements_cancelled, 1, "the requirement is counted cancelled");
+        assert!(!s.is_gate_failure(), "a cancelled spec is not a gate failure; the run exits 2");
+
+        let json = serde_json::to_value(&report).expect("serialize");
+        assert_eq!(json["schema_version"], "2.0");
+        assert_eq!(json["results"][0]["outcome_kind"], "CANCELLED");
+        assert_eq!(json["results"][0]["outcomes"][0]["outcome_kind"], "CANCELLED");
+        assert_eq!(json["summary"]["cancelled"], 1);
+        assert_eq!(json["summary"]["infra_errors"], 0);
+        assert_eq!(json["summary"]["requirements_cancelled"], 1);
+
+        let text = render_terminal(&report, Path::new("/out"));
+        let line = text.lines().find(|l| l.starts_with("REQ-CANCELLED")).unwrap();
+        assert!(line.ends_with("CANCELLED"), "{line}");
+        assert!(
+            text.contains(
+                "0/1 specs passed, 0 failed, 0 not supported, 1 cancelled, 0 infra errors"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "0/1 requirements passed, 0 failed, 0 not supported, 1 cancelled, 0 infra errors"
+            ),
+            "{text}"
+        );
     }
 
     /// Verifies: SRS-REL-004
@@ -1338,11 +1423,15 @@ mod tests {
             assert!(line.ends_with(state), "{uid}: {line}");
         }
         assert!(
-            text.contains("1/3 specs passed, 1 failed, 0 not supported, 1 infra errors"),
+            text.contains(
+                "1/3 specs passed, 1 failed, 0 not supported, 0 cancelled, 1 infra errors"
+            ),
             "{text}"
         );
         assert!(
-            text.contains("1/3 constraints passed, 1 failed, 0 not supported, 1 infra errors"),
+            text.contains(
+                "1/3 constraints passed, 1 failed, 0 not supported, 0 cancelled, 1 infra errors"
+            ),
             "{text}"
         );
         assert!(
@@ -1389,12 +1478,14 @@ mod tests {
         let text = render_terminal(&report, Path::new("/out"));
         assert!(text.contains("5/6 specs passed, 1 failed"), "{text}");
         assert!(
-            text.contains("0/1 requirements passed, 1 failed, 0 not supported, 0 infra errors"),
+            text.contains(
+                "0/1 requirements passed, 1 failed, 0 not supported, 0 cancelled, 0 infra errors"
+            ),
             "{text}"
         );
 
         let json = serde_json::to_value(&report).unwrap();
-        assert_eq!(json["schema_version"], "1.4");
+        assert_eq!(json["schema_version"], "2.0");
         assert_eq!(json["summary"]["requirements_total"], 1);
         assert_eq!(json["summary"]["requirements_failed"], 1);
     }

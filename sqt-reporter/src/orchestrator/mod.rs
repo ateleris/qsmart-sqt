@@ -1106,10 +1106,17 @@ async fn session(
                 Ok(r) => r,
             };
 
-            // Handle server-side job failure (SRS-OPS-006, SRS-REL-003), and
-            // a job cancelled on a second signal (SRS-OPS-008): no result, so
-            // reported with the Runner's CANCELLED code, not as FAIL.
-            if matches!(response.status, JobStatus::Failed | JobStatus::Cancelled) {
+            // A job cancelled on a second signal is reported as CANCELLED, apart
+            // from infrastructure errors (SRS-OPS-008, #119): no result, but
+            // nothing broke, the operator stopped the run.
+            if response.status == JobStatus::Cancelled {
+                let failure = Failure::of_job(response);
+                let evidence = failure.evidence(job_ids.get(&key).map(|(id, _)| id.as_str()));
+                return SpecResult::cancelled(spec.clone(), failure.to_string(), evidence);
+            }
+
+            // Handle server-side job failure (SRS-OPS-006, SRS-REL-003).
+            if response.status == JobStatus::Failed {
                 let failure = Failure::of_job(response);
                 let evidence = failure.evidence(job_ids.get(&key).map(|(id, _)| id.as_str()));
                 return SpecResult::infra_error(spec.clone(), failure.to_string(), evidence);
@@ -1124,6 +1131,21 @@ async fn session(
             };
             for instrumentation in spec_instrumentations(spec) {
                 let Some(job) = tooling_job(&instrumentation) else { continue };
+                // A tooling job cancelled on a second signal makes the spec
+                // CANCELLED too (#119), not an infrastructure error.
+                if let Ok(response) = &job.result
+                    && response.status == JobStatus::Cancelled
+                {
+                    let tool = tool_name(&instrumentation);
+                    let failure = Failure::of_job(response);
+                    let mut evidence = failure.evidence(job.job_id.as_deref());
+                    evidence.insert(
+                        "instrumentation".to_string(),
+                        crate::report::instrumentation_name(&instrumentation),
+                    );
+                    let msg = format!("{} ({tool} job): {}", failure.code, failure.message);
+                    return SpecResult::cancelled(spec.clone(), msg, evidence);
+                }
                 if let Some(failure) = tooling_failure(job) {
                     let tool = tool_name(&instrumentation);
                     let mut evidence = failure.evidence(job.job_id.as_deref());

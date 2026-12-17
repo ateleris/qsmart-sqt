@@ -34,8 +34,8 @@ pub struct TraceEntry {
     pub status: TraceStatus,
     /// Verification methods from the requirement.
     pub verification_methods: Vec<String>,
-    /// `"PASS"`, `"FAIL"`, `"NOT_SUPPORTED"`, `"INFRA_ERROR"`, or `None` when
-    /// no result exists.
+    /// `"PASS"`, `"FAIL"`, `"CANCELLED"`, `"NOT_SUPPORTED"`,
+    /// `"INFRA_ERROR"`, or `None` when no result exists.
     pub outcome: Option<String>,
     /// Evidence ids of the matching result: paths relative to the run
     /// directory, listed in `evidence/manifest.json`.
@@ -74,12 +74,16 @@ pub struct TraceSummary {
     pub infra_error: usize,
     /// Tested requirements this Runner cannot measure (#103).
     pub not_supported: usize,
+    /// Tested requirements whose job was cancelled on the Runner (#119).
+    pub cancelled: usize,
 }
 
 /// The outcome of a requirement from all its specification results: `FAIL`
 /// if any failed, else `INFRA_ERROR` if any hit an infrastructure error, else
 /// `NOT_SUPPORTED` if this Runner cannot measure any of them (#103), else
-/// `PASS`; `None` without results. A requirement passes only if every
+/// `CANCELLED` if any job was cancelled on the Runner (#119), else `PASS`.
+/// The gate failures rank first, so a problem found before the run was
+/// stopped stays visible; `None` without results. A requirement passes only if every
 /// workload type it was run for passed (SRS-FUNC-019).
 pub fn combined_outcome(results: &[&crate::specs::SpecResult]) -> Option<&'static str> {
     use crate::specs::OutcomeKind;
@@ -91,6 +95,8 @@ pub fn combined_outcome(results: &[&crate::specs::SpecResult]) -> Option<&'stati
         Some("INFRA_ERROR")
     } else if results.iter().any(|r| r.outcome == OutcomeKind::NotSupported) {
         Some("NOT_SUPPORTED")
+    } else if results.iter().any(|r| r.outcome == OutcomeKind::Cancelled) {
+        Some("CANCELLED")
     } else {
         Some("PASS")
     }
@@ -154,9 +160,10 @@ pub fn build(
     let infra = entries.iter().filter(|e| e.outcome.as_deref() == Some("INFRA_ERROR")).count();
     let unsupported =
         entries.iter().filter(|e| e.outcome.as_deref() == Some("NOT_SUPPORTED")).count();
+    let cancelled = entries.iter().filter(|e| e.outcome.as_deref() == Some("CANCELLED")).count();
 
     TraceabilityMatrix {
-        schema_version: "1.1",
+        schema_version: "2.0",
         generated_at: generated_at.to_string(),
         summary: TraceSummary {
             total,
@@ -167,6 +174,7 @@ pub fn build(
             fail,
             infra_error: infra,
             not_supported: unsupported,
+            cancelled,
         },
         entries,
     }
@@ -212,9 +220,10 @@ pub fn write_text(matrix: &TraceabilityMatrix, path: &Path) -> Result<()> {
     )?;
     writeln!(
         out,
-        "Results: PASS={} FAIL={} NOT_SUPPORTED={} INFRA_ERROR={}\n",
+        "Results: PASS={} FAIL={} CANCELLED={} NOT_SUPPORTED={} INFRA_ERROR={}\n",
         matrix.summary.pass,
         matrix.summary.fail,
+        matrix.summary.cancelled,
         matrix.summary.not_supported,
         matrix.summary.infra_error
     )?;
@@ -392,7 +401,7 @@ mod tests {
         assert!(path.exists(), "traceability.json must be created");
         let content = std::fs::read_to_string(&path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&content).expect("must be valid JSON");
-        assert_eq!(parsed["schema_version"], "1.1");
+        assert_eq!(parsed["schema_version"], "2.0");
         assert!(parsed["entries"].is_array());
     }
 
@@ -429,5 +438,14 @@ mod tests {
         assert_eq!(combined_outcome(&[&pass, &unsupported]), Some("NOT_SUPPORTED"));
         assert_eq!(combined_outcome(&[&infra, &unsupported]), Some("INFRA_ERROR"));
         assert_eq!(combined_outcome(&[&infra, &fail, &pass]), Some("FAIL"));
+
+        // #119: a cancelled spec ranks below every gate failure (FAIL,
+        // INFRA_ERROR, NOT_SUPPORTED): a problem found before the run was
+        // stopped stays visible. It still outranks a pass.
+        let cancelled = SpecResult::cancelled(make_spec("REQ-W"), "stopped".into(), HashMap::new());
+        assert_eq!(combined_outcome(&[&pass, &cancelled]), Some("CANCELLED"));
+        assert_eq!(combined_outcome(&[&infra, &cancelled]), Some("INFRA_ERROR"));
+        assert_eq!(combined_outcome(&[&unsupported, &cancelled]), Some("NOT_SUPPORTED"));
+        assert_eq!(combined_outcome(&[&fail, &cancelled]), Some("FAIL"));
     }
 }
