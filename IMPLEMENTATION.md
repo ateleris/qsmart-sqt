@@ -237,10 +237,18 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   `repetition` (the binary runs `warmup_repetitions` times unmeasured, then
   `repetitions` times; the runs are bounded by the job timeout, the measurement
   tools are not; mean, p50/p95/p99 latency,
-  throughput in throughput mode, highest peak RSS),
+  throughput in throughput mode from every measured run's item count, highest
+  peak RSS; `return_code` is the last measured run's only, a contract decision),
+  `build_cache` (reuses a successful build per content hash of the sources,
+  include directories, engine library, build configuration and instrumentation
+  flags, under `<workspace>/.build-cache`; any change recompiles, #149),
   `output_capture` (stdout of the first measured run as the job output, with
   checksum and `result_consistent` = every run wrote the same output),
-  `valgrind` (runs only for `instrumentation: valgrind`), `asan` (reads the
+  `valgrind` (runs only for `instrumentation: valgrind`, invoking the binary
+  with the same arguments, input, environment and read-only mounts as a normal
+  run; the container gets `--ulimit nofile=N:N`, default 1024; a non-zero exit
+  or fatal signal under Valgrind makes `memory.leaks_bytes` `null` with the
+  reason logged, #149), `asan` (reads the
   reports of an `instrumentation: asan` job), `gprof` (`instrumentation: gprof`),
   `coverage` (`instrumentation: coverage`, build mode only), `static_analysis`
   (cppcheck), `sonarqube`,
@@ -248,9 +256,16 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   configured, or not selected by the job's instrumentation, leaves its metrics
   `null`. A tool that did not complete
   (non-zero exit, no finished valgrind run, no source for cppcheck) also
-  reports `null`, never `0`. Static analysis and SonarQube depend only on the
-  binary, so their result is cached per analysed file (`tools::analysis_cache`,
-  keyed on the SHA-256 of its content) and reused in every later job.
+  reports `null`, never `0`; a tool that exceeds its own time bound reports
+  `null` too, not `TOOL_ERROR`, and a compile timeout is `EXECUTION_ERROR`
+  (#149). Static analysis and SonarQube depend only on the analysed content, so
+  their result is cached (`tools::analysis_cache`) and reused in every later
+  job: cppcheck is keyed on the SHA-256 of the whole directory tree plus the
+  image, SonarQube on the project key plus the analysed file's content hash.
+  The key is computed only when the analysis is configured, and file hashes are
+  remembered per `(path, size, mtime)`. The SonarQube project key is
+  `docker.tools.sonarqube.project_key` when set, else a hash of the source path
+  in build mode, else the pre-built binary's name (#149).
   `cpu.avg_normalized_pct` is GNU time's figure
   divided by the configured `hardware.cores` (the count the Runner reports),
   else the CPU count of the Docker host that measured, else the Runner's own,
@@ -274,7 +289,12 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   which the connection closes and frees its slot, and HTTP/2 keep-alive pings
   every 30 s with a 10 s answer window.
 - **Docker helpers** (`docker.rs`): container run with timeout enforcement and
-  kill-on-timeout; reader threads drain stdout/stderr so the pipes never block,
+  kill-on-timeout (the `docker run` process waited on by a thread and woken at
+  once on exit, so the wall clock has no 100 ms poll quantisation; a typed
+  timeout error so callers classify it — job run `timed_out`, compile
+  `EXECUTION_ERROR`, tool metric `null` — and an exit status known before the
+  kill taken as the run's own result; optional `--ulimit nofile=N:N`, #149);
+  reader threads drain stdout/stderr so the pipes never block,
   keeping at most `output_limits.max_stdout_bytes` (64 MiB) / `max_stderr_bytes`
   (16 MiB) and discarding the rest (#146); stdout over its cap fails the job
   with `EXECUTION_ERROR` naming the cap, stderr over its cap keeps first + last
@@ -319,11 +339,25 @@ FUNC-023, HF-002. Among them:
   namespace, issue #17 (`ARCHITECTURE.md` §10.2).
 
 **Runner security (#145).** The hardening and the input allow-list are in place
-(`ARCHITECTURE.md` §5). Open points: the containers run as the Runner's own
+(`ARCHITECTURE.md` §5). Open point: the containers run as the Runner's own
 uid:gid, so a Runner started as root starts root containers — the configuration
-is the operator's; and Valgrind needs a sane file-descriptor limit inside the
-container, which is the Docker host's (`--ulimit nofile`) and is not set by the
-Runner.
+is the operator's. (The Valgrind descriptor limit is set by #149:
+`--ulimit nofile=N:N`, default 1024, configurable as
+`docker.tools.valgrind.nofile_limit`.)
+
+**Runner measurement accuracy (#149).** Valgrind runs the binary with the job
+`input` (same arguments, input delivery, environment and read-only mounts as a
+normal run) in a container with `--ulimit nofile`, and checks the binary's exit
+code and fatal signals in its XML report; a non-zero exit leaves
+`memory.leaks_bytes` `null`. The `docker run` wall clock is exact (no 100 ms
+poll), a timeout is the container being stopped (an exit known before the kill
+is not a timeout), and container create/start-up remains charged to
+`timeout_secs` because Docker gives no start signal (`METRICS.md`). Analysis
+caches key on the whole analysed directory / project key, file hashes are
+cached per `(path, size, mtime)` and computed only when configured; build
+outputs are reused per content hash; throughput sums every run's item count;
+a tool timeout is a `null` metric; a compile timeout is `EXECUTION_ERROR`.
+`return_code` stays the last repetition's only (contract decision).
 
 **Runner auth and configuration hardening (#147).** Unknown keys are refused,
 the token is trimmed and compared in constant time, the real router is tested
@@ -386,7 +420,7 @@ elapsed time ("Elapsed (wall clock) time"). `run_binary` parses that line for
 elapsed time — container create/start, image setup, shell spawn, teardown — as the
 additive diagnostic **`harness.docker_overhead_ms`**, which can also be declared as
 a constraint. Without GNU time in the image, `time.avg_ms` falls back to the outer
-wall-clock.
+wall-clock, now measured by waiting on the `docker run` process itself (#149).
 
 ---
 

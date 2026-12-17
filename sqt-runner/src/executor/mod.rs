@@ -88,6 +88,13 @@ impl std::fmt::Display for ToolFailed {
 
 impl std::error::Error for ToolFailed {}
 
+/// Whether `error` is a container that outlasted its time bound (#149): a
+/// job run then ends `timed_out`, a compile fails as `EXECUTION_ERROR`, and a
+/// measurement tool reports its metric as `null`.
+pub fn is_container_timeout(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.downcast_ref::<crate::docker::ContainerTimedOut>().is_some())
+}
+
 /// The contract's `JobError` for a job `error` ended (SRS-REL-003, #65): the
 /// code after the kind of failure in its chain, the whole chain as message.
 /// A failure of no known kind is the Runner's own: `INFRASTRUCTURE_ERROR`.
@@ -285,6 +292,11 @@ pub fn sweep_stale_workspaces(root: &Path, mut remove: impl FnMut(&Path) -> Resu
     let mut removed = 0;
     for entry in entries.flatten() {
         let path = entry.path();
+        // Hidden directories (`.build-cache`) are the Runner's own state, not
+        // job workspaces to sweep (#149).
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
         if !path.is_dir() {
             continue;
         }
@@ -495,6 +507,9 @@ mod tests {
         std::fs::write(dir.path().join("job-old-1/evidence"), "x").unwrap();
         std::fs::create_dir(dir.path().join("job-old-2")).unwrap();
         std::fs::write(dir.path().join("not-a-workspace"), "keep me").unwrap();
+        // The build cache is hidden Runner state, not a stale job workspace.
+        std::fs::create_dir(dir.path().join(".build-cache")).unwrap();
+        std::fs::write(dir.path().join(".build-cache/key"), "cached build").unwrap();
 
         let removed = sweep_stale_workspaces(dir.path(), |path| {
             std::fs::remove_dir_all(path).map_err(Into::into)
@@ -503,6 +518,7 @@ mod tests {
         assert!(!dir.path().join("job-old-1").exists());
         assert!(!dir.path().join("job-old-2").exists());
         assert!(dir.path().join("not-a-workspace").exists(), "a stray file is not a workspace");
+        assert!(dir.path().join(".build-cache/key").exists(), "the hidden build cache is kept");
 
         // A failing removal is logged and does not stop the sweep of the rest.
         std::fs::create_dir(dir.path().join("job-old-3")).unwrap();

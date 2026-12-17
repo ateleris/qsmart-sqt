@@ -478,6 +478,7 @@ docker:
       image: sqt-run:latest           # required for run jobs; image used to execute the binary
     valgrind:
       image: sqt-valgrind:latest      # optional; enables instrumentation: valgrind (memory.leaks_bytes)
+      nofile_limit: 1024              # container --ulimit nofile=N:N (default 1024; valgrind aborts above it)
     coverage:
       image: sqt-coverage:latest      # optional; with build:, enables instrumentation: coverage
     sonarqube:
@@ -485,6 +486,7 @@ docker:
       token_env: SONAR_TOKEN          # env var holding the auth token (default: SONAR_TOKEN)
       connect_timeout_secs: 5         # connect timeout of a query (default: 5)
       request_timeout_secs: 10        # overall timeout of one request (default: 10), capped by the job deadline
+      project_key: my-project         # optional; default: binary file name, or a hash of the source path in build mode
     static_analysis:
       image: sqt-static:latest        # optional; enables static.warnings
 
@@ -561,9 +563,10 @@ by `--memory` and `--pids-limit` (and `--cpus` when configured). The network is
 `--network none` unless `docker.container.network` says otherwise, so a binary
 under test has no network interface at all (SRS-RES-002). No tool needs a
 capability beyond these: Valgrind memcheck runs unprivileged, ASan needs none
-and lcov/cppcheck only read the mounted host directories. The limits are
-recorded in `sqt-runner/METRICS.md` because they bound the measurement
-environment.
+and lcov/cppcheck only read the mounted host directories. The Valgrind
+container additionally lowers its file-descriptor limit (`--ulimit nofile=N:N`,
+default 1024; #149). The limits are recorded in `sqt-runner/METRICS.md`
+because they bound the measurement environment.
 
 **Runner resource bounds (#146).** The Runner must not be exhausted by a
 runaway binary or a flood of requests:
@@ -1262,27 +1265,59 @@ sent. Environment variable values of `binary.env` are never logged, only their
 names (SRS-OPS-005).
 
 Static analysis and SonarQube depend only on the binary and its source, so the
-reference Runner runs them once per binary and reuses the result in every later
-job (`tools::analysis_cache`). The key is the SHA-256 of the main program's
-source in build mode, or of the pre-built binary otherwise; an edited source or
-a rebuilt binary is analysed again, and a failed analysis is retried by the next
-job. Static analysis checks the directory of that file.
+reference Runner runs them once per analysed content and reuses the result in
+every later job (`tools::analysis_cache`). The static-analysis key is the
+SHA-256 of the whole directory tree the tool reads (relative paths and file
+contents) plus the image, so an edited, added or removed source re-runs
+cppcheck and a failed analysis is retried by the next job; the SonarQube key is
+the project key plus the content hash of the analysed file. A key is computed
+only when the analysis is configured, and file hashes are remembered per path,
+size and modification time (#149). The SonarQube project key is
+`docker.tools.sonarqube.project_key` when configured, else a stable key hashed
+from the source path in build mode (two projects no longer share the literal
+`binary`), else the pre-built binary's file name. Static analysis checks the
+directory of the analysed file.
 
 A job's `timeout_secs` bounds only the binary's runs, warm-up included (#68);
 without it the reference Runner uses 60 s, and a value above `max_timeout_secs`
 (default 24 h) is refused at submission with 400 `VALIDATION_ERROR` (#146).
 Building the binary has its own
-bound (`build.compile_timeout_secs`), and every measurement tool (Valgrind,
-coverage, the ASan reports, gprof, static analysis) has one of 10 min, so a
-slow tool cannot make the ML-L look too slow. A SonarQube query is bounded by
-the configured connect and request timeouts (5 s and 10 s by default, #148) and
-by the job's own deadline, and it checks the job's cancel flag while it waits,
-so a hung server cannot hold the slot beyond the job's deadline. When the runs exceed the bound,
-the container is killed and the job ends `timed_out` with no figures of the
-runs: a number of runs was asked for, and a figure over fewer would not be
-the one requested. The Reporter's `runner.job_safety_timeout_secs` (default
-4 h) sits only as a safety net above all of these and cancels a job that
-reaches it (#115).
+bound (`build.compile_timeout_secs`); a compile that outlasts it fails the job
+with `EXECUTION_ERROR` (#149). Every measurement tool (Valgrind, coverage, the
+ASan reports, gprof, static analysis) has a bound of 10 min, so a slow tool
+cannot make the ML-L look too slow; a tool that exceeds its bound reports its
+metric as `null`, not a failed job (contract, `timeout_secs`; #149). A
+SonarQube query is bounded by the configured connect and request timeouts (5 s
+and 10 s by default, #148) and by the job's own deadline, and it checks the
+job's cancel flag while it waits, so a hung server cannot hold the slot beyond
+the job's deadline. When the runs exceed the bound, the container is killed
+and the job ends `timed_out` with no figures of the runs: a number of runs was
+asked for, and a figure over fewer would not be the one requested. The wait for
+a `docker run` process is exact (its exit wakes the wait; no poll tick in the
+wall clock, #149), and a failure whose exit status was known before the kill
+is the run's own result, not a timeout. The bound starts when `docker run`
+starts, so container create/start-up is charged to it: Docker's attached
+`docker run` gives no signal when the container's process begins
+(`sqt-runner/METRICS.md`). The Reporter's `runner.job_safety_timeout_secs`
+(default 4 h) sits only as a safety net above all of these and cancels a job
+that reaches it (#115).
+
+In build mode a successful compile is cached under
+`<workspace>/.build-cache/<key>/` and copied into the next job's workspace when
+sources, headers, include directories, engine library and build configuration
+(instrumentation flags included) are unchanged (#149); any change gives a new
+key and a fresh compile. The startup sweep leaves the hidden `.build-cache`
+directory alone.
+
+For `valgrind` the reference Runner runs the binary under memcheck with the
+same arguments, the same input (`stdin`, `arg` or `env:VAR`), environment and
+read-only mounts as a normal run (#149), in a container whose descriptor limit
+is lowered with `--ulimit nofile=N:N` (default 1024,
+`docker.tools.valgrind.nofile_limit`; Docker's default makes Valgrind abort
+with `FATAL: Private file creation failed`). The binary's exit code under
+Valgrind is checked as well: a non-zero exit or a `<fatal_signal>` in the XML
+report leaves `memory.leaks_bytes` `null` (with the reason logged) rather than
+reporting a leak figure of a run that did not finish cleanly.
 
 For `asan` the reference Runner compiles with `-fsanitize-recover=address
 -static-libasan` (the run image needs no libasan) and runs with

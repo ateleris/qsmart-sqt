@@ -62,7 +62,7 @@ pub fn collect(
     let binary = &binary_config.path;
 
     // Build the invocation fragment (binary + args + input handling).
-    let binary_with_args = build_binary_invocation(binary_config, input);
+    let binary_with_args = binary_invocation(binary_config, input);
 
     // Use GNU time if available, otherwise fall back to plain execution.
     // The shell snippet checks for /usr/bin/time at runtime so we work with
@@ -81,31 +81,8 @@ pub fn collect(
     let binary_path = Path::new(binary);
     let binary_dir = binary_path.parent().unwrap_or(Path::new("/"));
 
-    // The binary's directory and the input's directory belong to the host:
-    // both are mounted read-only, only the job's workspace is writable (#145).
-    let mut volumes = vec![Mount::read_only(binary_dir)];
-
-    // Mount input file directory if needed
-    if let Some(inp) = input {
-        let inp_dir = Path::new(inp).parent().unwrap_or(Path::new("/"));
-        if inp_dir != binary_dir {
-            volumes.push(Mount::read_only(inp_dir));
-        }
-    }
-
-    // Mount workspace for any output (gmon.out, gcov data, ASan reports)
-    volumes.push(Mount::writable(workspace));
-
-    // Collect environment variables
-    let mut env: Vec<(String, String)> =
-        binary_config.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-
-    // If input_mode is Env, set the variable to the input path
-    if let InputMode::Env(ref var) = binary_config.input_mode
-        && let Some(inp) = input
-    {
-        env.push((var.clone(), inp.to_string()));
-    }
+    let volumes = input_volumes(binary, input, workspace);
+    let env = container_env(binary_config, input);
 
     let spec = DockerRun {
         image: image.to_string(),
@@ -114,6 +91,7 @@ pub fn collect(
         working_dir: Some(binary_dir.display().to_string()),
         timeout,
         env,
+        ulimit_nofile: None,
     };
 
     let output = docker::run_container(&spec).context("run_binary: docker execution failed")?;
@@ -172,12 +150,44 @@ pub fn collect(
     })
 }
 
+/// The bind mounts of a container that runs the binary: the binary's
+/// directory and the input's directory belong to the host and are mounted
+/// read-only, only the job's workspace is writable (#145).
+pub(crate) fn input_volumes(binary: &str, input: Option<&str>, workspace: &Path) -> Vec<Mount> {
+    let binary_path = Path::new(binary);
+    let binary_dir = binary_path.parent().unwrap_or(Path::new("/"));
+    let mut volumes = vec![Mount::read_only(binary_dir)];
+    if let Some(inp) = input {
+        let inp_dir = Path::new(inp).parent().unwrap_or(Path::new("/"));
+        if inp_dir != binary_dir {
+            volumes.push(Mount::read_only(inp_dir));
+        }
+    }
+    // Mount workspace for any output (gmon.out, gcov data, ASan reports,
+    // the valgrind XML report).
+    volumes.push(Mount::writable(workspace));
+    volumes
+}
+
+/// The environment of a container that runs the binary: the configured
+/// `binary.env`, plus the input path variable for `input_mode: env:VAR`.
+pub(crate) fn container_env(config: &BinaryConfig, input: Option<&str>) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> =
+        config.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    if let InputMode::Env(ref var) = config.input_mode
+        && let Some(inp) = input
+    {
+        env.push((var.clone(), inp.to_string()));
+    }
+    env
+}
+
 /// Build the shell command fragment for invoking the binary with its
 /// configured arguments and input delivery mode.
 ///
 /// Returns a string like: `./app --flag1 val1 < input.bin`
 /// or: `./app --flag1 val1 input.bin` (for `input_mode: arg`)
-fn build_binary_invocation(config: &BinaryConfig, input: Option<&str>) -> String {
+pub(crate) fn binary_invocation(config: &BinaryConfig, input: Option<&str>) -> String {
     let mut parts = vec![config.path.clone()];
     parts.extend(config.args.iter().cloned());
 
@@ -385,14 +395,14 @@ mod tests {
     #[test]
     fn invocation_no_args_no_input() {
         let config = make_config("./app", &[], InputMode::Stdin);
-        assert_eq!(build_binary_invocation(&config, None), "'./app'");
+        assert_eq!(binary_invocation(&config, None), "'./app'");
     }
 
     /// Verifies: SRS-INST-001
     #[test]
     fn invocation_with_args_no_input() {
         let config = make_config("./app", &["--model", "resnet50"], InputMode::Stdin);
-        assert_eq!(build_binary_invocation(&config, None), "'./app' '--model' 'resnet50'");
+        assert_eq!(binary_invocation(&config, None), "'./app' '--model' 'resnet50'");
     }
 
     /// Verifies: SRS-INST-001
@@ -400,7 +410,7 @@ mod tests {
     fn invocation_stdin_with_input() {
         let config = make_config("./app", &["--flag"], InputMode::Stdin);
         assert_eq!(
-            build_binary_invocation(&config, Some("/data/input.bin")),
+            binary_invocation(&config, Some("/data/input.bin")),
             "'./app' '--flag' < '/data/input.bin'"
         );
     }
@@ -410,7 +420,7 @@ mod tests {
     fn invocation_arg_with_input() {
         let config = make_config("./app", &["--flag"], InputMode::Arg);
         assert_eq!(
-            build_binary_invocation(&config, Some("/data/input.bin")),
+            binary_invocation(&config, Some("/data/input.bin")),
             "'./app' '--flag' '/data/input.bin'"
         );
     }
@@ -420,14 +430,14 @@ mod tests {
     fn invocation_env_with_input() {
         let config = make_config("./app", &[], InputMode::Env("INPUT_FILE".into()));
         // Env mode doesn't modify the command - it's handled via Docker -e
-        assert_eq!(build_binary_invocation(&config, Some("/data/input.bin")), "'./app'");
+        assert_eq!(binary_invocation(&config, Some("/data/input.bin")), "'./app'");
     }
 
     /// Verifies: SRS-INST-001
     #[test]
     fn invocation_stdin_no_input() {
         let config = make_config("./app", &["--flag"], InputMode::Stdin);
-        assert_eq!(build_binary_invocation(&config, None), "'./app' '--flag'");
+        assert_eq!(binary_invocation(&config, None), "'./app' '--flag'");
     }
 
     // --- Security: client-supplied `input` must never break out of the shell ---
@@ -437,7 +447,7 @@ mod tests {
     #[test]
     fn invocation_stdin_input_with_metachars_is_neutralised() {
         let config = make_config("./app", &[], InputMode::Stdin);
-        let inv = build_binary_invocation(&config, Some("/tmp/x; touch /tmp/pwned"));
+        let inv = binary_invocation(&config, Some("/tmp/x; touch /tmp/pwned"));
         // The malicious payload must be a single quoted redirection target, not
         // a second command.
         assert_eq!(inv, "'./app' < '/tmp/x; touch /tmp/pwned'");
@@ -447,7 +457,7 @@ mod tests {
     #[test]
     fn invocation_arg_input_with_metachars_is_neutralised() {
         let config = make_config("./app", &[], InputMode::Arg);
-        let inv = build_binary_invocation(&config, Some("$(reboot)"));
+        let inv = binary_invocation(&config, Some("$(reboot)"));
         assert_eq!(inv, "'./app' '$(reboot)'");
     }
 
@@ -455,7 +465,7 @@ mod tests {
     #[test]
     fn invocation_input_with_single_quote_is_escaped() {
         let config = make_config("./app", &[], InputMode::Stdin);
-        let inv = build_binary_invocation(&config, Some("a'b"));
+        let inv = binary_invocation(&config, Some("a'b"));
         assert_eq!(inv, "'./app' < 'a'\\''b'");
     }
 

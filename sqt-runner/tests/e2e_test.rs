@@ -214,8 +214,20 @@ fn start_runner_with_extra(
     valgrind_image: Option<&str>,
     extra_config: &str,
 ) -> (RunnerProcess, String) {
+    start_runner_with_extra_and_binary(dir, run_image, valgrind_image, extra_config, BINARY)
+}
+
+/// As [`start_runner_with_extra`], with `binary_content` as the binary under
+/// test.
+fn start_runner_with_extra_and_binary(
+    dir: &Path,
+    run_image: &str,
+    valgrind_image: Option<&str>,
+    extra_config: &str,
+    binary_content: &str,
+) -> (RunnerProcess, String) {
     let binary = dir.join("bin/fake-ml.sh");
-    write(&binary, BINARY);
+    write(&binary, binary_content);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -728,4 +740,55 @@ async fn startup_sweep_removes_only_this_runners_leftovers() {
         !docker_stdout(&["ps", "-aq", "--filter", &format!("name=^/{foreign_name}$")]).is_empty()
     );
     assert!(!workspace.join("stale-job").exists(), "the stale workspace directory is gone");
+}
+
+/// A Valgrind job gets the job `input` exactly as a normal run does (#149):
+/// the binary fails unless its stdin carries the expected input, and the
+/// Valgrind leak measurement is only produced when the binary exits cleanly
+/// under Valgrind. Needs a Valgrind image locally; skipped when none exists.
+///
+/// Verifies: SRS-FUNC-005, SRS-INST-001, SRS-REL-002
+#[tokio::test]
+#[ignore = "needs Docker; run with --ignored"]
+async fn valgrind_job_gets_the_job_input() {
+    let image = ["sqt-e2e-valgrind:latest", "sqt-valgrind:latest"].into_iter().find(|name| {
+        Command::new("docker")
+            .args(["image", "inspect", name])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    });
+    let Some(image) = image else {
+        eprintln!("skipping: no local Valgrind image (sqt-e2e-valgrind / sqt-valgrind)");
+        return;
+    };
+
+    let binary = "#!/bin/sh\nread -r mode || true\n\
+                  if [ \"$mode\" != ok ]; then echo 'missing input' >&2; exit 4; fi\n\
+                  echo '[0.1, 0.9]'\n";
+    let (_tmp, dir) = workdir();
+    let (_runner, url) =
+        start_runner_with_extra_and_binary(&dir, RUN_IMAGE, Some(image), "", binary);
+    let client = ApiClient::new(&url, None, ClientOptions::default()).unwrap();
+
+    let input = dir.join("inputs/ok.txt");
+    write(&input, "ok\n");
+    let request = JobRequest {
+        use_case: WorkloadType::Regression,
+        input: Some(serde_json::Value::from(input.display().to_string())),
+        repetitions: 1,
+        instrumentation: Instrumentation::Valgrind,
+        mode: MeasurementMode::Latency,
+        warmup_repetitions: None,
+        timeout_secs: Some(60),
+        tags: None,
+    };
+    let id = client.submit_job(&request).await.expect("job accepted");
+    let status = client.wait_for_job(&id, Duration::from_mins(3)).await.expect("job ends");
+    assert_eq!(status.status, JobStatus::Complete, "{status:?}");
+    assert_eq!(status.metrics.return_code, Some(0));
+    assert!(
+        status.metrics.memory_leaks_bytes.is_some(),
+        "valgrind measured the binary with its input: {:?}",
+        status.metrics
+    );
 }
