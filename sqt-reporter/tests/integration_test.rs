@@ -458,7 +458,7 @@ async fn run_and_write(
             .await
             .unwrap();
     orchestrator::persist_runner_responses(&client, &mut ev_store);
-    outputs::write_run_outputs(&mut result, provenance, &mut ev_store, report_copy).unwrap()
+    outputs::write_run_outputs(&mut result, provenance, &mut ev_store, report_copy)
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -527,7 +527,7 @@ async fn run_writes_report_and_evidence_into_its_own_directory() {
     // The report references its evidence by those ids.
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&written.report_json).unwrap()).unwrap();
-    assert_eq!(json["schema_version"], "2.0");
+    assert_eq!(json["schema_version"], sqt_reporter::report::SCHEMA_VERSION);
     assert_eq!(json["run_id"], run_id.as_str());
     assert_eq!(json["evidence_manifest"], "evidence/manifest.json");
     assert_eq!(json["discovery"]["status"], "empty", "the mock declares no requirements");

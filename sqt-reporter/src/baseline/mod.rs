@@ -108,33 +108,54 @@ pub struct DiscoveredFile {
 /// `evidence/discovery/` (attachments base64-decoded), and summarise the
 /// discovery for the report. `response_evidence_id` is the raw response,
 /// already persisted with the other Runner responses.
+///
+/// A file that cannot be written is an infrastructure failure, not a warning
+/// (#157): its error is recorded in the store
+/// ([`EvidenceStore::record_failure`]), the file is marked with a `note` in
+/// the record, and the run continues so the remaining files are still kept.
 pub fn record_discovery(
     docs: &DocsResponse,
     req_set: &RequirementSet,
     response_evidence_id: Option<String>,
     store: &mut EvidenceStore,
 ) -> DiscoveryRecord {
-    let mut keep = |folder: &str, name: &str, content: &[u8], kind: &'static str| {
+    let keep = |store: &mut EvidenceStore,
+                folder: &str,
+                name: &str,
+                content: &[u8],
+                kind: &'static str|
+     -> std::result::Result<String, String> {
         store
             .store(folder, name, content, EvidenceMeta { kind, ..EvidenceMeta::default() })
-            .map_err(|e| tracing::warn!("cannot preserve discovered file {name}: {e}"))
-            .ok()
+            .map_err(|e| {
+                let message = format!("cannot preserve discovered file {name}: {e:#}");
+                tracing::error!("{message}");
+                store.record_failure(message.clone());
+                message
+            })
     };
 
     let documents = docs
         .documents
         .iter()
-        .map(|doc| DiscoveredFile {
-            filename: doc.filename.clone(),
-            title: doc.title.clone(),
-            content_type: None,
-            evidence_id: keep(
+        .map(|doc| {
+            let (evidence_id, note) = match keep(
+                store,
                 "discovery/documents",
                 &doc.filename,
                 doc.content.as_bytes(),
                 "discovery_document",
-            ),
-            note: None,
+            ) {
+                Ok(id) => (Some(id), None),
+                Err(message) => (None, Some(message)),
+            };
+            DiscoveredFile {
+                filename: doc.filename.clone(),
+                title: doc.title.clone(),
+                content_type: None,
+                evidence_id,
+                note,
+            }
         })
         .collect();
 
@@ -142,24 +163,35 @@ pub fn record_discovery(
         .attachments
         .iter()
         .map(|att| {
-            let (content, note) = match base64::engine::general_purpose::STANDARD.decode(&att.data)
-            {
-                Ok(bytes) => (bytes, None),
-                Err(e) => (
-                    att.data.clone().into_bytes(),
-                    Some(format!("not valid base64 ({e}); kept as served")),
-                ),
+            let (content, mut note) =
+                match base64::engine::general_purpose::STANDARD.decode(&att.data) {
+                    Ok(bytes) => (bytes, None),
+                    Err(e) => (
+                        att.data.clone().into_bytes(),
+                        Some(format!("not valid base64 ({e}); kept as served")),
+                    ),
+                };
+            let evidence_id = match keep(
+                store,
+                "discovery/attachments",
+                &att.filename,
+                &content,
+                "discovery_attachment",
+            ) {
+                Ok(id) => Some(id),
+                Err(message) => {
+                    note = Some(match note {
+                        Some(existing) => format!("{existing}; {message}"),
+                        None => message,
+                    });
+                    None
+                }
             };
             DiscoveredFile {
                 filename: att.filename.clone(),
                 title: None,
                 content_type: Some(att.content_type.clone()),
-                evidence_id: keep(
-                    "discovery/attachments",
-                    &att.filename,
-                    &content,
-                    "discovery_attachment",
-                ),
+                evidence_id,
                 note,
             }
         })

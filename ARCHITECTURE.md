@@ -2470,22 +2470,42 @@ matrix is stamped from one provenance record (LLR-028).
 
 Every `sqt run` writes into a directory reserved for that run (SRS-FUNC-008,
 SRS-OPS-004, ADD LLR-024). All outputs are produced on every run — there is no
-per-format on/off switch. `-o <path>` additionally copies `report.json` elsewhere.
+per-format on/off switch. `-o <path>` additionally copies `report.json` elsewhere;
+the target is validated at startup (not a directory, parent exists and is
+writable) before any job is submitted, and the copy is done last so a failed
+copy never prevents the artefacts in the run directory from being written (#157).
 
 ```text
 <report.output_dir>/runs/<run_id>/       run_id = UTC timestamp, e.g. 20261022T101530123Z
-    report.json                          run report, schema 2.0 (SRS-FUNC-009)
+    report.json                          run report, schema 2.1 (SRS-FUNC-009)
     report.pdf
     traceability.json, traceability.txt  when the Runner serves a baseline
     qdp.zip                              the whole run directory
+    COMPLETE                             completion marker: run_id + manifest SHA-256,
+                                         written as the very last step (#157)
     evidence/
         manifest.json                    every artefact: id, kind, SHA-256, size, job/spec
         runner/NNNN-<operation>[-<job_id>].{json,txt}   Runner responses kept as evidence:
                                          submit and cancel responses, non-2xx/error responses,
                                          and each job's final status, in arrival order (#156)
-        outcomes/NNN-<requirement_uid>[-<workload>].json   constraint outcomes per spec;
-                                         the workload type is named for a fanned-out spec
+        outcomes/NNN-<requirement_uid>[-<workload>].json   constraint outcomes per spec
+                                         (carrying `schema_version`); the workload type is
+                                         named for a fanned-out spec
 ```
+
+Every output file is written atomically: temporary file in the same directory,
+`fsync`, rename (`sqt-reporter/src/atomic.rs`, #157). A run directory without
+`COMPLETE` is incomplete — the run was interrupted or a write failed — and
+`COMPLETE` is written only when every output succeeded. A failed evidence or
+output write is an infrastructure failure, not a warning: every message names
+the file, the writes that can still succeed are still attempted, the messages
+are listed in `summary.output_errors`, and `Summary::is_gate_failure` fails the
+gate, so the run exits 1 (or 2 if interrupted) and never reports a PASS with
+evidence missing (#157). Sanitised evidence names that collide get a numeric
+suffix, so the manifest never carries a duplicate id. Job grouping, submission
+order, evidence numbering and report rows follow the specification list's first
+occurrence, not `HashMap` iteration order, so two runs with the same inputs are
+ordered identically (#157).
 
 An evidence artefact's stable identifier is its path relative to the run
 directory. The report names the manifest (`evidence_manifest`) and, per spec,
@@ -2504,17 +2524,19 @@ responses received so far and the manifest are still written.
 - **Target audience**: CI/CD, automation, downstream tooling
 - **Contents**: one entry per spec with each constraint outcome and measured value,
   and the workload type it ran, counts per specification and per requirement
-  (schema 2.0; a requirement run for several workload types passes only if all
+  (a requirement run for several workload types passes only if all
   passed, and a cancelled or not-supported one is counted apart),
   plus run metadata: `schema_version` (SRS-DATA-001), provenance (SQT version,
   Runner version/target/OS/toolchain, the effective/configured/Runner-declared
-  concurrency bound — SRS-DATA-003), and the `interrupted` flag (SRS-OPS-008)
+  concurrency bound — SRS-DATA-003), the `interrupted` flag (SRS-OPS-008), and
+  `summary.output_errors` when a write failed (#157)
 - **Requirement**: SRS-FUNC-009 mandates a single machine-readable report be
   produced for every run
 - **Version**: schema 2.0 is the major bump the 1.x additive rule forced
   (SRS-DATA-001, #120): the `CANCELLED` outcome and its counts (#119), and the
   three concurrency-bound fields (#126), all break a consumer with a closed
-  enum or a fixed summary shape
+  enum or a fixed summary shape. 2.1 adds the optional `summary.output_errors`
+  list (#157); the per-spec outcome evidence files carry the same version
 
 #### PDF Report (ECSS-oriented summary)
 - **Target audience**: ESA, customers, certification
@@ -2533,11 +2555,16 @@ responses received so far and the manifest are still written.
 
 #### Terminal Summary
 - Printed at the end of every run: per-spec PASS / FAIL / NOT_SUPPORTED / CANCELLED / INFRA_ERROR with counts
-  and evidence location (SRS-OPS-003)
+  and evidence location (SRS-OPS-003); failed output writes are listed below the
+  counts, and writing to a closed stdout (`EPIPE`, e.g. `| head`) is ignored so
+  the exit code stays 0/1/2 (#157)
 
 #### QDP (Quality Data Package)
 - `qdp.zip` bundling the whole run directory (report, PDF, traceability and
-  evidence) — the ECSS qualification output artefact
+  evidence) — the ECSS qualification output artefact; files are streamed into
+  the archive with ZIP64 entries allowed, any entry that cannot be read fails
+  the archive (never silently skipped), and the archive is written atomically
+  (#157)
 
 #### API-profile coverage (SQT-SW-1)
 - Per declared profile element: exercised, with the outcomes of the workloads
@@ -2616,7 +2643,7 @@ it (§9.1, §9.4).
 
 ```
 Validation Report - Klepsydra AI ML-L v1.0.0
-schema_version: 2.0
+schema_version: 2.1
 ═══════════════════════════════════════════════════════════════
 
 Provenance (SRS-DATA-003):
@@ -2689,14 +2716,17 @@ Report generation lives in `sqt-reporter/src/report.rs` and
 rendered to each output:
 
 - `write_json` — the machine-readable report (`schema_version` first field)
-- `write_pdf` — the PDF summary via `printpdf`
+- `write_pdf` — the PDF summary via `printpdf`; long lines word-wrap to the page
+  width instead of being clipped (#157)
 - `print_terminal` — the end-of-run terminal summary
 - `traceability::write_json` / `write_text` — the dual-audience matrix; both come
   from one matrix model, but that model is built from the `RunResult` and the
   requirement set rather than from `Report` (ADD LLR-026 asks for one model behind
   every output) and does not yet carry provenance (F-M8)
-- `write_qdp` — zips the run directory into `qdp.zip`
+- `write_qdp` — streams the run directory into `qdp.zip` (ZIP64, atomic rename)
 - `outputs::write_run_outputs` — persists outcomes, writes the manifest, then all of the above
+  atomically, continues past a failed write, collects every failure into
+  `summary.output_errors`, and writes `COMPLETE` last only when all succeeded (#157)
 
 There is no template-engine layer: the PDF is emitted directly by `printpdf`
 (AD-006). Substituting another engine would be a change behind `write_pdf` only;

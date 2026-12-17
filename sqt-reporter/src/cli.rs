@@ -12,15 +12,17 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 
 const RUN_AFTER_HELP: &str = "\
 Exit codes:
-  0  every specification passed
+  0  every specification passed and every output was written
   1  a specification failed, hit an infrastructure error, needed an
      instrumentation the Runner could not provide (NOT_SUPPORTED), or was
      cancelled on the Runner in a run this process was not asked to stop
-     (CANCELLED)
+     (CANCELLED), or an evidence or output file could not be written
   2  the run was interrupted (Ctrl-C or SIGTERM)
 
 Each run writes its report, PDF, traceability matrix, QDP archive and evidence
-into <report.output_dir>/runs/<run_id>/ and prints that location at the end.";
+into <report.output_dir>/runs/<run_id>/ and prints that location at the end.
+The directory is complete only when its COMPLETE marker exists; a directory
+without it is incomplete (the run was interrupted or a write failed).";
 
 /// Command line of the `sqt` binary.
 #[derive(Debug, Parser)]
@@ -54,7 +56,9 @@ pub enum Commands {
         /// Path to the configuration file (sqt-reporter.yaml).
         #[arg(short, long, env = "SQT_CONFIG")]
         config: PathBuf,
-        /// Also copy the JSON report to this path (it is always written into the run directory).
+        /// Also copy the JSON report to this path (it is always written into the
+        /// run directory). The target must not be a directory, and its parent
+        /// directory must exist and be writable; checked before any job runs.
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// Validate config and Runner connectivity; exit without submitting jobs.

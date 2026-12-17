@@ -14,9 +14,11 @@
 
 pub mod accuracy;
 pub mod api;
+pub mod atomic;
 pub mod baseline;
 pub mod cli;
 pub mod config;
+pub mod console;
 pub mod constraint;
 pub mod evidence;
 pub mod metrics;

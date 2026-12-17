@@ -64,7 +64,8 @@ cargo run -p sqt-runner -- -c examples/sqt-runner.example.yaml
 cargo run -p sqt-reporter -- preflight -c examples/sqt-reporter.example.yaml
 
 # 3. Run the session; writes report.json, report.pdf, traceability.*, qdp.zip and
-#    the evidence into examples/reports/runs/<run_id>/ (-o also copies the report)
+#    the evidence into examples/reports/runs/<run_id>/ (-o also copies the report
+#    into an existing, writable directory)
 cargo run -p sqt-reporter -- run -c examples/sqt-reporter.example.yaml -o report.json
 ```
 
@@ -95,9 +96,13 @@ checked at startup — expired refuses to start, expiring within 30 days logs a
 warning — and `SIGHUP` reloads the certificate and key without a restart. See
 `ARCHITECTURE.md` §3.1 and `sqt-runner/METRICS.md`.
 
-The reporter's exit code gates CI: `0` all-pass, `1` any failed,
-infrastructure-errored, not-supported or un-signalled cancelled spec, `2`
-interrupted.
+A run directory is complete only when its `COMPLETE` marker exists; it is
+written last, and only when every evidence and output file was written. A failed
+write fails the run rather than losing evidence silently.
+
+The reporter's exit code gates CI: `0` all-pass with every output written, `1`
+any failed, infrastructure-errored, not-supported or un-signalled cancelled spec
+or a failed output write, `2` interrupted.
 
 The configuration (`sqt-reporter.yaml`) and test specification (`*.sqt.yaml`)
 formats have JSON Schemas (draft 2020-12) with descriptions, units, defaults,

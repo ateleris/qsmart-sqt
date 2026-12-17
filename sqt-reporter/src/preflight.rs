@@ -8,10 +8,10 @@
 
 use anyhow::anyhow;
 
-use crate::api::ApiClient;
 use crate::config::SqtConfig;
 use crate::specs::TestSpec;
 use crate::specs::loader::load_specs;
+use crate::{api::ApiClient, console};
 
 /// Run all pre-flight checks.
 ///
@@ -37,7 +37,7 @@ use crate::specs::loader::load_specs;
 ///
 /// Returns an error summarising which steps failed.
 pub async fn preflight(config: &SqtConfig, client: &ApiClient) -> anyhow::Result<()> {
-    println!("Pre-flight check starting...");
+    console::line(format_args!("Pre-flight check starting..."));
 
     let mut failed = false;
 
@@ -46,17 +46,17 @@ pub async fn preflight(config: &SqtConfig, client: &ApiClient) -> anyhow::Result
     // ------------------------------------------------------------------
     match client.get_version().await {
         Ok(v) => match crate::orchestrator::check_api_version(&v) {
-            Ok(()) => println!(
+            Ok(()) => console::line(format_args!(
                 "  [OK]   Runner version: {} (api_version: {}, target_id: {})",
                 v.runner_version, v.api_version, v.target_id
-            ),
+            )),
             Err(e) => {
-                println!("  [FAIL] incompatible contract version: {e:#}");
+                console::line(format_args!("  [FAIL] incompatible contract version: {e:#}"));
                 failed = true;
             }
         },
         Err(e) => {
-            println!("  [FAIL] Runner version check failed: {e:#}");
+            console::line(format_args!("  [FAIL] Runner version check failed: {e:#}"));
             failed = true;
         }
     }
@@ -68,16 +68,16 @@ pub async fn preflight(config: &SqtConfig, client: &ApiClient) -> anyhow::Result
         Ok(docs) => {
             let count = docs.documents.len();
             if count == 0 {
-                println!(
+                console::line(format_args!(
                     "  [WARN] Docs endpoint returned 0 documents — no StrictDoc sources found"
-                );
+                ));
             } else {
-                println!("  [OK]   Docs endpoint returned {count} document(s)");
+                console::line(format_args!("  [OK]   Docs endpoint returned {count} document(s)"));
             }
             Some(docs)
         }
         Err(e) => {
-            println!("  [FAIL] Docs endpoint check failed: {e:#}");
+            console::line(format_args!("  [FAIL] Docs endpoint check failed: {e:#}"));
             failed = true;
             None
         }
@@ -93,11 +93,14 @@ pub async fn preflight(config: &SqtConfig, client: &ApiClient) -> anyhow::Result
         config.runner.job_safety_timeout_secs,
     ) {
         Ok(specs) => {
-            println!("  [OK]   Loaded {} spec(s) from test_specs.files", specs.len());
+            console::line(format_args!(
+                "  [OK]   Loaded {} spec(s) from test_specs.files",
+                specs.len()
+            ));
             Some(specs)
         }
         Err(e) => {
-            println!("  [FAIL] Spec loading failed: {e:#}");
+            console::line(format_args!("  [FAIL] Spec loading failed: {e:#}"));
             failed = true;
             None
         }
@@ -108,7 +111,7 @@ pub async fn preflight(config: &SqtConfig, client: &ApiClient) -> anyhow::Result
     // ------------------------------------------------------------------
     if let Some(specs) = &specs {
         for warning in unit_reconciliation_warnings(specs) {
-            println!("  [WARN] {warning}");
+            console::line(format_args!("  [WARN] {warning}"));
         }
     }
     if let (Some(docs), Some(specs)) = (&docs, &specs)
@@ -119,10 +122,12 @@ pub async fn preflight(config: &SqtConfig, client: &ApiClient) -> anyhow::Result
             specs.iter().map(|spec| spec.requirement_uid.clone()).collect();
         match crate::baseline::check_coverage(&req_set, &spec_uids) {
             Ok(()) => {
-                println!("  [OK]   Requirements coverage: every testable requirement has a spec");
+                console::line(format_args!(
+                    "  [OK]   Requirements coverage: every testable requirement has a spec"
+                ));
             }
             Err(e) => {
-                println!("  [FAIL] Requirements coverage: {e:#}");
+                console::line(format_args!("  [FAIL] Requirements coverage: {e:#}"));
                 failed = true;
             }
         }
@@ -132,10 +137,10 @@ pub async fn preflight(config: &SqtConfig, client: &ApiClient) -> anyhow::Result
     // Summary
     // ------------------------------------------------------------------
     if failed {
-        println!("Pre-flight FAILED — see above");
+        console::line(format_args!("Pre-flight FAILED — see above"));
         Err(anyhow!("one or more pre-flight checks failed"))
     } else {
-        println!("Pre-flight OK");
+        console::line(format_args!("Pre-flight OK"));
         Ok(())
     }
 }

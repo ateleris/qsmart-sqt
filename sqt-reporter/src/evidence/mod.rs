@@ -9,6 +9,7 @@
 //! <report.output_dir>/runs/<run_id>/
 //!     report.json            run report (SRS-FUNC-009)
 //!     report.pdf, traceability.json, traceability.txt, qdp.zip
+//!     COMPLETE               completion marker, written last (see below)
 //!     evidence/
 //!         manifest.json      every evidence artefact: id, kind, SHA-256, size
 //!         runner/…           raw Runner responses, in arrival order
@@ -16,7 +17,16 @@
 //! ```
 //!
 //! An evidence artefact's stable identifier is its path relative to the run
-//! directory, e.g. `evidence/runner/0003-submit_job-job-1.json`.
+//! directory, e.g. `evidence/runner/0003-submit_job-job-1.json`. Sanitising a
+//! name can make two names equal; [`EvidenceStore`] then appends a numeric
+//! suffix, so the manifest never carries a duplicate id (#157).
+//!
+//! Every file is written atomically (temporary file in the same directory,
+//! `fsync`, rename) by [`crate::atomic`]. A run directory is complete only
+//! when [`COMPLETE_MARKER`] exists: it is written as the very last step, and
+//! only when every output was written, and holds the run id and the SHA-256
+//! of `evidence/manifest.json` (#157). A run directory without it is
+//! incomplete (the run was interrupted or an output could not be written).
 
 use std::{
     collections::BTreeMap,
@@ -29,6 +39,13 @@ use sha2::{Digest, Sha256};
 
 /// Path of the manifest, relative to the run directory.
 pub const MANIFEST_ID: &str = "evidence/manifest.json";
+
+/// File name of the completion marker in a run directory (#157).
+///
+/// Written last and only when every output succeeded; its JSON content names
+/// the run id and the SHA-256 of `evidence/manifest.json`. A run directory
+/// without it is incomplete.
+pub const COMPLETE_MARKER: &str = "COMPLETE";
 
 // ---------------------------------------------------------------------------
 // Run directory
@@ -127,9 +144,15 @@ struct Manifest<'a> {
 
 /// Writes the evidence of one run under `<run>/evidence/` and keeps the list
 /// of what was written, for the manifest (SRS-FUNC-008).
+///
+/// A write failure is an infrastructure failure, never a warning: helpers that
+/// keep writing after a failed artefact (Runner responses, discovered files)
+/// record the failure here with [`Self::record_failure`], and the outputs
+/// pass them to the report's `summary.output_errors` (#157).
 pub struct EvidenceStore {
     run: RunDir,
     entries: Vec<EvidenceEntry>,
+    failures: Vec<String>,
 }
 
 impl EvidenceStore {
@@ -142,7 +165,7 @@ impl EvidenceStore {
         let dir = run.path.join("evidence");
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("cannot create evidence dir: {}", dir.display()))?;
-        Ok(Self { run, entries: Vec::new() })
+        Ok(Self { run, entries: Vec::new(), failures: Vec::new() })
     }
 
     /// The run directory this store writes into.
@@ -150,13 +173,30 @@ impl EvidenceStore {
         &self.run
     }
 
+    /// Record an evidence write failure that happened while the run kept
+    /// going (#157). `message` names the file; the report's
+    /// `summary.output_errors` carries it and fails the gate.
+    pub fn record_failure(&mut self, message: String) {
+        self.failures.push(message);
+    }
+
+    /// Take the recorded evidence write failures, leaving the list empty.
+    pub fn take_failures(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.failures)
+    }
+
     /// Write `content` to `evidence/<folder>/<file_name>` and list it in the
     /// manifest. `file_name` is sanitised: it may come from the Runner (a job
-    /// id), so it can never leave the folder. Returns the artefact's id.
+    /// id), so it can never leave the folder. If the sanitised id is already
+    /// taken, a numeric suffix keeps it unique (#157), so the manifest never
+    /// has duplicate ids. Returns the artefact's id.
+    ///
+    /// The file is written atomically ([`crate::atomic::write`]).
     ///
     /// # Errors
     ///
-    /// Returns an error if the directory or file cannot be created/written.
+    /// Returns an error naming the file if the directory or file cannot be
+    /// created/written.
     pub fn store(
         &mut self,
         folder: &str,
@@ -164,12 +204,9 @@ impl EvidenceStore {
         content: &[u8],
         meta: EvidenceMeta,
     ) -> Result<String> {
-        let id = format!("evidence/{folder}/{}", sanitize_file_name(file_name));
+        let id = self.unique_id(folder, &sanitize_file_name(file_name));
         let path = self.run.path.join(&id);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&path, content)
+        crate::atomic::write(&path, content)
             .with_context(|| format!("cannot write evidence file: {}", path.display()))?;
         self.entries.push(EvidenceEntry {
             id: id.clone(),
@@ -204,18 +241,41 @@ impl EvidenceStore {
         &self.entries
     }
 
-    /// Write `evidence/manifest.json` and return its id ([`MANIFEST_ID`]).
+    /// Write `evidence/manifest.json` atomically and return its id
+    /// ([`MANIFEST_ID`]).
     ///
     /// # Errors
     ///
-    /// Returns an error if the manifest cannot be serialised or written.
+    /// Returns an error naming the file if the manifest cannot be serialised
+    /// or written.
     pub fn write_manifest(&self) -> Result<&'static str> {
         let path = self.run.path.join(MANIFEST_ID);
         let manifest = Manifest { run_id: &self.run.id, entries: &self.entries };
         let json = serde_json::to_vec_pretty(&manifest).context("cannot serialise manifest")?;
-        std::fs::write(&path, json)
+        crate::atomic::write(&path, &json)
             .with_context(|| format!("cannot write evidence manifest: {}", path.display()))?;
         Ok(MANIFEST_ID)
+    }
+
+    /// An id under `evidence/<folder>/` for `name` that is not used yet: the
+    /// name itself, or `<stem>-2.<ext>`, `<stem>-3.<ext>`, … after a
+    /// sanitising collision (#157).
+    fn unique_id(&self, folder: &str, name: &str) -> String {
+        let candidate = format!("evidence/{folder}/{name}");
+        if !self.entries.iter().any(|e| e.id == candidate) {
+            return candidate;
+        }
+        let (stem, extension) = match name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, format!(".{ext}")),
+            _ => (name, String::new()),
+        };
+        for n in 2u32.. {
+            let candidate = format!("evidence/{folder}/{stem}-{n}{extension}");
+            if !self.entries.iter().any(|e| e.id == candidate) {
+                return candidate;
+            }
+        }
+        unreachable!("the numeric suffix is unbounded")
     }
 }
 
@@ -300,6 +360,45 @@ mod tests {
 
         let id = ev.store("runner", "..", b"x", meta("runner_response")).unwrap();
         assert_eq!(id, "evidence/runner/_..");
+    }
+
+    /// Verifies: SRS-FUNC-008
+    #[test]
+    fn colliding_names_get_a_unique_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ev = store_in(&tmp);
+
+        let first =
+            ev.store("discovery/documents", "a b.sdoc", b"1", meta("discovery_document")).unwrap();
+        let second =
+            ev.store("discovery/documents", "a_b.sdoc", b"2", meta("discovery_document")).unwrap();
+        let third =
+            ev.store("discovery/documents", "a?b.sdoc", b"3", meta("discovery_document")).unwrap();
+
+        assert_eq!(first, "evidence/discovery/documents/a_b.sdoc");
+        assert_eq!(second, "evidence/discovery/documents/a_b-2.sdoc");
+        assert_eq!(third, "evidence/discovery/documents/a_b-3.sdoc");
+        assert_eq!(fs::read(ev.run().path.join(&second)).unwrap(), b"2");
+        let mut ids: Vec<String> = ev.manifest().iter().map(|e| e.id.clone()).collect();
+        let total = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), total, "the manifest must never carry duplicate ids");
+    }
+
+    /// Verifies: SRS-FUNC-008, SRS-OPS-001
+    #[test]
+    fn a_failed_store_names_the_file_and_records_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ev = store_in(&tmp);
+        // A directory where the folder must go makes every write fail.
+        fs::write(ev.run().path.join("evidence/runner"), b"not a directory").unwrap();
+
+        let err = ev.store("runner", "0001-get_version.json", b"{}", meta("runner_response"));
+
+        let message = format!("{:#}", err.expect_err("a write into a file path must fail"));
+        assert!(message.contains("evidence/runner"), "{message}");
+        assert!(ev.manifest().is_empty(), "nothing may be listed as stored");
     }
 
     /// Verifies: SRS-FUNC-008
