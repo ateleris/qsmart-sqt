@@ -88,10 +88,14 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   `warmup_repetitions` (contract bounds), a spec timeout whose 10 % margin (at
   least 1 s) reaches `runner.job_safety_timeout_secs`, negative or non-finite
   `precision_tolerance`, `precision_reference` without `precision_tolerance`
-  (and vice versa), an `ml.*` constraint without its reference data or
-  tolerance, empty reference lists, a blank `requirement_uid` (whitespace is
+  (and vice versa), an `ml.output_within_tolerance` constraint without
+  `precision_reference` or tolerance, empty reference lists, a blank `requirement_uid` (whitespace is
   trimmed), and infeasible percentile/mode combinations (p50/p95/p99 need 2/20/
   100 latency-mode repetitions; `throughput_fps` needs throughput mode).
+  An accuracy constraint (`ml.accuracy`, `ml.f1_score`, `ml.precision`,
+  `ml.recall`) without `reference_outputs` is not refused: the loader warns and
+  the run records the constraint as failing with an explanatory message
+  (SRS-FUNC-017).
   Unit-suffixed
   constraint values (`100ms`, `2MB`, `512 KB`) are normalised at load time
   (partial SRS-FUNC-004 — see gaps). A spec without `use_case` is expanded into

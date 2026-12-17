@@ -663,11 +663,14 @@ fn convert_spec(
     let has_precision_reference = raw.precision_reference.as_ref().is_some_and(|v| !v.is_empty());
     for constraint in &constraints {
         let name = constraint.metric_name();
+        // SRS-FUNC-017: an accuracy constraint without reference labels is
+        // not refused here; the run records it as failing with an
+        // explanatory message ("reference_outputs required").
         if constraint.needs_reference_outputs() && !has_reference_outputs {
-            errors.push(format!(
-                "spec '{uid}' has a constraint on '{name}', which needs reference_outputs \
-                 (non-empty) to be evaluated"
-            ));
+            tracing::warn!(
+                "spec '{uid}' has a constraint on '{name}' but no reference_outputs; it will be \
+                 recorded as failing (SRS-FUNC-017)"
+            );
         }
         if constraint.needs_precision_reference() {
             if !has_precision_reference {
@@ -1636,10 +1639,11 @@ constraints:
     /// Verifies: SRS-FUNC-003, SRS-FUNC-016, SRS-FUNC-017
     #[test]
     fn ml_constraints_require_their_reference_data() {
+        // An accuracy constraint without reference labels loads: the run
+        // records it as failing with an explanatory message (SRS-FUNC-017).
         let accuracy = spec_with_extra("ml.accuracy", "gte", "0.9", "");
-        let msg = format!("{:#}", parse_yaml(&accuracy).unwrap_err());
-        assert!(msg.contains("ml.accuracy"), "{msg}");
-        assert!(msg.contains("reference_outputs"), "{msg}");
+        let spec = parse_yaml(&accuracy).expect("ml.accuracy without reference_outputs loads");
+        assert!(spec.reference_outputs.is_none());
 
         let tolerance = spec_with_extra("ml.output_within_tolerance", "eq", "1", "");
         let msg = format!("{:#}", parse_yaml(&tolerance).unwrap_err());
