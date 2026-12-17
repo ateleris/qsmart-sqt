@@ -916,7 +916,7 @@ negative; `ml.*` constraints need their reference data and tolerance, and
 reference lists must not be empty; `requirement_uid` must not be blank (it is
 trimmed); and the latency percentiles need latency mode with at least 2 / 20 /
 100 measured repetitions for p50 / p95 / p99 while `time.throughput_fps` needs
-throughput mode. A spec file's metadata is checked against a 1 MiB size budget
+throughput mode. A spec file's metadata is checked against a 64 MiB size budget
 before it is read whole. `eq` and `ne` compare with a 1e-9 relative tolerance
 and a 1e-12 absolute floor near zero; the ordering operators compare exactly.
 

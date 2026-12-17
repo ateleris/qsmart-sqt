@@ -23,10 +23,10 @@ use crate::constraint::{Constraint, MetricKind, Op, metric_kind};
 use crate::metrics::Target;
 use crate::specs::{Measurement, TestSpec, UnreconcilableConstraint};
 
-/// Maximum size of one spec file: 1 MiB. The loader reads a spec only after
+/// Maximum size of one spec file: 64 MiB (room for inline reference data). The loader reads a spec only after
 /// checking the file's metadata against this budget, so an accidentally
 /// oversized file is refused before it is read whole.
-pub const MAX_SPEC_FILE_BYTES: u64 = 1_048_576;
+pub const MAX_SPEC_FILE_BYTES: u64 = 64 * 1_048_576;
 
 /// The contract's range for `repetitions` (`job-api.openapi.yaml`, 1..=10000).
 const REPETITIONS_MIN: u32 = 1;
@@ -1697,8 +1697,8 @@ constraints:
     fn oversized_spec_file_is_refused_before_reading() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("huge.sqt.yaml");
-        std::fs::write(&path, vec![b'#'; usize::try_from(MAX_SPEC_FILE_BYTES + 1).unwrap()])
-            .unwrap();
+        // A sparse file: the size is checked from metadata, never read.
+        std::fs::File::create(&path).unwrap().set_len(MAX_SPEC_FILE_BYTES + 1).unwrap();
         let err = load_specs(&[path], 300, 14_400).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("size budget"), "{msg}");

@@ -61,7 +61,7 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
 - **Spec loading** (`specs/loader.rs`): refuses unknown keys, so a misspelt
   `use_case` is an error rather than a fan-out; reads only the files in
   `test_specs.files` — no directory scan (SRS-MAINT-002). A file's metadata is
-  checked against the 1 MiB spec-file size budget before it is read whole; all
+  checked against the 64 MiB spec-file size budget before it is read whole; all
   listed files are loaded and every file's every validation error is reported
   at once. Parses `use_case`, `input`, optional
   `repetitions`/`warmup_repetitions`/`mode`/`timeout_secs` (sent with the job,
