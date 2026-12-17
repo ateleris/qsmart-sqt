@@ -89,8 +89,9 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   successful primary job, one tooling job per instrumentation a spec needs
   (valgrind, asan, gprof, coverage), and NOT_SUPPORTED for one the Runner
   refuses at submission (400 VALIDATION_ERROR); on a first SIGTERM/Ctrl-C it stops
-  submitting and awaits the jobs already running, which are evaluated; a second
-  signal stops waiting; the partial run is persisted and the exit status is 2
+  submitting and awaits the jobs already running, which are evaluated, and a job it
+  skipped (primary or tooling) is reported BLOCKED, not as an infrastructure error (#118);
+  a second signal stops waiting; the partial run is persisted and the exit status is 2
   (SRS-OPS-008). A run that stops before evaluation (incompatible contract
   version, failed discovery) still writes its report and prints the summary
   with every specification BLOCKED (SRS-OPS-003); its provenance names the

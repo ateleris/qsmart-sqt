@@ -1622,7 +1622,9 @@ The SQT Reporter is what the SRS calls the **Orchestrator**.
    - `NOT_SUPPORTED` (an instrumentation the Runner refuses) is distinct from `FAIL` and `INFRA_ERROR` in reports; it exits 1
 
 9. **Graceful Shutdown (SRS-OPS-008)**
-   - On SIGTERM: stop submitting new jobs, await in-flight polls, persist partial run result
+   - On SIGTERM: stop submitting new jobs, await in-flight polls, persist partial run result;
+     a job the signal skipped (primary or tooling) is reported BLOCKED (`RUN_ABORTED`), not as
+     an infrastructure error (#118)
    - On a second signal: cancel every job still in flight on the Runner and wait up to 30 s for
      each to be acknowledged (`cancelled`, or its final status if it finished first), so no job
      is left running there; a cancelled spec is shown as CANCELLED (outcome INFRA_ERROR with
