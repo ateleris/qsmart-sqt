@@ -116,7 +116,15 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   exits 2 like any interrupted run; per-step progress logging (a start on SRS-FUNC-012, operator guidance).
 - **Accuracy/precision** (`accuracy/`): client-side accuracy metrics and
   element-wise precision comparison against spec-declared references (SRS-FUNC-016,
-  SRS-FUNC-017), fed by the output the runner now returns.
+  SRS-FUNC-017), fed by the output the runner now returns. Classification
+  reports accuracy plus **macro-averaged** precision, recall and F1 from a
+  per-class confusion matrix over the union of true and predicted labels;
+  unparseable outputs, all-`null` probabilities and missing predictions count as
+  wrong and stay in the denominator, an unparseable reference makes the `ml.*`
+  metrics unavailable, and empty inputs yield no metric (never 1.0). Precision
+  compare recurses into nested arrays to any depth (shape mismatch is outside
+  tolerance). Regression metrics are computed in one pass without a copy and
+  become unavailable on an unparseable or missing value instead of skipping it.
 - **Baseline** (`baseline/`): parses the requirement documents the Runner
   declares (`GET /api/v1/docs`), drops requirements with `STATUS: Deleted`
   (withdrawn ones need no specification and are not in the matrix), classifies
@@ -409,6 +417,9 @@ defining one would be a contract change. `sqt-runner` tests cite SRS-RES-003.
 **Known limitations of `v0.1.0`**, recorded in the SRelD and carried into SW-1:
 - Runner responses are validated by type, required fields and enumerations, not
   against the ranges and patterns of the OpenAPI schema (IF-007).
+- Client-side `ml.*` metrics cover classification and regression only;
+  `object_detection` (mAP, IoU) and `pixel_segmentation` metrics are still
+  placeholders and leave their constraints unavailable.
 
 **Contract / behaviour:**
 - A non-zero `return_code` fails a spec only when the spec constrains

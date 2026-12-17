@@ -216,21 +216,21 @@ pub enum Constraint {
         /// Threshold as a fraction (0 to 1).
         value: f64,
     },
-    /// F1 score, computed client-side from the job output (SRS-FUNC-017). Wire name: `ml.f1_score`.
+    /// Macro-averaged F1 score over the per-class confusion matrix, computed client-side from the job output (SRS-FUNC-017). Wire name: `ml.f1_score`.
     MlF1Score {
         /// Comparison operator.
         op: Op,
         /// Threshold as a fraction (0 to 1).
         value: f64,
     },
-    /// Recall, computed client-side from the job output (SRS-FUNC-017). Wire name: `ml.recall`.
+    /// Macro-averaged recall over the per-class confusion matrix, computed client-side from the job output (SRS-FUNC-017). Wire name: `ml.recall`.
     MlRecall {
         /// Comparison operator.
         op: Op,
         /// Threshold as a fraction (0 to 1).
         value: f64,
     },
-    /// Precision, computed client-side from the job output (SRS-FUNC-017). Wire name: `ml.precision`.
+    /// Macro-averaged precision over the per-class confusion matrix, computed client-side from the job output (SRS-FUNC-017). Wire name: `ml.precision`.
     MlPrecision {
         /// Comparison operator.
         op: Op,

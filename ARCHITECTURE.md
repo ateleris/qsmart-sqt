@@ -1645,7 +1645,18 @@ output.result_consistent = false  → non-determinism detected (possible hardwar
 ```
 
 SQT Reporter computes accuracy metrics (accuracy, F1, IoU, L2, etc.) client-side by
-comparing `output.outputs` against reference labels attached to the spec. An
+comparing `output.outputs` against reference labels attached to the spec. For
+`image_classification` and `classification`, `ml.accuracy` is the fraction of
+correctly predicted samples, and `ml.precision`, `ml.recall` and `ml.f1_score`
+are **macro-averaged** over a per-class confusion matrix built over the union of
+true and predicted labels (classes with no support and no predictions are
+excluded, and a class with a zero denominator contributes 0). Precision compare
+(`ml.output_within_tolerance`) recurses into nested arrays to any depth, and a
+shape mismatch is not within tolerance. An output that cannot be parsed, an
+all-`null` probability array or a missing prediction counts as a wrong
+prediction and stays in the denominator; a reference that cannot be parsed is a
+spec/data error and leaves the `ml.*` metrics unavailable. Empty inputs produce
+no metric (absent), never `1.0`. An
 `outputs_checksum` (SHA-256 of the canonical JSON of the outputs array, RFC 8785;
 `sqt_types::canonical`) enables cross-session
 reproducibility verification without re-transferring the data.
@@ -1879,7 +1890,7 @@ The SQT Reporter is what the SRS calls the **Orchestrator**.
    - Reject vacuous passes: zero-constraint specs recorded as FAIL (SRS-REL-001)
    - Numerical output precision comparison against reference values (SRS-FUNC-016)
    - Client-side accuracy metric computation per workload type (SRS-FUNC-017):
-     - `image_classification` / `classification`: accuracy, F1, precision, recall
+     - `image_classification` / `classification`: accuracy, macro-averaged F1, precision, recall
      - `object_detection`: mAP, IoU@50, IoU@75
      - `regression`: MSE, MAE, R²
      - `time_series_forecasting`: MSE, MAE, MAPE
