@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../../schemas/sqt-spec.schema.json
 # REQ-ML-L-002 — Memory footprint stays within the deployment budget.
 # Exercises the runner's GNU-time peak-RSS measurement (memory.peak_rss_kb).
 # Same use_case+input as the other specs, so they share one measurement run.

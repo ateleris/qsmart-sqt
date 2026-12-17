@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use sqt_types::{MeasurementMode, WorkloadType};
 
@@ -38,12 +39,18 @@ const WARMUP_REPETITIONS_MAX: u32 = 10_000;
 // Raw deserialization types
 // ---------------------------------------------------------------------------
 
-/// A constraint value as written in the spec file.
-#[derive(Deserialize)]
+/// A constraint value as written in the spec file: a plain number (in the
+/// metric's canonical unit), a boolean (only for `output.result_consistent`),
+/// or a string that may carry a unit suffix (`"100ms"`, `"2MB"`, `"30fps"`).
+#[derive(Deserialize, JsonSchema)]
 #[serde(untagged)]
-enum RawValue {
+pub(crate) enum RawValue {
+    /// Threshold as a number, in the metric's canonical unit.
     Number(f64),
+    /// Threshold as a boolean; only for the boolean metric `output.result_consistent`.
     Bool(bool),
+    /// Threshold as a string, either a bare number or a number with a unit
+    /// suffix (`ms`/`s`/`min`/`h`, `B`/`KB`/`MB`/`GB`, `%`, `fps`).
     String(String),
 }
 
@@ -57,50 +64,97 @@ impl fmt::Display for RawValue {
     }
 }
 
-#[derive(Deserialize)]
-struct RawConstraint {
+/// One constraint as written in the spec file: a metric, a comparison
+/// operator and a threshold.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct RawConstraint {
+    /// Metric to constrain, by wire name from the closed metric vocabulary.
+    /// The threshold value must be suitable for the metric's kind (integer,
+    /// real or boolean).
     metric: String,
+    /// Comparison operator: `lte` (<=), `gte` (>=), `lt` (<), `gt` (>),
+    /// `eq` (==) or `ne` (!=). A boolean metric (`output.result_consistent`)
+    /// accepts only `eq` and `ne`.
     operator: String,
-    /// Can be a YAML string like `"100ms"`, a plain number like `0`, or a
-    /// boolean for boolean-like metrics.
+    /// Threshold to compare the measured value against. A plain number is in
+    /// the metric's canonical unit; a string may carry a unit suffix
+    /// (`"100ms"`, `"2 MB"`, `"30fps"`); a boolean is accepted only for
+    /// `output.result_consistent`.
     value: RawValue,
 }
 
-/// The YAML form of a specification. Unknown keys are refused, so a misspelt
-/// key (`use-case:`) is an error instead of being ignored: a missing
-/// `use_case` would otherwise silently fan the specification out.
-#[derive(Deserialize)]
+/// A declarative qualification specification (`*.sqt.yaml`): one ML-L
+/// requirement, the workload that exercises it, how the Runner measures it,
+/// and the constraints its measurements must meet. Unknown keys are refused,
+/// so a misspelt key (`use-case:`) is an error instead of being ignored: a
+/// missing `use_case` would otherwise silently fan the specification out.
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct RawTestSpec {
+pub(crate) struct RawTestSpec {
+    /// UID of the ML-L requirement verified; must not be empty.
+    #[schemars(length(min = 1), pattern(r"\S"))]
     requirement_uid: String,
-    /// Absent: run every workload type of the ML Space Profile
-    /// (SRS-FUNC-019). Present but null: an error.
+    /// Workload type of the ML Space Profile. Omit this key to expand the
+    /// specification into one job per workload type (SRS-FUNC-019); an
+    /// explicit null is refused. Specs that set `reference_outputs`,
+    /// `precision_reference` or `precision_tolerance` must declare it.
     #[serde(default, deserialize_with = "use_case_key")]
+    #[schemars(with = "Option<String>")]
     use_case: UseCaseKey,
+    /// Optional path to the workload input delivered to the binary (for the
+    /// Runner: relative to its allowed input directories).
     input: Option<PathBuf>,
-    /// Measured runs of the binary (default 1, at least 1).
+    /// Measured runs of the binary; 1 to 10000, default 1. Some metrics need
+    /// a minimum (`time.latency_p50_ms` 2, `p95` 20, `p99` 100).
     #[serde(default)]
+    #[schemars(range(min = REPETITIONS_MIN, max = REPETITIONS_MAX), extend("x-unit" = "runs"))]
     repetitions: Option<u32>,
-    /// Runs before measurement starts (default 0).
+    /// Runs before measurement starts, whose results are discarded; 0 to
+    /// 10000, default 0.
     #[serde(default)]
+    #[schemars(range(min = 0, max = WARMUP_REPETITIONS_MAX), extend("x-unit" = "runs"))]
     warmup_repetitions: Option<u32>,
-    /// `latency` (default) or `throughput`.
+    /// Measurement mode: `latency` (default) or `throughput`. Some metrics
+    /// require a mode (`time.latency_*` latency, `time.throughput_fps`
+    /// throughput).
     #[serde(default)]
+    #[schemars(with = "Option<String>")]
     mode: Option<sqt_types::MeasurementMode>,
+    /// Upper bound in seconds for the binary's runs, warm-up included; at
+    /// least 1. Defaults to `runner.job_timeout_secs`. Its value plus a 10 %
+    /// margin (at least 1 s) must stay below `runner.job_safety_timeout_secs`.
     #[serde(default)]
+    #[schemars(range(min = 1), extend("x-unit" = "s"))]
     timeout_secs: Option<u64>,
+    /// One or more constraints the measurements must meet; at least one is
+    /// required.
+    #[schemars(length(min = 1))]
     constraints: Vec<RawConstraint>,
-    /// Reference outputs for client-side ml.* accuracy evaluation (T-054).
+    /// Reference outputs for client-side `ml.*` accuracy evaluation
+    /// (`ml.accuracy`, `ml.f1_score`, `ml.recall`, `ml.precision`); must be
+    /// non-empty when given, and requires a declared `use_case`.
     #[serde(default)]
+    #[schemars(length(min = 1))]
     reference_outputs: Option<Vec<serde_json::Value>>,
-    /// Reference outputs for numerical precision comparison (SRS-FUNC-016).
+    /// Reference outputs for numerical precision comparison
+    /// (`ml.output_within_tolerance`, SRS-FUNC-016); must be non-empty when
+    /// given, requires `precision_tolerance`, and requires a declared
+    /// `use_case`.
     #[serde(default)]
+    #[schemars(length(min = 1))]
     precision_reference: Option<Vec<serde_json::Value>>,
-    /// Absolute tolerance for `ml.output_within_tolerance` (SRS-FUNC-016).
+    /// Absolute tolerance for `ml.output_within_tolerance` (SRS-FUNC-016);
+    /// a finite number of at least 0. Requires `precision_reference`, and
+    /// requires a declared `use_case`.
     #[serde(default)]
+    #[schemars(range(min = 0))]
     precision_tolerance: Option<f64>,
-    /// Instrumentations to run as tooling jobs for their evidence (#103).
+    /// Instrumentation tooling jobs to run for their evidence, in addition to
+    /// the primary uninstrumented job (#103). Allowed values: `valgrind`,
+    /// `asan`, `gprof`, `coverage` (`none` is refused: the primary job
+    /// already runs uninstrumented). Default empty.
     #[serde(default)]
+    #[schemars(with = "Vec<String>")]
     instrumentation: Vec<sqt_types::Instrumentation>,
 }
 
@@ -188,7 +242,10 @@ fn parse_operator(s: &str) -> anyhow::Result<Op> {
         "gt" => Ok(Op::Gt),
         "eq" => Ok(Op::Eq),
         "ne" => Ok(Op::Ne),
-        _ => bail!("unknown operator '{s}'; valid values: lte, gte, lt, gt, eq, ne"),
+        _ => bail!(
+            "unknown operator '{s}'; valid values: {}",
+            crate::constraint::OP_NAMES.join(", ")
+        ),
     }
 }
 

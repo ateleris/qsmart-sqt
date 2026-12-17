@@ -399,6 +399,21 @@ machine-readable JSON report, a PDF summary, the traceability matrix (`.json` +
 which of these to emit, alternate PDF engines, HTML) is not a config surface today
 — all outputs are always produced. See §9.
 
+**Self-describing schemas (SRS-FUNC-013).** Both this configuration format and
+the `*.sqt.yaml` specification format are published as JSON Schemas (draft
+2020-12) under `schemas/sqt-reporter.schema.json` and
+`schemas/sqt-spec.schema.json`. They are generated (`schemars`) from the Rust
+types the loaders deserialise (`sqt-reporter/src/config/schema.rs`,
+`sqt-reporter/src/specs/loader.rs`) and carry a description for every field,
+units (`x-unit`), loader defaults and bounds, and the allowed values of every
+enumeration: workload types, measurement modes, instrumentation, operators and
+the closed metric vocabulary (including `ml.*` and `output.result_consistent`,
+from the single metric list in `constraint/mod.rs`). `sqt schema config` and
+`sqt schema spec` print them, tests keep the committed copies equal to the
+generated output, and the example files point editors at them with
+`# yaml-language-server: $schema=...` comments. `sqt-reporter.yaml` and spec
+files remain the authoring format; the schemas are the reference.
+
 > **Diagnostic verbosity** (SRS-OPS-002) is currently driven by the `RUST_LOG`
 > environment variable (`tracing` env-filter), not a config key or CLI flag.
 

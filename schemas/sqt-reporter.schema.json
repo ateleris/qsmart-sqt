@@ -1,0 +1,192 @@
+{
+  "$defs": {
+    "ProjectConfig": {
+      "additionalProperties": false,
+      "description": "Project identity, stamped into the report (SRS-DATA-003).",
+      "properties": {
+        "name": {
+          "description": "Project name; must not be empty.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "version": {
+          "description": "Project version string; must not be empty.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "type": "object"
+    },
+    "ReportConfig": {
+      "additionalProperties": false,
+      "description": "The `report:` block: where the run outputs go.",
+      "properties": {
+        "output_dir": {
+          "description": "Directory for the per-run output directory `runs/<run_id>/`; must not\nbe empty. Relative paths resolve against the configuration file's\ndirectory.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "output_dir"
+      ],
+      "type": "object"
+    },
+    "RunnerConfig": {
+      "additionalProperties": false,
+      "description": "The `runner:` block: how to reach the Runner and how to pace the jobs.",
+      "properties": {
+        "ca_cert": {
+          "description": "PEM file with the CA certificate(s) to trust, in addition to the\npublic roots, when verifying an `https://` Runner's certificate: for a\nRunner whose certificate comes from a private CA (SRS-IF-010). Relative\nto the configuration file. Certificates are always verified. Only\nvalid together with an `https://` `runner.url`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "job_safety_timeout_secs": {
+          "default": 14400,
+          "description": "Upper bound in seconds on the Reporter's own wait for a job that has\nstarted (#115): a safety net for a Runner that stops progressing, not a\nrun bound. The Runner bounds every phase itself (the binary's runs by\n`timeout_secs`, build by `compile_timeout_secs`, each tool by its own\ntimeout) and ends an overlong job `timed_out`; when this is reached the\nReporter cancels the job on the Runner instead of walking away. Set it\ngenerously above the sum of those bounds; at least 1, default 14400\n(4 h).",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer",
+          "x-unit": "s"
+        },
+        "job_timeout_secs": {
+          "default": 300,
+          "description": "Default per-job timeout in seconds, for specifications that set none\n(SRS-PERF-004); at least 1, default 300.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer",
+          "x-unit": "s"
+        },
+        "max_concurrent_jobs": {
+          "default": 8,
+          "description": "Upper bound on jobs in flight at once (SRS-PERF-002); at least 1,\ndefault 8. The Reporter never keeps more jobs in flight than the bound\nthe Runner declares in `/version`, so a serial Runner gets one job at a\ntime even when more are configured.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer",
+          "x-unit": "jobs"
+        },
+        "poll_interval_initial_secs": {
+          "default": 1,
+          "description": "Delay in seconds before the first job-status poll, doubling each poll\n(SRS-PERF-003); at least 1, default 1.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer",
+          "x-unit": "s"
+        },
+        "poll_interval_max_secs": {
+          "default": 30,
+          "description": "Upper bound in seconds for the delay between polls; default 30. Must be\nat least `poll_interval_initial_secs`.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer",
+          "x-unit": "s"
+        },
+        "queue_timeout_secs": {
+          "default": 3600,
+          "description": "Upper bound in seconds on the time a job may wait in the Runner's\nqueue before it starts; counted apart from its execution, which the\njob's timeout bounds (#68). At least 1, default 3600.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer",
+          "x-unit": "s"
+        },
+        "request_timeout_secs": {
+          "default": 30,
+          "description": "Upper bound in seconds on one HTTP request to the Runner, body\nincluded; 1 to 600, default 30.",
+          "format": "uint64",
+          "maximum": 600,
+          "minimum": 1,
+          "type": "integer",
+          "x-unit": "s"
+        },
+        "retry_backoff_initial_secs": {
+          "default": 1,
+          "description": "Back-off in seconds before the first retry, doubling for each further\nretry; 0 to 60, default 1.",
+          "format": "uint64",
+          "maximum": 60,
+          "minimum": 0,
+          "type": "integer",
+          "x-unit": "s"
+        },
+        "retry_max": {
+          "default": 3,
+          "description": "Retries after a transient Runner error (SRS-FUNC-020); 0 to 10,\ndefault 3.",
+          "format": "uint32",
+          "maximum": 10,
+          "minimum": 0,
+          "type": "integer",
+          "x-unit": "retries"
+        },
+        "token_env": {
+          "description": "Name of the environment variable holding the bearer token (SRS-IF-006);\nomit to run unauthenticated. The variable must be set and non-empty at\nload time.",
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "Base URL of the Runner; `http://` only to a Runner on the local host,\n`https://` otherwise (SRS-IF-010). Must start with `http://` or\n`https://`.",
+          "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "TestSpecsConfig": {
+      "additionalProperties": false,
+      "description": "The test specification files to load, in order (SRS-MAINT-002).",
+      "properties": {
+        "files": {
+          "description": "One or more spec files (`*.sqt.yaml`). Relative paths resolve against\nthe configuration file's directory. Each file is loaded explicitly;\nthere is no directory scan.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "files"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The whole configuration of a qualification run (SRS-FUNC-001).\n\nUnknown keys are refused at every level: a misspelt key is a load error\nnaming the key, never silently ignored.",
+  "properties": {
+    "project": {
+      "$ref": "#/$defs/ProjectConfig",
+      "description": "Project identity, stamped into the report."
+    },
+    "report": {
+      "$ref": "#/$defs/ReportConfig",
+      "description": "Where the run outputs go."
+    },
+    "runner": {
+      "$ref": "#/$defs/RunnerConfig",
+      "description": "Runner endpoint, authentication, concurrency, timeouts and retry."
+    },
+    "test_specs": {
+      "$ref": "#/$defs/TestSpecsConfig",
+      "description": "The test specification files to load."
+    }
+  },
+  "required": [
+    "project",
+    "test_specs",
+    "runner",
+    "report"
+  ],
+  "title": "SQT Reporter configuration",
+  "type": "object"
+}

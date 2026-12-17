@@ -27,6 +27,10 @@ pub enum Op {
     Ne,
 }
 
+/// The wire names of the comparison operators, in the order the loader's
+/// error message lists them.
+pub const OP_NAMES: [&str; 6] = ["lte", "gte", "lt", "gt", "eq", "ne"];
+
 impl fmt::Display for Op {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -64,41 +68,195 @@ impl fmt::Display for MetricKind {
     }
 }
 
+/// One metric of the closed constraint vocabulary: its wire name, threshold
+/// kind, canonical unit and a description for the generated JSON Schema.
+#[derive(Debug, Clone, Copy)]
+pub struct MetricInfo {
+    /// Wire name used in a spec's `constraints[].metric` and in `JobMetrics`.
+    pub name: &'static str,
+    /// Kind of threshold the metric accepts.
+    pub kind: MetricKind,
+    /// Canonical unit of the metric (`""` when it has none).
+    pub unit: &'static str,
+    /// One-line description of what the metric measures and what it needs.
+    pub description: &'static str,
+}
+
+/// The closed metric vocabulary: every metric name a constraint may use.
+///
+/// This is the single list the JSON Schema is generated from
+/// (`sqt-reporter schema spec`). [`Constraint::from_name`] accepts every name
+/// here; a test keeps the two in step.
+pub const METRICS: &[MetricInfo] = &[
+    MetricInfo {
+        name: "return_code",
+        kind: MetricKind::Integer,
+        unit: "",
+        description: "Process exit code of the binary under test; 0 is success.",
+    },
+    MetricInfo {
+        name: "time.avg_ms",
+        kind: MetricKind::Real,
+        unit: "ms",
+        description: "Average wall-clock execution time of the binary's measured runs, without container overhead.",
+    },
+    MetricInfo {
+        name: "time.latency_p50_ms",
+        kind: MetricKind::Real,
+        unit: "ms",
+        description: "Median (50th percentile) latency in milliseconds; needs mode: latency and at least 2 repetitions.",
+    },
+    MetricInfo {
+        name: "time.latency_p95_ms",
+        kind: MetricKind::Real,
+        unit: "ms",
+        description: "95th-percentile latency in milliseconds; needs mode: latency and at least 20 repetitions.",
+    },
+    MetricInfo {
+        name: "time.latency_p99_ms",
+        kind: MetricKind::Real,
+        unit: "ms",
+        description: "99th-percentile latency in milliseconds; needs mode: latency and at least 100 repetitions.",
+    },
+    MetricInfo {
+        name: "time.throughput_fps",
+        kind: MetricKind::Real,
+        unit: "fps",
+        description: "Inferences (frames) per second; needs mode: throughput.",
+    },
+    MetricInfo {
+        name: "memory.peak_rss_kb",
+        kind: MetricKind::Real,
+        unit: "KB",
+        description: "Peak resident set size across the measured runs, in kilobytes.",
+    },
+    MetricInfo {
+        name: "memory.avg_rss_kb",
+        kind: MetricKind::Real,
+        unit: "KB",
+        description: "Average resident set size across the measured runs, in kilobytes.",
+    },
+    MetricInfo {
+        name: "memory.leaks_bytes",
+        kind: MetricKind::Real,
+        unit: "bytes",
+        description: "Bytes leaked according to Valgrind memcheck; needs instrumentation: valgrind.",
+    },
+    MetricInfo {
+        name: "memory.stack_kb",
+        kind: MetricKind::Real,
+        unit: "KB",
+        description: "Peak stack usage in kilobytes.",
+    },
+    MetricInfo {
+        name: "memory.heap_allocations",
+        kind: MetricKind::Integer,
+        unit: "",
+        description: "Number of heap allocation calls across all repetitions.",
+    },
+    MetricInfo {
+        name: "memory.asan_errors",
+        kind: MetricKind::Integer,
+        unit: "",
+        description: "Distinct errors AddressSanitizer found; needs instrumentation: asan.",
+    },
+    MetricInfo {
+        name: "cpu.avg_normalized_pct",
+        kind: MetricKind::Real,
+        unit: "%",
+        description: "Average CPU utilisation as a share of all cores, 0 to 100 (100 means every CPU was busy).",
+    },
+    MetricInfo {
+        name: "coverage.line_pct",
+        kind: MetricKind::Real,
+        unit: "%",
+        description: "Line coverage, 0 to 100; needs instrumentation: coverage and a Runner build step.",
+    },
+    MetricInfo {
+        name: "coverage.branch_pct",
+        kind: MetricKind::Real,
+        unit: "%",
+        description: "Branch coverage, 0 to 100; needs instrumentation: coverage and a Runner build step.",
+    },
+    MetricInfo {
+        name: "coverage.function_pct",
+        kind: MetricKind::Real,
+        unit: "%",
+        description: "Function coverage, 0 to 100; needs instrumentation: coverage and a Runner build step.",
+    },
+    MetricInfo {
+        name: "static.warnings",
+        kind: MetricKind::Integer,
+        unit: "",
+        description: "Static-analysis warnings reported by cppcheck.",
+    },
+    MetricInfo {
+        name: "static.critical_issues",
+        kind: MetricKind::Integer,
+        unit: "",
+        description: "Critical static-analysis issues reported by cppcheck.",
+    },
+    MetricInfo {
+        name: "static.major_issues",
+        kind: MetricKind::Integer,
+        unit: "",
+        description: "Major static-analysis issues reported by cppcheck.",
+    },
+    MetricInfo {
+        name: "binary.size_kb",
+        kind: MetricKind::Real,
+        unit: "KB",
+        description: "Size of the binary under test in kilobytes.",
+    },
+    MetricInfo {
+        name: "harness.docker_overhead_ms",
+        kind: MetricKind::Real,
+        unit: "ms",
+        description: "Container start and teardown overhead of the measured job, in milliseconds (diagnostic).",
+    },
+    MetricInfo {
+        name: "ml.accuracy",
+        kind: MetricKind::Real,
+        unit: "",
+        description: "Classification accuracy as a fraction 0 to 1, computed client-side from the job output; needs reference_outputs.",
+    },
+    MetricInfo {
+        name: "ml.f1_score",
+        kind: MetricKind::Real,
+        unit: "",
+        description: "Macro-averaged F1 score as a fraction 0 to 1, computed client-side from the job output; needs reference_outputs.",
+    },
+    MetricInfo {
+        name: "ml.recall",
+        kind: MetricKind::Real,
+        unit: "",
+        description: "Macro-averaged recall as a fraction 0 to 1, computed client-side from the job output; needs reference_outputs.",
+    },
+    MetricInfo {
+        name: "ml.precision",
+        kind: MetricKind::Real,
+        unit: "",
+        description: "Macro-averaged precision as a fraction 0 to 1, computed client-side from the job output; needs reference_outputs.",
+    },
+    MetricInfo {
+        name: "ml.output_within_tolerance",
+        kind: MetricKind::Real,
+        unit: "",
+        description: "1 when every output is within precision_tolerance of precision_reference, 0 otherwise; needs both fields.",
+    },
+    MetricInfo {
+        name: "output.result_consistent",
+        kind: MetricKind::Boolean,
+        unit: "",
+        description: "Whether every measured repetition wrote bit-identical outputs, as the Runner reports it; the threshold is true or false, and only eq and ne are accepted.",
+    },
+];
+
 /// The kind of the metric with wire name `name`, or `None` for an unknown
-/// metric. This is the single place that decides whether a metric takes an
-/// integer, real or boolean threshold: a metric added here is also added in
-/// [`Constraint::from_name`].
+/// metric. The metric list lives in [`METRICS`]; [`Constraint::from_name`]
+/// accepts the same names.
 pub fn metric_kind(name: &str) -> Option<MetricKind> {
-    Some(match name {
-        "output.result_consistent" => MetricKind::Boolean,
-        "return_code"
-        | "memory.heap_allocations"
-        | "memory.asan_errors"
-        | "static.warnings"
-        | "static.critical_issues"
-        | "static.major_issues" => MetricKind::Integer,
-        "time.avg_ms"
-        | "time.latency_p50_ms"
-        | "time.latency_p95_ms"
-        | "time.latency_p99_ms"
-        | "time.throughput_fps"
-        | "memory.peak_rss_kb"
-        | "memory.avg_rss_kb"
-        | "memory.leaks_bytes"
-        | "memory.stack_kb"
-        | "cpu.avg_normalized_pct"
-        | "coverage.line_pct"
-        | "coverage.branch_pct"
-        | "coverage.function_pct"
-        | "binary.size_kb"
-        | "harness.docker_overhead_ms"
-        | "ml.accuracy"
-        | "ml.f1_score"
-        | "ml.recall"
-        | "ml.precision"
-        | "ml.output_within_tolerance" => MetricKind::Real,
-        _ => return None,
-    })
+    METRICS.iter().find(|metric| metric.name == name).map(|metric| metric.kind)
 }
 
 /// A type-safe constraint on a specific metric.

@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../../schemas/sqt-spec.schema.json
 # REQ-ML-L-004 — Deployment artifact size is bounded.
 # Values convert to the metric's unit (KB for binary.size_kb): "50 MB" = 51200 KB.
 

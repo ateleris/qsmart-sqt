@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../schemas/sqt-reporter.schema.json
 # sqt-reporter configuration
 # Usage:
 #   sqt-reporter run      -c sqt-reporter.example.yaml

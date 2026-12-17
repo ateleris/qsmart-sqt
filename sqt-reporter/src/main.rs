@@ -6,8 +6,10 @@
 
 use anyhow::Result;
 use clap::Parser;
-use sqt_reporter::cli::{Cli, Commands};
-use sqt_reporter::{api, config, evidence, orchestrator, outputs, preflight, report, specs};
+use sqt_reporter::cli::{Cli, Commands, SchemaKind};
+use sqt_reporter::{
+    api, config, evidence, orchestrator, outputs, preflight, report, schema, specs,
+};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
@@ -21,6 +23,14 @@ async fn main() -> Result<()> {
         .init();
 
     match cli.command {
+        Commands::Schema { schema: kind } => {
+            let json = match kind {
+                SchemaKind::Config => schema::config_schema_json(),
+                SchemaKind::Spec => schema::spec_schema_json(),
+            };
+            print!("{json}");
+        }
+
         Commands::Preflight { config } => {
             let cfg = config::load_config(&config)?;
             cfg.print_summary();

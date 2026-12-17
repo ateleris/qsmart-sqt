@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use clap::{ArgAction, Parser, Subcommand};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 
 const RUN_AFTER_HELP: &str = "\
 Exit codes:
@@ -72,6 +72,24 @@ pub enum Commands {
         #[arg(short, long, env = "SQT_CONFIG")]
         config: PathBuf,
     },
+    /// Print the JSON Schema (draft 2020-12) for the Reporter configuration or
+    /// the test specification format, for editor completion and validation
+    /// (SRS-FUNC-013).
+    Schema {
+        /// Which schema to print: `config` for sqt-reporter.yaml, `spec` for
+        /// a `*.sqt.yaml` test specification.
+        #[arg(value_enum)]
+        schema: SchemaKind,
+    },
+}
+
+/// The schema `sqt schema` prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SchemaKind {
+    /// The Reporter configuration file (`sqt-reporter.yaml`).
+    Config,
+    /// A test specification file (`*.sqt.yaml`).
+    Spec,
 }
 
 impl Cli {
@@ -118,7 +136,8 @@ mod tests {
     #[test]
     fn help_lists_the_commands_and_options() {
         let help = Cli::command().render_long_help().to_string();
-        for needle in ["run", "preflight", "--verbose", "--quiet", "--help", "--version"] {
+        for needle in ["run", "preflight", "schema", "--verbose", "--quiet", "--help", "--version"]
+        {
             assert!(help.contains(needle), "`sqt --help` does not mention {needle}:\n{help}");
         }
     }
@@ -188,5 +207,27 @@ mod tests {
     #[test]
     fn verbose_and_quiet_conflict() {
         assert!(Cli::try_parse_from(["sqt", "-q", "-v", "run", "-c", "x"]).is_err());
+    }
+
+    /// Verifies: SRS-FUNC-013
+    #[test]
+    fn schema_subcommand_takes_config_or_spec() {
+        assert!(matches!(
+            parse(&["sqt", "schema", "config"]).command,
+            Commands::Schema { schema: SchemaKind::Config }
+        ));
+        assert!(matches!(
+            parse(&["sqt", "schema", "spec"]).command,
+            Commands::Schema { schema: SchemaKind::Spec }
+        ));
+        assert!(Cli::try_parse_from(["sqt", "schema", "runner"]).is_err());
+        let mut cmd = Cli::command();
+        let help = cmd.find_subcommand_mut("schema").unwrap().render_long_help().to_string();
+        for needle in ["config", "spec", "2020-12"] {
+            assert!(
+                help.contains(needle),
+                "`sqt schema --help` does not mention {needle}:\n{help}"
+            );
+        }
     }
 }
