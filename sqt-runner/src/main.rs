@@ -12,10 +12,6 @@
 
 use std::{net::IpAddr, net::SocketAddr, path::PathBuf, sync::Arc};
 
-use axum::{
-    Router,
-    routing::{get, post},
-};
 use clap::Parser;
 use tokio::sync::Semaphore;
 
@@ -33,7 +29,6 @@ use config::{
     ServerConfig, ToolConfig,
 };
 use executor::{ExecutionBackend, docker::DockerExecutor};
-use handlers::get_version;
 use sqt_types::HardwareInfo;
 
 /// How many jobs the reference Runner executes at the same time. One, so
@@ -52,13 +47,16 @@ struct Cli {
     #[arg(short, long)]
     config: PathBuf,
 
-    /// Port to listen on (overrides config)
+    /// TCP port to listen on (default: 3000); the address is `--host` and
+    /// this port — the configuration file has no address of its own
     #[arg(short, long, default_value = "3000")]
     port: u16,
 
-    /// Host to bind to (overrides config)
+    /// IP address to bind to (default: 127.0.0.1): an IPv4 address such as
+    /// 127.0.0.1, or an IPv6 address such as `::1`. A plain-HTTP bind to any
+    /// address but a loopback one is refused without a `tls:` section
     #[arg(long, default_value = "127.0.0.1")]
-    host: String,
+    host: IpAddr,
 }
 
 fn now_iso() -> String {
@@ -164,8 +162,12 @@ fn build_executor(
 ///
 /// Returns `None` when authentication is disabled (no `auth:` section), logging
 /// a prominent warning. Aborts startup if auth is configured but the named
-/// environment variable is unset or empty — a misconfiguration that would
-/// otherwise silently leave every endpoint open.
+/// environment variable is unset or holds nothing but whitespace — a
+/// misconfiguration that would otherwise silently leave every endpoint open.
+///
+/// Surrounding whitespace is trimmed off the token, so a trailing newline from
+/// the file the variable was read from does not turn every request into a
+/// `401` (#147).
 fn resolve_auth_token(auth: Option<&AuthConfig>) -> Option<String> {
     let Some(cfg) = auth else {
         tracing::warn!(
@@ -175,15 +177,31 @@ fn resolve_auth_token(auth: Option<&AuthConfig>) -> Option<String> {
         return None;
     };
 
-    let token = std::env::var(&cfg.token_env).ok().filter(|t| !t.is_empty()).unwrap_or_else(|| {
-        panic!(
-            "auth is configured (auth.token_env = {}) but that environment \
-                 variable is unset or empty — set it or remove the auth section",
-            cfg.token_env
-        )
-    });
+    let token = expected_token(cfg);
     tracing::info!("bearer authentication enabled (token from ${})", cfg.token_env);
     Some(token)
+}
+
+/// The bearer token from the environment variable `cfg.token_env`, trimmed of
+/// surrounding whitespace (#147).
+///
+/// # Panics
+///
+/// Panics when the variable is unset, or holds no token once its surrounding
+/// whitespace — a trailing newline, say — is trimmed off: a Runner that
+/// requires a token it cannot know would reject every request, so it does not
+/// start at all.
+fn expected_token(cfg: &AuthConfig) -> String {
+    let raw = std::env::var(&cfg.token_env).unwrap_or_default();
+    let token = raw.trim();
+    assert!(
+        !token.is_empty(),
+        "auth is configured (auth.token_env = {}) but that environment variable is unset or \
+         empty — set it to the bearer token (whitespace around it is ignored) or remove the \
+         auth section",
+        cfg.token_env
+    );
+    token.to_string()
 }
 
 /// Log the loaded configuration at startup. Only the *names* of the configured
@@ -258,11 +276,12 @@ async fn main() {
 
     let auth_token = resolve_auth_token(server_config.auth.as_ref());
 
-    // Load and check the certificate before anything else starts (SRS-IF-010).
-    let tls_config = server_config
-        .tls
+    // Load and check the certificate before anything else starts (SRS-IF-010):
+    // an unreadable, mismatched or expired certificate stops the Runner here.
+    let tls_config = server_config.tls.clone();
+    let certs = tls_config
         .as_ref()
-        .map(|t| tls::load_server_config(t).expect("failed to load the TLS certificate or key"));
+        .map(|t| tls::ServerCerts::load(t).expect("failed to load the TLS certificate or key"));
 
     let executor = build_executor(
         server_config.backend,
@@ -298,38 +317,53 @@ async fn main() {
     };
 
     // All routes require bearer auth (SRS-IF-006) except /health, the
-    // unauthenticated liveness probe. When no token is configured the auth
-    // layer is omitted (a warning was already logged by resolve_auth_token).
-    let mut protected = Router::new()
-        .route("/api/v1/jobs", post(handlers::create_job))
-        .route("/api/v1/jobs/{job_id}", get(handlers::get_job))
-        .route("/api/v1/jobs/{job_id}/cancel", post(handlers::cancel_job))
-        .route("/api/v1/docs", get(handlers::get_docs))
-        .route("/api/v1/version", get(get_version));
-    if let Some(token) = auth_token {
-        protected = protected.route_layer(axum::middleware::from_fn_with_state(
-            Arc::new(token),
-            auth::require_bearer,
-        ));
-    }
+    // unauthenticated liveness probe. `handlers::router` builds that router,
+    // so the tests exercise the routes the server actually serves (#147).
+    let app = handlers::router(state, auth_token);
 
-    let app = Router::new()
-        .route("/api/v1/health", get(handlers::get_health))
-        .merge(protected)
-        .with_state(state);
-
-    let addr: SocketAddr = format!("{}:{}", cli.host, cli.port).parse().expect("invalid host:port");
+    // Parsed, not formatted and re-parsed: an IPv6 address such as `::1`
+    // needs the brackets `SocketAddr` adds (#147).
+    let addr = SocketAddr::new(cli.host, cli.port);
 
     // Plain HTTP may only reach a loopback bind (SRS-IF-010).
-    refuse_plain_http_exposure(addr, tls_config.is_some());
+    refuse_plain_http_exposure(addr, certs.is_some());
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    if let Some(tls_config) = tls_config {
-        tracing::info!("sqt-runner listening on https://{addr}");
-        tls::serve(listener, app, tls_config).await;
+    if let (Some(certs), Some(tls_config)) = (certs, tls_config) {
+        tracing::info!("sqt-runner listening on https://{addr} (SIGHUP reloads the certificate)");
+        tokio::spawn(watch_certificate_reload(tls_config, certs.clone()));
+        tls::serve(listener, app, certs).await;
     } else {
         tracing::info!("sqt-runner listening on http://{addr}");
         tls::serve_plain(listener, app).await;
+    }
+}
+
+/// Reload the TLS certificate and key whenever the process receives `SIGHUP`,
+/// so a renewed certificate takes effect without a restart (#147). A reload
+/// that fails — a half-written file, an expired certificate — is logged and
+/// leaves the certificate in use in place; the Runner keeps serving.
+async fn watch_certificate_reload(tls: config::TlsConfig, certs: tls::ServerCerts) {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut hangup = match signal(SignalKind::hangup()) {
+        Ok(hangup) => hangup,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "cannot listen for SIGHUP: the certificate is only reloaded by a restart"
+            );
+            return;
+        }
+    };
+    while hangup.recv().await.is_some() {
+        match certs.reload(&tls) {
+            Ok(()) => tracing::info!("SIGHUP: TLS certificate and key reloaded"),
+            Err(e) => tracing::error!(
+                error = %format!("{e:#}"),
+                "SIGHUP: TLS reload failed; the certificate in use stays in use"
+            ),
+        }
     }
 }
 
@@ -337,7 +371,9 @@ async fn main() {
 mod tests {
     use std::net::SocketAddr;
 
-    use super::plain_http_bind_error;
+    use clap::Parser as _;
+
+    use super::{AuthConfig, Cli, expected_token, plain_http_bind_error};
 
     /// Verifies: SRS-IF-010
     #[test]
@@ -349,6 +385,79 @@ mod tests {
         for addr in ["127.0.0.1:3000", "127.5.6.7:3000", "[::1]:3000", "[::ffff:127.0.0.1]:3000"] {
             let addr: SocketAddr = addr.parse().unwrap();
             assert!(plain_http_bind_error(addr).is_none(), "{addr} must be allowed");
+        }
+    }
+
+    /// `--host` takes an IP address, IPv6 included: the bind address is built
+    /// from it and `--port`, not formatted and re-parsed (#147).
+    /// Verifies: SRS-INST-001
+    #[test]
+    fn cli_parses_an_ipv6_host_and_builds_the_bind_address() {
+        let cli =
+            Cli::try_parse_from(["sqt-runner", "-c", "sqt-runner.yaml", "--host", "::1"]).unwrap();
+        assert_eq!(SocketAddr::new(cli.host, cli.port), "[::1]:3000".parse().unwrap());
+        let cli = Cli::try_parse_from([
+            "sqt-runner",
+            "-c",
+            "sqt-runner.yaml",
+            "--host",
+            "2001:db8::1",
+            "--port",
+            "8443",
+        ])
+        .unwrap();
+        assert_eq!(SocketAddr::new(cli.host, cli.port), "[2001:db8::1]:8443".parse().unwrap());
+        // The defaults: loopback IPv4, port 3000.
+        let cli = Cli::try_parse_from(["sqt-runner", "-c", "sqt-runner.yaml"]).unwrap();
+        assert_eq!(SocketAddr::new(cli.host, cli.port), "127.0.0.1:3000".parse().unwrap());
+        // Something that is not an IP address is refused by the parser.
+        assert!(
+            Cli::try_parse_from(["sqt-runner", "-c", "sqt-runner.yaml", "--host", "localhost"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["sqt-runner", "-c", "sqt-runner.yaml", "--host", "1.2.3"])
+                .is_err()
+        );
+    }
+
+    /// The `--port` and `--host` help says what they do: they are the bind
+    /// address, not overrides of a configuration field (the config has none).
+    /// Verifies: SRS-INST-001
+    #[test]
+    fn cli_help_describes_the_bind_flags_without_claiming_config_overrides() {
+        use clap::CommandFactory as _;
+        let help = Cli::command().render_long_help().to_string();
+        assert!(!help.contains("overrides config"), "{help}");
+        assert!(help.contains("TCP port") && help.contains("IP address to bind"), "{help}");
+    }
+
+    /// The bearer token is trimmed of surrounding whitespace — a trailing
+    /// newline from the file it was read from — and a variable that holds no
+    /// token at all stops the Runner from starting (#147).
+    /// Verifies: SRS-IF-006
+    #[test]
+    fn the_expected_token_is_trimmed_and_refused_when_blank() {
+        let name = "SQT_TEST_TOKEN_TRIMMED_147";
+        let cfg = AuthConfig { token_env: name.to_string() };
+
+        // SAFETY: test-only, unique variable name for this test
+        unsafe { std::env::set_var(name, "  s3cr3t-token\n") };
+        assert_eq!(expected_token(&cfg), "s3cr3t-token");
+        // SAFETY: test-only
+        unsafe { std::env::set_var(name, "\ts3cr3t-token \r\n") };
+        assert_eq!(expected_token(&cfg), "s3cr3t-token");
+
+        // Whitespace only: refused, as is an unset variable.
+        for value in [Some(""), Some("  \n\t"), None] {
+            match value {
+                // SAFETY: test-only
+                Some(v) => unsafe { std::env::set_var(name, v) },
+                // SAFETY: test-only
+                None => unsafe { std::env::remove_var(name) },
+            }
+            let panicked = std::panic::catch_unwind(|| expected_token(&cfg)).is_err();
+            assert!(panicked, "{value:?} must be refused");
         }
     }
 }
