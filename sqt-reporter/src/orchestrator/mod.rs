@@ -1808,7 +1808,7 @@ mod tests {
         assert_eq!(leak.timeout_secs, primary.timeout_secs);
     }
 
-    /// Verifies: SRS-PERF-002
+    /// Verifies: SRS-PERF-002, SRS-IF-001
     #[test]
     fn jobs_in_flight_follow_what_the_runner_declares() {
         assert_eq!(jobs_in_flight(8, None), 8, "no declaration: the configured bound");

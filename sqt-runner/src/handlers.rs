@@ -719,7 +719,7 @@ mod tests {
     };
     use base64::Engine as _;
     use http_body_util::BodyExt as _;
-    use sqt_types::{HardwareInfo, JobMetrics, MeasurementMode};
+    use sqt_types::{AsanFinding, HardwareInfo, JobMetrics, MeasurementMode, Profile};
     use tokio::sync::Semaphore;
     use tower::ServiceExt as _;
 
@@ -756,6 +756,44 @@ mod tests {
                 output: None,
                 asan_findings: None,
                 profile: None,
+            })
+        }
+    }
+
+    /// A backend whose job completes carrying both an `asan` job's findings
+    /// and a `gprof` job's profile, as the Docker backend's `collect` does.
+    struct FindingsExecutor;
+    impl LifecycleBackend for FindingsExecutor {
+        type Prepared = ();
+        type RawRun = ();
+
+        fn preflight(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn describe(&self) -> BackendDescriptor {
+            LifecycleBackend::describe(&StubExecutor)
+        }
+        fn prepare(&self, _ctx: &JobContext) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn run(&self, _ctx: &JobContext, _prepared: &()) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn collect(&self, _ctx: &JobContext, _raw: ()) -> anyhow::Result<ExecutionOutcome> {
+            Ok(ExecutionOutcome {
+                metrics: JobMetrics { memory_asan_errors: Some(1), ..JobMetrics::default() },
+                output: None,
+                asan_findings: Some(vec![AsanFinding {
+                    kind: "heap-buffer-overflow".to_string(),
+                    access: Some("READ of size 4".to_string()),
+                    location: Some("/src/main.c:10 in read_input".to_string()),
+                    summary: "SUMMARY: AddressSanitizer: heap-buffer-overflow /src/main.c:10"
+                        .to_string(),
+                }]),
+                profile: Some(Profile {
+                    format: "gprof-flat".to_string(),
+                    content: "  flat profile: total 1.0\n".to_string(),
+                }),
             })
         }
     }
@@ -1256,6 +1294,40 @@ mod tests {
         // said "latency" before).
         assert_eq!(json["mode"], "throughput");
         assert_eq!(json["repetitions"], 5);
+    }
+
+    /// Verifies: SRS-IF-001, SRS-INST-001
+    #[tokio::test]
+    async fn get_job_surfaces_asan_findings_and_profile() {
+        // #130: an `asan` job's findings and a `gprof` job's profile must
+        // survive from what the backend collected into the `GET /jobs/{id}`
+        // response, next to the metrics, not be dropped on the way.
+        let mut state = queue_state(std::path::PathBuf::from("/tmp"), true, 1000, 1);
+        state.executor = Arc::new(FindingsExecutor);
+        let app = jobs_app(state.clone());
+        let id = submit(&app).await["job_id"].as_str().unwrap().to_string();
+        until_all_finished(&state).await;
+
+        let (status, json) = status_of(&app, &id).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["status"], "complete");
+        assert_eq!(json["metrics"]["memory.asan_errors"], 1);
+        assert_eq!(json["asan_findings"][0]["type"], "heap-buffer-overflow");
+        assert_eq!(json["asan_findings"][0]["access"], "READ of size 4");
+        assert_eq!(json["asan_findings"][0]["location"], "/src/main.c:10 in read_input");
+        assert!(
+            json["asan_findings"][0]["summary"]
+                .as_str()
+                .unwrap()
+                .starts_with("SUMMARY: AddressSanitizer:")
+        );
+        assert_eq!(json["profile"]["format"], "gprof-flat");
+        assert_eq!(json["profile"]["content"], "  flat profile: total 1.0\n");
+
+        // The whole reply is still a conformant `JobStatusResponse`.
+        let response: JobStatusResponse = serde_json::from_value(json).unwrap();
+        assert_eq!(response.asan_findings.unwrap()[0].kind, "heap-buffer-overflow");
+        assert_eq!(response.profile.unwrap().format, "gprof-flat");
     }
 
     /// Verifies: SRS-INST-001

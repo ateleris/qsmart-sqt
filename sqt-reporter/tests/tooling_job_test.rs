@@ -409,7 +409,7 @@ async fn a_refusal_keeps_the_runners_code_message_and_details() {
     assert_eq!(asan.evidence["error_details"], r#"{"instrumentation":"asan"}"#);
 }
 
-/// Verifies: SRS-OPS-006, SRS-FUNC-007
+/// Verifies: SRS-REL-002, SRS-OPS-001, SRS-FUNC-007
 #[tokio::test]
 async fn an_instrumentation_the_runner_refuses_is_not_supported() {
     let submitted = Submitted::default();
