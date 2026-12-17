@@ -70,6 +70,16 @@ pub struct RunnerConfig {
     /// job's timeout bounds (#68). At least 1, default 3600.
     #[serde(default = "default_queue_timeout_secs")]
     pub queue_timeout_secs: u64,
+    /// Upper bound in seconds on the Reporter's own wait for a job that has
+    /// started (#115): a safety net for a Runner that stops progressing, not a
+    /// run bound. The Runner bounds every phase itself (the binary's runs by
+    /// `timeout_secs`, build by `compile_timeout_secs`, each tool by its own
+    /// timeout) and ends an overlong job `timed_out`; when this is reached the
+    /// Reporter cancels the job on the Runner instead of walking away. Set it
+    /// generously above the sum of those bounds; at least 1, default 14400
+    /// (4 h).
+    #[serde(default = "default_job_safety_timeout_secs")]
+    pub job_safety_timeout_secs: u64,
     /// PEM file with the CA certificate(s) to trust, in addition to the
     /// public roots, when verifying an `https://` Runner's certificate: for a
     /// Runner whose certificate comes from a private CA (SRS-IF-010). Relative
@@ -101,6 +111,9 @@ fn default_request_timeout_secs() -> u64 {
 }
 fn default_queue_timeout_secs() -> u64 {
     3600
+}
+fn default_job_safety_timeout_secs() -> u64 {
+    14_400
 }
 
 /// Upper bound on `runner.retry_max`: bounded retry (SRS-FUNC-020).
@@ -139,6 +152,9 @@ impl RunnerConfig {
         }
         if self.queue_timeout_secs == 0 {
             bail!("runner.queue_timeout_secs must be at least 1");
+        }
+        if self.job_safety_timeout_secs == 0 {
+            bail!("runner.job_safety_timeout_secs must be at least 1");
         }
         if self.poll_interval_max_secs < self.poll_interval_initial_secs {
             bail!(
@@ -252,6 +268,7 @@ impl SqtConfig {
             self.runner.max_concurrent_jobs,
             self.runner.job_timeout_secs
         );
+        tracing::info!("Job safety timeout: {}s", self.runner.job_safety_timeout_secs);
         tracing::info!("Report output dir: {}", self.report.output_dir.display());
     }
 }
@@ -539,6 +556,7 @@ report:
         assert_eq!(cfg.runner.retry_backoff_initial_secs, 1);
         assert_eq!(cfg.runner.poll_interval_initial_secs, 1);
         assert_eq!(cfg.runner.poll_interval_max_secs, 30);
+        assert_eq!(cfg.runner.job_safety_timeout_secs, 14_400);
     }
 
     /// Verifies: SRS-FUNC-001, SRS-PERF-002, SRS-PERF-003
@@ -571,6 +589,7 @@ report:
         assert_eq!(cfg.runner.retry_backoff_initial_secs, 2);
         assert_eq!(cfg.runner.poll_interval_initial_secs, 3);
         assert_eq!(cfg.runner.poll_interval_max_secs, 60);
+        assert_eq!(cfg.runner.job_safety_timeout_secs, 14_400);
     }
 
     /// Verifies: SRS-IF-006, SRS-FUNC-002
@@ -659,6 +678,7 @@ report:
         let cases = [
             ("  max_concurrent_jobs: 0", "runner.max_concurrent_jobs"),
             ("  job_timeout_secs: 0", "runner.job_timeout_secs"),
+            ("  job_safety_timeout_secs: 0", "runner.job_safety_timeout_secs"),
             ("  poll_interval_initial_secs: 0", "runner.poll_interval_initial_secs"),
             (
                 "  poll_interval_initial_secs: 10\n  poll_interval_max_secs: 5",

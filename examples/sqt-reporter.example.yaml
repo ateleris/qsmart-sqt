@@ -28,6 +28,8 @@ runner:
   # poll_interval_max_secs: 30      # >= poll_interval_initial_secs
   # request_timeout_secs: 30        # 1..=600, one HTTP request incl. its body
   # queue_timeout_secs: 3600       # >= 1, a job's wait in the Runner's queue
+  # job_safety_timeout_secs: 14400 # >= 1, safety bound for a running job (#115); the Runner
+                                   # bounds every phase itself, so this only catches a stall
 
 report:
   output_dir: ./reports             # relative paths resolved against this file
