@@ -61,6 +61,16 @@ impl RunnerProcess {
         self.0.id()
     }
 
+    /// Send SIGTERM to the Runner. Uses `kill(2)` directly: the CI image has
+    /// no `kill` binary.
+    fn terminate(&self) {
+        let pid = libc::pid_t::try_from(self.pid()).expect("pid fits in pid_t");
+        // SAFETY: kill(2) only signals the given process; the pid is our own
+        // child, which is not yet reaped.
+        let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+        assert_eq!(rc, 0, "send SIGTERM: {}", std::io::Error::last_os_error());
+    }
+
     /// Wait up to `within` for the Runner process to exit, returning its exit
     /// status if it did.
     fn wait_exit(&mut self, within: Duration) -> Option<std::process::ExitStatus> {
@@ -646,11 +656,7 @@ async fn graceful_shutdown_cancels_running_and_queued_jobs() {
     );
     let queued = client.submit_job(&request).await.expect("queued job accepted");
 
-    let killed = Command::new("kill")
-        .args(["-TERM", &runner.pid().to_string()])
-        .status()
-        .expect("send SIGTERM");
-    assert!(killed.success(), "cannot send SIGTERM");
+    runner.terminate();
     let status = runner.wait_exit(Duration::from_secs(35)).expect("the Runner exits after SIGTERM");
     assert!(status.success(), "a graceful shutdown exits 0: {status:?}");
 
