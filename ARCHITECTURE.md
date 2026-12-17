@@ -382,8 +382,10 @@ runner:
                                      # Runner declares in /version either
   job_timeout_secs: 300              # project-default per-job timeout; overridable per spec (SRS-PERF-004)
   retry_max: 3                       # transient-error retry ceiling (SRS-FUNC-020)
-  retry_backoff_initial_secs: 1      # initial retry backoff (SRS-FUNC-020)
-  request_timeout_secs: 30           # bound on one HTTP request, body included
+  retry_backoff_initial_secs: 1      # initial retry backoff, doubling, capped at 60 s (SRS-FUNC-020)
+  request_timeout_secs: 30           # idle timeout per request: wait for headers and between
+                                     # body chunks (#156); not a bound on the whole body
+  max_response_bytes: 268435456      # cap on any response body read (#156); 256 MiB
   queue_timeout_secs: 3600           # bound on a job's wait in the Runner's queue
   job_safety_timeout_secs: 14400      # safety bound for a running job (#115); the Runner's own bounds end a job first
   poll_interval_initial_secs: 1      # first polling interval (SRS-PERF-003)
@@ -1203,10 +1205,18 @@ causes the affected job to be recorded as infrastructure-failed.
 
 **Transient error retry (SRS-FUNC-020):** transient failures are retried up to
 `runner.retry_max` more times, with back-off doubling from
-`runner.retry_backoff_initial_secs`. After the last retry the affected job is
-recorded as infrastructure-failed. Each request, body included, is bounded by
-`runner.request_timeout_secs` (connection set-up by 10 s). What counts as
-transient depends on whether the request may be sent twice:
+`runner.retry_backoff_initial_secs` and capped at 60 s per retry (#156). After
+the last retry the affected job is recorded as infrastructure-failed.
+Connection set-up is bounded by 10 s, and `runner.request_timeout_secs` is an
+idle timeout: the longest the client waits for the response headers and
+between body chunks, so a large but steadily streaming response does not fail
+(#156). An overall deadline derived from the configuration bounds a body that
+trickles forever: `runner.request_timeout_secs` plus the time
+`runner.max_response_bytes` may take at a conservative 64 KiB/s, and at least
+twice the idle timeout. Any response body over `runner.max_response_bytes`
+(default 256 MiB) fails the request with a non-retryable infrastructure error
+naming the limit instead of being buffered further; it is not parsed (#156).
+What counts as transient depends on whether the request may be sent twice:
 
 | Failure | `GET` (version, docs, job status) | `POST /jobs` |
 |---|---|---|
@@ -2470,7 +2480,9 @@ per-format on/off switch. `-o <path>` additionally copies `report.json` elsewher
     qdp.zip                              the whole run directory
     evidence/
         manifest.json                    every artefact: id, kind, SHA-256, size, job/spec
-        runner/NNNN-<operation>[-<job_id>].json   raw Runner responses, in arrival order
+        runner/NNNN-<operation>[-<job_id>].{json,txt}   Runner responses kept as evidence:
+                                         submit and cancel responses, non-2xx/error responses,
+                                         and each job's final status, in arrival order (#156)
         outcomes/NNN-<requirement_uid>[-<workload>].json   constraint outcomes per spec;
                                          the workload type is named for a fanned-out spec
 ```
@@ -2478,12 +2490,15 @@ per-format on/off switch. `-o <path>` additionally copies `report.json` elsewher
 An evidence artefact's stable identifier is its path relative to the run
 directory. The report names the manifest (`evidence_manifest`) and, per spec,
 the ids of its evidence (`evidence_ids`): the Runner's final response for the
-job and the persisted outcomes. Responses are stored byte for byte as received,
-except that any occurrence of the bearer token is replaced by `[REDACTED]`
-(SRS-OPS-005); `runner.url` is stored without a user name or password. Request
-headers are never recorded. The manifest SHA-256 and size are computed over the
-stored (redacted) bytes. When a run stops early, the responses received so far
-and the manifest are still written.
+job and the persisted outcomes. Intermediate `queued`/`running` poll responses
+are not persisted, so evidence volume does not grow with the number of polls
+(#156); the file extension is `.json` when the response declared a JSON
+Content-Type and `.txt` otherwise. Responses are stored byte for byte as
+received, except that any occurrence of the bearer token is replaced by
+`[REDACTED]` (SRS-OPS-005); `runner.url` is stored without a user name or
+password. Request headers are never recorded. The manifest SHA-256 and size are
+computed over the stored (redacted) bytes. When a run stops early, the
+responses received so far and the manifest are still written.
 
 #### JSON Report (Machine-Readable) — the primary artefact
 - **Target audience**: CI/CD, automation, downstream tooling

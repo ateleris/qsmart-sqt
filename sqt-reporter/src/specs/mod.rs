@@ -6,7 +6,7 @@
 
 pub mod loader;
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::constraint::{Constraint, ConstraintOutcome};
 use crate::metrics::Target;
@@ -35,9 +35,12 @@ pub struct TestSpec {
     /// is reported as a failing outcome (SRS-FUNC-004).
     pub unreconcilable: Vec<UnreconcilableConstraint>,
     /// Reference outputs for client-side ml.* accuracy evaluation (T-054).
-    pub reference_outputs: Option<Vec<serde_json::Value>>,
-    /// Reference outputs for numerical precision comparison (SRS-FUNC-016).
-    pub precision_reference: Option<Vec<serde_json::Value>>,
+    /// Shared via `Arc` so cloning a specification for a result does not
+    /// duplicate potentially large reference data (#156).
+    pub reference_outputs: Option<Arc<Vec<serde_json::Value>>>,
+    /// Reference outputs for numerical precision comparison (SRS-FUNC-016),
+    /// shared via `Arc` like `reference_outputs` (#156).
+    pub precision_reference: Option<Arc<Vec<serde_json::Value>>>,
     /// Absolute tolerance for `ml.output_within_tolerance` (SRS-FUNC-016).
     pub precision_tolerance: Option<f64>,
     /// Instrumentations to run in a tooling job of their own even without a

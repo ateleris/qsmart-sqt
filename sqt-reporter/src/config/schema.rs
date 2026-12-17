@@ -95,11 +95,20 @@ pub struct RunnerConfig {
     #[serde(default = "default_poll_interval_max_secs")]
     #[schemars(range(min = 1, max = POLL_INTERVAL_LIMIT_SECS), extend("x-unit" = "s"))]
     pub poll_interval_max_secs: u64,
-    /// Upper bound in seconds on one HTTP request to the Runner, body
-    /// included; 1 to 600, default 30.
+    /// Idle timeout in seconds for one HTTP request to the Runner: the
+    /// longest the client waits for the response headers and between body
+    /// chunks (#156). Not a bound on the whole body, so a large but steadily
+    /// streaming response succeeds. `1..=600`, default 30.
     #[serde(default = "default_request_timeout_secs")]
     #[schemars(range(min = 1, max = REQUEST_TIMEOUT_LIMIT_SECS), extend("x-unit" = "s"))]
     pub request_timeout_secs: u64,
+    /// Upper bound in bytes on any Runner response body the Reporter reads
+    /// (#156). A larger body fails the request with an infrastructure error
+    /// naming the limit instead of being buffered without bound.
+    /// `1..=4294967296`, default 268435456 (256 MiB).
+    #[serde(default = "default_max_response_bytes")]
+    #[schemars(range(min = 1, max = MAX_RESPONSE_BYTES_LIMIT), extend("x-unit" = "bytes"))]
+    pub max_response_bytes: u64,
     /// Upper bound in seconds on the time a job may wait in the Runner's
     /// queue before it starts; counted apart from its execution, which the
     /// job's timeout bounds (#68). `1..=31_536_000`, default 3600.
@@ -147,6 +156,9 @@ fn default_poll_interval_max_secs() -> u64 {
 fn default_request_timeout_secs() -> u64 {
     30
 }
+fn default_max_response_bytes() -> u64 {
+    256 * 1024 * 1024
+}
 fn default_queue_timeout_secs() -> u64 {
     3600
 }
@@ -160,6 +172,8 @@ const RETRY_MAX_LIMIT: u32 = 10;
 const RETRY_BACKOFF_INITIAL_LIMIT_SECS: u64 = 60;
 /// Upper bound on `runner.request_timeout_secs`.
 const REQUEST_TIMEOUT_LIMIT_SECS: u64 = 600;
+/// Upper bound on `runner.max_response_bytes`: four GiB.
+const MAX_RESPONSE_BYTES_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 /// Upper bound on the poll interval settings (`poll_interval_initial_secs`,
 /// `poll_interval_max_secs`): one hour between polls.
 const POLL_INTERVAL_LIMIT_SECS: u64 = 3600;
@@ -231,6 +245,12 @@ impl RunnerConfig {
             bail!(
                 "runner.request_timeout_secs must be between 1 and {REQUEST_TIMEOUT_LIMIT_SECS}, got {}",
                 self.request_timeout_secs
+            );
+        }
+        if !(1..=MAX_RESPONSE_BYTES_LIMIT).contains(&self.max_response_bytes) {
+            bail!(
+                "runner.max_response_bytes must be between 1 and {MAX_RESPONSE_BYTES_LIMIT}, got {}",
+                self.max_response_bytes
             );
         }
         if self.retry_max > RETRY_MAX_LIMIT {
@@ -642,6 +662,7 @@ report:
         assert_eq!(cfg.runner.poll_interval_initial_secs, 1);
         assert_eq!(cfg.runner.poll_interval_max_secs, 30);
         assert_eq!(cfg.runner.job_safety_timeout_secs, 14_400);
+        assert_eq!(cfg.runner.max_response_bytes, 256 * 1024 * 1024);
     }
 
     /// Verifies: SRS-FUNC-001, SRS-PERF-002, SRS-PERF-003
@@ -663,6 +684,7 @@ runner:
   retry_backoff_initial_secs: 2
   poll_interval_initial_secs: 3
   poll_interval_max_secs: 60
+  max_response_bytes: 1048576
 report:
   output_dir: "./reports"
 "#,
@@ -675,6 +697,7 @@ report:
         assert_eq!(cfg.runner.poll_interval_initial_secs, 3);
         assert_eq!(cfg.runner.poll_interval_max_secs, 60);
         assert_eq!(cfg.runner.job_safety_timeout_secs, 14_400);
+        assert_eq!(cfg.runner.max_response_bytes, 1_048_576);
     }
 
     /// Verifies: SRS-IF-006, SRS-FUNC-002
@@ -781,6 +804,8 @@ report:
             ("  retry_max: 11", "runner.retry_max"),
             ("  request_timeout_secs: 0", "runner.request_timeout_secs"),
             ("  request_timeout_secs: 601", "runner.request_timeout_secs"),
+            ("  max_response_bytes: 0", "runner.max_response_bytes"),
+            ("  max_response_bytes: 4294967297", "runner.max_response_bytes"),
             ("  retry_backoff_initial_secs: 61", "runner.retry_backoff_initial_secs"),
             ("  token_env: \"\"", "runner.token_env"),
         ];

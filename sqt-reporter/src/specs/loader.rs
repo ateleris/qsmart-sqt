@@ -13,6 +13,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -727,8 +728,8 @@ fn convert_spec(
         measurement,
         constraints,
         unreconcilable,
-        reference_outputs: raw.reference_outputs,
-        precision_reference: raw.precision_reference,
+        reference_outputs: raw.reference_outputs.map(Arc::new),
+        precision_reference: raw.precision_reference.map(Arc::new),
         precision_tolerance: raw.precision_tolerance,
         instrumentation,
     };

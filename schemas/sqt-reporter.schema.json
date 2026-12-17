@@ -73,6 +73,15 @@
           "type": "integer",
           "x-unit": "jobs"
         },
+        "max_response_bytes": {
+          "default": 268435456,
+          "description": "Upper bound in bytes on any Runner response body the Reporter reads\n(#156). A larger body fails the request with an infrastructure error\nnaming the limit instead of being buffered without bound.\n`1..=4294967296`, default 268435456 (256 MiB).",
+          "format": "uint64",
+          "maximum": 4294967296,
+          "minimum": 1,
+          "type": "integer",
+          "x-unit": "bytes"
+        },
         "poll_interval_initial_secs": {
           "default": 1,
           "description": "Delay in seconds before the first job-status poll, doubling each poll\n(SRS-PERF-003); 1..=3600, default 1.",
@@ -102,7 +111,7 @@
         },
         "request_timeout_secs": {
           "default": 30,
-          "description": "Upper bound in seconds on one HTTP request to the Runner, body\nincluded; 1 to 600, default 30.",
+          "description": "Idle timeout in seconds for one HTTP request to the Runner: the\nlongest the client waits for the response headers and between body\nchunks (#156). Not a bound on the whole body, so a large but steadily\nstreaming response succeeds. `1..=600`, default 30.",
           "format": "uint64",
           "maximum": 600,
           "minimum": 1,

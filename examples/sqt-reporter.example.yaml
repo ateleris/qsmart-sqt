@@ -28,7 +28,9 @@ runner:
   # retry_backoff_initial_secs: 1   # 0..=60, doubles per retry
   # poll_interval_initial_secs: 1   # 1..=3600, doubles per poll
   # poll_interval_max_secs: 30      # >= poll_interval_initial_secs, at most 3600
-  # request_timeout_secs: 30        # 1..=600, one HTTP request incl. its body
+  # request_timeout_secs: 30        # 1..=600, idle timeout per request: wait for headers and
+                                   # between body chunks (not a whole-body timeout)
+  # max_response_bytes: 268435456   # 1..=4294967296, cap on any response body read (256 MiB)
   # queue_timeout_secs: 3600       # 1..=31536000, a job's wait in the Runner's queue
   # job_safety_timeout_secs: 14400 # 1..=31536000, safety bound for a running job (#115); the Runner
                                    # bounds every phase itself, so this only catches a stall.
