@@ -753,6 +753,7 @@ pub fn blocked_run(
                 outcome: crate::specs::OutcomeKind::InfraError,
                 passed: false,
                 evidence: Vec::new(),
+                result_consistent: None,
             }
         })
         .collect();
@@ -1203,8 +1204,8 @@ async fn session(
 
             // Capture result_consistent from the job output (SRS-REL-004).
             // Records true/false when the output block is present, or "null" when absent.
-            let result_consistent_str = match response.output.as_ref().map(|o| o.result_consistent)
-            {
+            let result_consistent = response.output.as_ref().map(|o| o.result_consistent);
+            let result_consistent_str = match result_consistent {
                 Some(rc) => rc.to_string(),
                 None => "null".to_string(),
             };
@@ -1274,6 +1275,29 @@ async fn session(
                             ),
                         };
                     }
+                    // `output.result_consistent` is the Runner's own
+                    // reproducibility indicator (SRS-REL-004), in the job
+                    // response's `output` block rather than in `JobMetrics`.
+                    // The SQT never compares outputs itself; without the
+                    // indicator the constraint fails as an unavailable metric
+                    // (SRS-REL-002).
+                    if constraint.is_output_indicator() {
+                        return match result_consistent {
+                            Some(consistent) => {
+                                let measured = if consistent { 1.0 } else { 0.0 };
+                                let mut outcome = evaluate(measured, constraint);
+                                if let Some((id, _)) = job_ids.get(&key) {
+                                    outcome.evidence.insert("job_id".into(), id.clone());
+                                }
+                                outcome.evidence.insert(
+                                    "result_consistent".into(),
+                                    result_consistent_str.clone(),
+                                );
+                                outcome
+                            }
+                            None => failing_outcome(name, &unavailable("metric unavailable")),
+                        };
+                    }
                     // A metric only a tooling job reports comes from that job
                     // (#90, #103); a primary job that did not succeed started
                     // none.
@@ -1304,7 +1328,12 @@ async fn session(
                 .chain(spec.unreconcilable.iter().map(|u| failing_outcome(&u.metric, &u.reason)))
                 .chain(spec.instrumentation.iter().map(|i| requested_outcome(i, tooling_job(i))))
                 .collect();
-            SpecResult::new(spec.clone(), outcomes)
+            let mut spec_result = SpecResult::new(spec.clone(), outcomes);
+            // The indicator is recorded on the result directly, from the
+            // primary job's response (SRS-REL-004): no evidence lookup, so a
+            // tooling or unavailable-metric outcome cannot hide it.
+            spec_result.result_consistent = result_consistent;
+            spec_result
         })
         .collect();
 

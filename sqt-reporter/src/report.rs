@@ -226,11 +226,15 @@ pub struct TargetReport {
     pub input: Option<String>,
     /// Timeout of the job in seconds.
     pub timeout_secs: u64,
-    /// Whether all repetitions of the job produced bit-identical outputs.
+    /// Whether all repetitions of the job produced bit-identical outputs, as the
+    /// Runner reported it in `output.result_consistent` (SRS-REL-004).
     ///
-    /// `null` (serialized as JSON `null`) when the Runner did not include an
-    /// `output` block in the response (e.g. job failed or instrumentation not
-    /// configured for output capture).
+    /// Aggregated over every job its requirement ran (one per specification
+    /// with that UID, one per workload type when a specification declared
+    /// none): `true` when every job reported bit-identical outputs, `false`
+    /// when one reported non-identical outputs. `null` (omitted from JSON) when
+    /// a job reported no indicator — the Runner sent no `output` block, or the
+    /// response never arrived (infrastructure error, cancellation).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result_consistent: Option<bool>,
 }
@@ -269,7 +273,13 @@ impl Report {
     /// Provenance must be provided by the caller — it is assembled from the
     /// `VersionResponse` obtained at session start and the active config.
     pub fn from_run_result(result: &RunResult, provenance: RunProvenance) -> Self {
-        let results: Vec<SpecReport> = result.results.iter().map(spec_report).collect();
+        let combined_consistent = combined_result_consistent(&result.results);
+        let results: Vec<SpecReport> = result
+            .results
+            .iter()
+            .zip(combined_consistent)
+            .map(|(sr, consistent)| spec_report(sr, consistent))
+            .collect();
         let total = results.len();
         let passed = results.iter().filter(|r| r.passed).count();
         let infra_errors =
@@ -373,7 +383,7 @@ fn synthetic_outcomes(sr: &SpecResult) -> Vec<OutcomeReport> {
         .collect()
 }
 
-pub(crate) fn spec_report(sr: &SpecResult) -> SpecReport {
+pub(crate) fn spec_report(sr: &SpecResult, result_consistent: Option<bool>) -> SpecReport {
     use crate::specs::OutcomeKind as SpecOutcomeKind;
 
     let report_outcome_kind = match sr.outcome {
@@ -451,13 +461,6 @@ pub(crate) fn spec_report(sr: &SpecResult) -> SpecReport {
                 .collect()
         };
 
-    // Extract result_consistent from evidence (the orchestrator records it there).
-    let result_consistent = sr
-        .outcomes
-        .first()
-        .and_then(|o| o.evidence.get("result_consistent"))
-        .and_then(|v| v.parse::<bool>().ok());
-
     SpecReport {
         requirement_uid: sr.spec.requirement_uid.clone(),
         passed: sr.passed,
@@ -473,6 +476,40 @@ pub(crate) fn spec_report(sr: &SpecResult) -> SpecReport {
         outcomes,
         evidence_ids: sr.evidence.clone(),
     }
+}
+
+/// The `result_consistent` of every specification in `results`, in order, each
+/// combined over the specifications of its requirement (SRS-REL-004).
+///
+/// A requirement's jobs are the specifications that carry its UID: one per
+/// workload type when the spec declared none (SRS-FUNC-019), plus every
+/// further spec file for the same UID. The indicator is combined as
+/// all-`true` → `true`, any `false` → `false`, otherwise `None`.
+///
+/// Each specification's value comes from its primary job's response
+/// (`SpecResult::result_consistent`), never from an outcome's evidence: a
+/// constraint on a tooling metric or an unavailable metric must not hide it.
+pub(crate) fn combined_result_consistent(results: &[SpecResult]) -> Vec<Option<bool>> {
+    results
+        .iter()
+        .map(|sr| {
+            let of_uid = results
+                .iter()
+                .filter(|r| r.spec.requirement_uid == sr.spec.requirement_uid)
+                .map(|r| r.result_consistent);
+            combine_result_consistent(of_uid)
+        })
+        .collect()
+}
+
+/// All `true` → `true`; any `false` → `false`; otherwise (a job that reported
+/// nothing among them) → `None`.
+fn combine_result_consistent(values: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+    let values: Vec<Option<bool>> = values.collect();
+    if values.contains(&Some(false)) {
+        return Some(false);
+    }
+    (!values.is_empty() && values.iter().all(|v| *v == Some(true))).then_some(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1243,10 +1280,9 @@ mod tests {
 
     /// Verifies: SRS-REL-004
     #[test]
-    fn result_consistent_propagates_from_evidence() {
+    fn result_consistent_propagates_from_the_job_response() {
         let spec = make_spec("REQ-001", "/bin/app");
         let mut evidence = HashMap::new();
-        evidence.insert("result_consistent".to_string(), "true".to_string());
         evidence.insert("job_id".to_string(), "job-123".to_string());
         let outcome = ConstraintOutcome {
             passed: true,
@@ -1255,13 +1291,14 @@ mod tests {
             message: "0 == 0: PASS".to_string(),
             evidence,
         };
-        let sr = SpecResult::new(spec, vec![outcome]);
+        let mut sr = SpecResult::new(spec, vec![outcome]);
+        sr.result_consistent = Some(true);
         let run_result = make_run_result(vec![sr]);
         let report = Report::from_run_result(&run_result, make_provenance());
         assert_eq!(
             report.results[0].target.result_consistent,
             Some(true),
-            "result_consistent must be extracted from evidence"
+            "result_consistent must come from the job response, not from outcome evidence"
         );
         let json = serde_json::to_string(&report).expect("serialize");
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
@@ -1269,6 +1306,20 @@ mod tests {
             parsed["results"][0]["target"]["result_consistent"], true,
             "result_consistent must appear in JSON"
         );
+    }
+
+    /// Verifies: SRS-REL-004
+    #[test]
+    fn result_consistent_is_shown_as_false_in_the_report_json() {
+        let mut sr = passing_spec_result("REQ-001", "/bin/app");
+        sr.result_consistent = Some(false);
+        let report = Report::from_run_result(&make_run_result(vec![sr]), make_provenance());
+        assert_eq!(report.results[0].target.result_consistent, Some(false));
+        let json = serde_json::to_string(&report).expect("serialize");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
+        assert_eq!(parsed["results"][0]["target"]["result_consistent"], false);
+        let text = render_terminal(&report, Path::new("/out"));
+        assert!(text.contains("result_consistent: false"), "{text}");
     }
 
     /// Verifies: SRS-FUNC-008
@@ -1317,12 +1368,12 @@ mod tests {
 
     /// Verifies: SRS-REL-004
     #[test]
-    fn result_consistent_null_when_absent_from_evidence() {
+    fn result_consistent_null_when_the_runner_reported_none() {
         let run_result = make_run_result(vec![passing_spec_result("REQ-001", "/bin/app")]);
         let report = Report::from_run_result(&run_result, make_provenance());
         assert_eq!(
             report.results[0].target.result_consistent, None,
-            "result_consistent must be None when not in evidence"
+            "result_consistent must be None when the job response carried no output block"
         );
         let json = serde_json::to_string(&report).expect("serialize");
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
@@ -1332,6 +1383,76 @@ mod tests {
                 || parsed["results"][0]["target"].get("result_consistent").is_none(),
             "result_consistent must be null or absent when None"
         );
+    }
+
+    /// Verifies: SRS-REL-004
+    #[test]
+    fn result_consistent_is_combined_over_the_jobs_of_a_requirement() {
+        // All true → true (two workload fan-out jobs of one requirement).
+        let mut first = passing_spec_result("REQ-COMB", "/bin/app");
+        first.result_consistent = Some(true);
+        first.spec.fan_out = true;
+        let mut second = passing_spec_result("REQ-COMB", "/bin/app");
+        second.result_consistent = Some(true);
+        second.spec.fan_out = true;
+        let report = Report::from_run_result(
+            &make_run_result(vec![first.clone(), second.clone()]),
+            make_provenance(),
+        );
+        assert_eq!(report.results[0].target.result_consistent, Some(true));
+        assert_eq!(report.results[1].target.result_consistent, Some(true));
+
+        // Any false → false for every spec of the requirement.
+        second.result_consistent = Some(false);
+        let report =
+            Report::from_run_result(&make_run_result(vec![first, second]), make_provenance());
+        assert_eq!(report.results[0].target.result_consistent, Some(false));
+        assert_eq!(report.results[1].target.result_consistent, Some(false));
+
+        // A job that reported nothing → null, neither true nor false.
+        let mut silent = passing_spec_result("REQ-COMB", "/bin/app");
+        silent.result_consistent = Some(true);
+        let quiet = passing_spec_result("REQ-COMB", "/bin/app");
+        let report =
+            Report::from_run_result(&make_run_result(vec![silent, quiet]), make_provenance());
+        assert_eq!(report.results[0].target.result_consistent, None);
+
+        // Another requirement's jobs do not bleed into this one.
+        let mut other = passing_spec_result("REQ-OTHER", "/bin/app");
+        other.result_consistent = Some(false);
+        let mut mine = passing_spec_result("REQ-COMB", "/bin/app");
+        mine.result_consistent = Some(true);
+        let report =
+            Report::from_run_result(&make_run_result(vec![other, mine]), make_provenance());
+        assert_eq!(report.results[0].target.result_consistent, Some(false));
+        assert_eq!(report.results[1].target.result_consistent, Some(true));
+    }
+
+    /// Verifies: SRS-REL-004
+    #[test]
+    fn a_tooling_outcome_does_not_hide_result_consistent() {
+        // The first outcome of the spec is a tooling metric: it carries no
+        // `result_consistent` evidence, and must not blank the report's field.
+        let spec = TestSpec {
+            requirement_uid: "REQ-TOOL".to_string(),
+            target: make_target("/bin/app"),
+            constraints: vec![Constraint::memory_leaks(Op::Lte, 0.0)],
+            ..Default::default()
+        };
+        let mut evidence = HashMap::new();
+        evidence.insert("job_id".to_string(), "valgrind".to_string());
+        let tooling = ConstraintOutcome {
+            passed: true,
+            actual: 0.0,
+            expected: 0.0,
+            message: "0 bytes <= 0 bytes: PASS".to_string(),
+            evidence,
+        };
+        let mut sr = SpecResult::new(spec, vec![tooling]);
+        assert!(!sr.outcomes[0].evidence.contains_key("result_consistent"));
+        sr.result_consistent = Some(false);
+        let report = Report::from_run_result(&make_run_result(vec![sr]), make_provenance());
+        assert_eq!(report.results[0].target.result_consistent, Some(false));
     }
 
     /// Verifies: SRS-OPS-008
@@ -1403,6 +1524,7 @@ mod tests {
             outcome: crate::specs::OutcomeKind::InfraError,
             passed: false,
             evidence: Vec::new(),
+            result_consistent: None,
         };
         let report = Report::from_run_result(&make_run_result(vec![infra]), make_provenance());
         let text = render_terminal(&report, Path::new("/out"));

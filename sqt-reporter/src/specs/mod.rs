@@ -118,6 +118,12 @@ pub struct SpecResult {
     /// Ids of the evidence artefacts behind this result (SRS-FUNC-009): the
     /// Runner's final response for the job, then the persisted outcomes.
     pub evidence: Vec<String>,
+    /// The Runner's reproducibility indicator for this specification's primary
+    /// job: `output.result_consistent` of its job-status response (SRS-REL-004).
+    /// `None` when the response carried no `output` block, or when the job was
+    /// never answered (infrastructure error, cancellation). The SQT records the
+    /// indicator; it never compares the outputs itself.
+    pub result_consistent: Option<bool>,
 }
 
 impl SpecResult {
@@ -137,7 +143,14 @@ impl SpecResult {
                 OutcomeKind::Pass
             };
         let passed = kind == OutcomeKind::Pass;
-        Self { spec, outcomes, outcome: kind, passed, evidence: Vec::new() }
+        Self {
+            spec,
+            outcomes,
+            outcome: kind,
+            passed,
+            evidence: Vec::new(),
+            result_consistent: None,
+        }
     }
 
     /// Construct a synthetic `SpecResult` representing a Runner infrastructure
@@ -160,6 +173,7 @@ impl SpecResult {
             outcome: OutcomeKind::InfraError,
             passed: false,
             evidence: Vec::new(),
+            result_consistent: None,
         }
     }
 
@@ -184,6 +198,7 @@ impl SpecResult {
             outcome: OutcomeKind::Cancelled,
             passed: false,
             evidence: Vec::new(),
+            result_consistent: None,
         }
     }
 }

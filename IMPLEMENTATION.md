@@ -70,8 +70,9 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   #103), `constraints`, and
   `precision_reference`/`precision_tolerance` + `reference_outputs`. Load-time
   validation refuses non-finite thresholds (including unit-conversion overflow),
-  fractional thresholds on integer-count metrics, booleans for any current
-  (numeric) metric, out-of-range `timeout_secs`/`repetitions`/
+  fractional thresholds on integer-count metrics, booleans for numeric metrics,
+  a numeric threshold or an ordering operator on the boolean metric
+  `output.result_consistent` (`eq`/`ne` only), out-of-range `timeout_secs`/`repetitions`/
   `warmup_repetitions` (contract bounds), a spec timeout whose 10 % margin (at
   least 1 s) reaches `runner.job_safety_timeout_secs`, negative or non-finite
   `precision_tolerance`, `precision_reference` without `precision_tolerance`
@@ -88,7 +89,10 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   closed metric vocabulary via `Constraint::from_name`. `eq`/`ne` compare with a
   relative tolerance of 1e-9 and an absolute floor of 1e-12 near zero; the other
   operators compare exactly. Missing metric → failing outcome (SRS-REL-002);
-  zero-constraint spec → FAIL (SRS-REL-001).
+  zero-constraint spec → FAIL (SRS-REL-001). `output.result_consistent`
+  (SRS-REL-004) is the Runner's own indicator from the job response's `output`
+  block, compared as a boolean with `eq` or `ne`; the SQT never compares outputs
+  itself, and a response without an `output` block leaves it unavailable.
 - **API client** (`api/client.rs`): `submit_job`, `get_job_status`,
   `wait_for_job`, `cancel_job`, `get_version`, `get_docs`; polling cadence from the
   `poll_interval_*` config (SRS-PERF-003); bounded transient-error retry
@@ -159,6 +163,10 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   workload type, specification and requirement counts (cancelled and
   not-supported counted apart), and
   provenance (SRS-DATA-001/003); JSON + PDF (`printpdf`) + terminal outputs;
+  `target.result_consistent` is taken from the primary job response and
+  combined over the requirement's jobs (all true → true, any false → false,
+  otherwise null), so a tooling or unavailable-metric outcome cannot hide it
+  (SRS-REL-004);
   dual-audience traceability matrix; `qdp.zip` of the run directory.
 - **CLI** (`cli.rs`, `main.rs`): `sqt run` and `sqt preflight` (also
   `run --preflight`); exit codes 0/1/2, stated in `sqt run --help` (SRS-HF-001).

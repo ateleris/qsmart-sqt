@@ -49,8 +49,8 @@ pub enum MetricKind {
     Integer,
     /// A continuous value (time, size, percentage, score).
     Real,
-    /// A true/false value (`true` or `false`, never a number). No metric is
-    /// boolean today; `output.result_consistent` arrives in #153.
+    /// A true/false value (`true` or `false`, never a number). The only
+    /// boolean metric is `output.result_consistent` (SRS-REL-004).
     Boolean,
 }
 
@@ -66,11 +66,11 @@ impl fmt::Display for MetricKind {
 
 /// The kind of the metric with wire name `name`, or `None` for an unknown
 /// metric. This is the single place that decides whether a metric takes an
-/// integer, real or boolean threshold: a boolean metric such as
-/// `output.result_consistent` (#153) is added here and in
+/// integer, real or boolean threshold: a metric added here is also added in
 /// [`Constraint::from_name`].
 pub fn metric_kind(name: &str) -> Option<MetricKind> {
     Some(match name {
+        "output.result_consistent" => MetricKind::Boolean,
         "return_code"
         | "memory.heap_allocations"
         | "memory.asan_errors"
@@ -306,6 +306,22 @@ pub enum Constraint {
         /// tolerance of the reference and 0 otherwise.
         value: f64,
     },
+
+    // -- Reproducibility (SRS-REL-004) ----------------------------------------
+    /// Whether every measured repetition of the job wrote bit-identical
+    /// outputs, as the Runner reports it in `output.result_consistent`. Wire
+    /// name: `output.result_consistent`.
+    ///
+    /// The value is the Runner's own indicator; the SQT never compares
+    /// outputs itself (SRS-REL-004). It is a boolean, so only `eq` and `ne`
+    /// compare it, and it is not a `JobMetrics` key: the orchestrator reads it
+    /// from the job response's `output` block.
+    OutputResultConsistent {
+        /// Comparison operator; `eq` or `ne` only.
+        op: Op,
+        /// Expected indicator: `true` for bit-identical repetitions.
+        value: bool,
+    },
 }
 
 // -- Named constructors -------------------------------------------------------
@@ -411,6 +427,10 @@ impl Constraint {
     pub fn ml_output_within_tolerance(op: Op, value: f64) -> Self {
         Self::MlOutputWithinTolerance { op, value }
     }
+    /// A [`Constraint::OutputResultConsistent`].
+    pub fn output_result_consistent(op: Op, value: bool) -> Self {
+        Self::OutputResultConsistent { op, value }
+    }
 }
 
 // -- String-based factory -----------------------------------------------------
@@ -418,7 +438,11 @@ impl Constraint {
 impl Constraint {
     /// Create a constraint from its wire name, operator, and threshold.
     ///
-    /// Returns `None` if `name` is not a known metric.
+    /// Returns `None` if `name` is not a known metric, or if the metric is
+    /// boolean and `op` is neither `eq` nor `ne`.
+    ///
+    /// A boolean metric takes its threshold as `1.0` for `true` and `0.0` for
+    /// `false`, the form the spec loader converts the YAML boolean to.
     #[expect(
         clippy::cast_possible_truncation,
         reason = "thresholds of integer metrics (return code, counts) are whole numbers"
@@ -451,6 +475,9 @@ impl Constraint {
             "ml.recall" => Self::MlRecall { op, value },
             "ml.precision" => Self::MlPrecision { op, value },
             "ml.output_within_tolerance" => Self::MlOutputWithinTolerance { op, value },
+            "output.result_consistent" if matches!(op, Op::Eq | Op::Ne) => {
+                Self::OutputResultConsistent { op, value: value > 0.0 }
+            }
             _ => return None,
         })
     }
@@ -488,6 +515,7 @@ impl Constraint {
             Self::MlRecall { .. } => "ml.recall",
             Self::MlPrecision { .. } => "ml.precision",
             Self::MlOutputWithinTolerance { .. } => "ml.output_within_tolerance",
+            Self::OutputResultConsistent { .. } => "output.result_consistent",
         }
     }
 
@@ -509,6 +537,14 @@ impl Constraint {
     /// `precision_reference` and `precision_tolerance` (SRS-FUNC-016).
     pub fn needs_precision_reference(&self) -> bool {
         matches!(self, Self::MlOutputWithinTolerance { .. })
+    }
+
+    /// `true` for `output.result_consistent`, the Runner's reproducibility
+    /// indicator (SRS-REL-004). It is measured by the Runner but lives in the
+    /// job response's `output` block, not in `JobMetrics`, so the orchestrator
+    /// reads it from that block rather than through `JobMetrics::get`.
+    pub fn is_output_indicator(&self) -> bool {
+        matches!(self, Self::OutputResultConsistent { .. })
     }
 
     /// Returns `false` for metrics computed client-side (T-054).
@@ -577,7 +613,8 @@ impl Constraint {
             | Self::MlF1Score { op, .. }
             | Self::MlRecall { op, .. }
             | Self::MlPrecision { op, .. }
-            | Self::MlOutputWithinTolerance { op, .. } => *op,
+            | Self::MlOutputWithinTolerance { op, .. }
+            | Self::OutputResultConsistent { op, .. } => *op,
         }
     }
 
@@ -615,6 +652,13 @@ impl Constraint {
             | Self::MlRecall { value, .. }
             | Self::MlPrecision { value, .. }
             | Self::MlOutputWithinTolerance { value, .. } => *value,
+            Self::OutputResultConsistent { value, .. } => {
+                if *value {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
         }
     }
 }
@@ -803,6 +847,40 @@ mod tests {
         assert!(metric_kind("no.such.metric").is_none());
     }
 
+    /// Verifies: SRS-REL-004
+    #[test]
+    fn result_consistent_is_a_boolean_wire_metric() {
+        let c = Constraint::output_result_consistent(Op::Eq, true);
+        assert_eq!(c.metric_name(), "output.result_consistent");
+        assert_eq!(metric_kind(c.metric_name()), Some(MetricKind::Boolean));
+        assert_eq!(c.unit(), "");
+        assert_eq!(c.op(), Op::Eq);
+        assert_eq!(c.expected(), 1.0);
+        assert_eq!(Constraint::output_result_consistent(Op::Ne, false).expected(), 0.0);
+        assert!(c.is_server_side(), "the Runner measures it, not the SQT");
+        assert!(c.is_output_indicator());
+        assert!(!Constraint::return_code(Op::Eq, 0).is_output_indicator());
+    }
+
+    /// Verifies: SRS-REL-004
+    #[test]
+    fn result_consistent_accepts_eq_and_ne_only() {
+        for op in [Op::Eq, Op::Ne] {
+            let c = Constraint::from_name("output.result_consistent", op, 1.0)
+                .expect("eq and ne compare a boolean");
+            assert_eq!(c.metric_name(), "output.result_consistent");
+            assert_eq!(c.expected(), 1.0);
+            let c = Constraint::from_name("output.result_consistent", op, 0.0).unwrap();
+            assert_eq!(c.expected(), 0.0);
+        }
+        for op in [Op::Lte, Op::Gte, Op::Lt, Op::Gt] {
+            assert!(
+                Constraint::from_name("output.result_consistent", op, 1.0).is_none(),
+                "{op} does not order booleans"
+            );
+        }
+    }
+
     /// Verifies: SRS-FUNC-004
     #[test]
     fn every_known_metric_has_a_kind() {
@@ -810,6 +888,7 @@ mod tests {
         assert_eq!(metric_kind("memory.asan_errors"), Some(MetricKind::Integer));
         assert_eq!(metric_kind("time.avg_ms"), Some(MetricKind::Real));
         assert_eq!(metric_kind("ml.accuracy"), Some(MetricKind::Real));
+        assert_eq!(metric_kind("output.result_consistent"), Some(MetricKind::Boolean));
         for constraint in [
             Constraint::return_code(Op::Eq, 0),
             Constraint::execution_time(Op::Lte, 1.0),
@@ -836,6 +915,7 @@ mod tests {
             Constraint::ml_recall(Op::Gte, 0.9),
             Constraint::ml_precision(Op::Gte, 0.9),
             Constraint::ml_output_within_tolerance(Op::Eq, 1.0),
+            Constraint::output_result_consistent(Op::Eq, true),
         ] {
             assert!(
                 metric_kind(constraint.metric_name()).is_some(),

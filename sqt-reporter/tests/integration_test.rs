@@ -723,3 +723,97 @@ async fn failed_discovery_stops_the_run_before_any_submission() {
     let docs = ev_store.manifest().iter().find(|e| e.id.contains("get_docs")).unwrap();
     assert_eq!(docs.details["http_status"], "500");
 }
+
+// ---------------------------------------------------------------------------
+// Reproducibility constraint (SRS-REL-004)
+// ---------------------------------------------------------------------------
+
+/// A job-status response whose `output` block reports `result_consistent`, or
+/// no `output` block at all for `None`.
+fn job_with_output(result_consistent: Option<bool>) -> JobStatusResponse {
+    let mut job = completed_job();
+    job.output = result_consistent.map(|consistent| sqt_types::JobOutput {
+        output_type: "classification_labels".into(),
+        result_consistent: consistent,
+        outputs: None,
+        outputs_checksum: None,
+    });
+    job
+}
+
+/// A specification that declares a reproducibility constraint on the Runner's
+/// `output.result_consistent` indicator.
+const REPRODUCIBILITY_SPEC: &str = "requirement_uid: REQ-REL-004\nuse_case: regression\n\
+    constraints:\n  - metric: output.result_consistent\n    operator: eq\n    value: true\n";
+
+/// Run [`REPRODUCIBILITY_SPEC`] against a mock Runner whose job reports
+/// `result_consistent` (or no `output` block for `None`), write the run
+/// outputs, and return the report JSON.
+async fn run_reproducibility(
+    dir: &std::path::Path,
+    result_consistent: Option<bool>,
+) -> (outputs::RunOutputs, serde_json::Value) {
+    let no_docs = sqt_types::DocsResponse { documents: vec![], attachments: vec![] };
+    let url = spawn_mock_runner_job(
+        "2.1",
+        Arc::new(AtomicUsize::new(0)),
+        Some(no_docs),
+        job_with_output(result_consistent),
+    )
+    .await;
+    let spec_path = dir.join("reproducibility.spec.yaml");
+    std::fs::write(&spec_path, REPRODUCIBILITY_SPEC).unwrap();
+    let (_, written) = run_and_write(&url, &spec_path, &dir.join("out"), None).await;
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&written.report_json).unwrap()).unwrap();
+    (written, json)
+}
+
+/// Verifies: SRS-REL-004
+#[tokio::test]
+async fn reproducibility_constraint_passes_when_the_runner_reports_identical_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, json) = run_reproducibility(dir.path(), Some(true)).await;
+
+    assert_eq!(json["results"][0]["outcome_kind"], "PASS", "{json}");
+    assert_eq!(json["results"][0]["outcomes"][0]["metric"], "output.result_consistent");
+    assert_eq!(json["results"][0]["outcomes"][0]["operator"], "==");
+    assert_eq!(json["results"][0]["outcomes"][0]["passed"], true);
+    assert_eq!(json["results"][0]["target"]["result_consistent"], true);
+}
+
+/// Verifies: SRS-REL-004
+#[tokio::test]
+async fn reproducibility_constraint_fails_when_the_runner_reports_different_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (written, json) = run_reproducibility(dir.path(), Some(false)).await;
+
+    assert_eq!(json["results"][0]["outcome_kind"], "FAIL", "{json}");
+    let outcome = &json["results"][0]["outcomes"][0];
+    assert_eq!(outcome["metric"], "output.result_consistent");
+    assert_eq!(outcome["passed"], false);
+    assert!(outcome["message"].as_str().unwrap().contains("FAIL"), "{outcome}");
+    // The Runner's false indicator is shown in the report, not hidden.
+    assert_eq!(json["results"][0]["target"]["result_consistent"], false);
+    let report = std::fs::read_to_string(&written.report_json).unwrap();
+    assert!(report.contains("\"result_consistent\": false"), "{report}");
+}
+
+/// Verifies: SRS-REL-002, SRS-REL-004
+#[tokio::test]
+async fn reproducibility_constraint_fails_without_an_output_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, json) = run_reproducibility(dir.path(), None).await;
+
+    assert_eq!(json["results"][0]["outcome_kind"], "FAIL", "{json}");
+    let outcome = &json["results"][0]["outcomes"][0];
+    assert_eq!(outcome["metric"], "output.result_consistent");
+    assert_eq!(outcome["passed"], false);
+    assert!(outcome["message"].as_str().unwrap().contains("metric unavailable"), "{outcome}");
+    // No job reported an indicator, so the report states none.
+    assert!(
+        json["results"][0]["target"].get("result_consistent").is_none()
+            || json["results"][0]["target"]["result_consistent"].is_null(),
+        "{json}"
+    );
+}

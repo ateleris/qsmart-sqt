@@ -52,10 +52,13 @@ pub fn write_run_outputs(
     store: &mut EvidenceStore,
     report_copy: Option<&Path>,
 ) -> Result<(Report, RunOutputs)> {
+    // The reproducibility indicator of each specification, combined over the
+    // requirement's jobs exactly as the report has it (SRS-REL-004).
+    let consistent = report::combined_result_consistent(&result.results);
     for (i, spec_result) in result.results.iter_mut().enumerate() {
         let uid = spec_result.spec.requirement_uid.clone();
         let workload = report::workload_name(&spec_result.spec.workload_type);
-        let outcomes = report::spec_report(spec_result);
+        let outcomes = report::spec_report(spec_result, consistent[i]);
         let mut details = std::collections::BTreeMap::new();
         details.insert("workload_type".to_owned(), workload.to_owned());
         let id = store.store_json(

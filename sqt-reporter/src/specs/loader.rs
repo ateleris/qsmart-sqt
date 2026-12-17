@@ -247,8 +247,9 @@ fn canonical_unit(metric: &str) -> Option<&'static str> {
 /// Parse a YAML value (string, number or boolean) into the canonical unit of
 /// `metric`. A bare number is taken to be in the canonical unit already.
 ///
-/// A boolean threshold is accepted only for a boolean metric; every current
-/// metric is numeric, so `true`/`false` is refused for all of them.
+/// A boolean threshold is accepted only for a boolean metric
+/// (`output.result_consistent`); for a numeric metric `true`/`false` is
+/// refused, and a numeric threshold is refused for a boolean metric.
 fn parse_value(raw: &RawValue, metric: &str, kind: MetricKind) -> Result<f64, ValueError> {
     match (raw, kind) {
         (RawValue::Bool(b), MetricKind::Boolean) => Ok(if *b { 1.0 } else { 0.0 }),
@@ -537,6 +538,17 @@ fn convert_spec(
             continue;
         };
 
+        // A boolean is compared for equality only: an ordering operator on
+        // `output.result_consistent` has no meaning (SRS-REL-004).
+        if kind == MetricKind::Boolean && !matches!(op, Op::Eq | Op::Ne) {
+            errors.push(format!(
+                "constraint[{i}].operator '{}' in spec '{uid}': metric '{metric}' is a boolean, \
+                 so only eq and ne are accepted",
+                rc.operator
+            ));
+            continue;
+        }
+
         let value = match parse_value(&rc.value, metric, kind) {
             Ok(v) => v,
             Err(ValueError::Malformed(e)) => {
@@ -698,7 +710,8 @@ fn convert_spec(
 /// size budget, failed YAML deserialization, or failed a validation rule:
 /// unknown `use_case`, operator or metric, malformed or non-finite threshold,
 /// fractional threshold on an integer metric, boolean threshold on a numeric
-/// metric, out-of-range `timeout_secs`/`repetitions`/`warmup_repetitions`,
+/// metric, numeric threshold or a non-equality operator on a boolean metric,
+/// out-of-range `timeout_secs`/`repetitions`/`warmup_repetitions`,
 /// timeout at or above `runner.job_safety_timeout_secs`, negative tolerance,
 /// missing reference data for an `ml.*` constraint, empty reference list,
 /// empty `requirement_uid`, or an infeasible percentile/mode combination.
@@ -1470,6 +1483,45 @@ constraints:
             if metric == "return_code" {
                 assert!(msg.contains("boolean threshold"), "{metric}: {msg}");
             }
+        }
+    }
+
+    /// Verifies: SRS-REL-004
+    #[test]
+    fn reproducibility_constraint_takes_a_boolean_threshold() {
+        let spec = parse_yaml(&spec_with_extra("output.result_consistent", "eq", "true", ""))
+            .expect("a boolean threshold on output.result_consistent loads");
+        let c = &spec.constraints[0];
+        assert_eq!(c.metric_name(), "output.result_consistent");
+        assert_eq!(c.op(), Op::Eq);
+        assert_eq!(c.expected(), 1.0, "true is the threshold 1");
+
+        let differs = parse_yaml(&spec_with_extra("output.result_consistent", "ne", "false", ""))
+            .expect("ne false loads");
+        assert_eq!(differs.constraints[0].op(), Op::Ne);
+        assert_eq!(differs.constraints[0].expected(), 0.0, "false is the threshold 0");
+    }
+
+    /// Verifies: SRS-REL-004, SRS-FUNC-003
+    #[test]
+    fn reproducibility_constraint_refuses_a_numeric_threshold() {
+        let err = parse_yaml(&spec_with_extra("output.result_consistent", "eq", "1", ""))
+            .expect_err("a boolean metric takes true or false, never a number");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("output.result_consistent"), "{msg}");
+        assert!(msg.contains("true or false"), "{msg}");
+    }
+
+    /// Verifies: SRS-REL-004, SRS-FUNC-003
+    #[test]
+    fn reproducibility_constraint_refuses_ordering_operators() {
+        for op in ["lte", "gte", "lt", "gt"] {
+            let err = parse_yaml(&spec_with_extra("output.result_consistent", op, "true", ""))
+                .expect_err("an ordering operator on a boolean must be refused");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("output.result_consistent"), "{op}: {msg}");
+            assert!(msg.contains("boolean"), "{op}: {msg}");
+            assert!(msg.contains("only eq and ne"), "{op}: {msg}");
         }
     }
 
