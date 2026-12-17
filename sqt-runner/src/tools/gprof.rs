@@ -14,7 +14,7 @@ use std::{path::Path, time::Duration};
 use anyhow::{Context, Result, bail};
 use sqt_types::Profile;
 
-use crate::docker::{self, DockerRun};
+use crate::docker::{self, DockerRun, Mount};
 
 /// The `Profile.format` of a gprof flat profile (`gprof -b -p`).
 pub const FORMAT: &str = "gprof-flat";
@@ -33,11 +33,11 @@ pub fn collect(image: &str, binary: &str, workspace: &Path, timeout: Duration) -
     if !gmon.is_file() {
         bail!("gprof: the binary left no {} (it did not exit normally)", gmon.display());
     }
-    let mut volumes = vec![docker::identity_mount(workspace)];
+    let mut volumes = vec![Mount::read_only(workspace)];
     if let Some(dir) = Path::new(binary).parent()
         && !dir.starts_with(workspace)
     {
-        volumes.push(docker::identity_mount(dir));
+        volumes.push(Mount::read_only(dir));
     }
     let spec = DockerRun {
         image: image.to_string(),

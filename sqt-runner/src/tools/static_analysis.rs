@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
-use crate::docker::{self, DockerRun};
+use crate::docker::{self, DockerRun, Mount};
 
 /// Run static analysis (cppcheck) on the binary's source directory and
 /// count the number of warning-level issues.
@@ -39,7 +39,7 @@ pub fn collect(image: &str, binary: &str, workspace: &Path, timeout: Duration) -
                 patterns = source_patterns(),
             ),
         ],
-        volumes: vec![docker::identity_mount(binary_dir), docker::identity_mount(workspace)],
+        volumes: vec![Mount::read_only(binary_dir), Mount::read_only(workspace)],
         working_dir: Some(binary_dir.display().to_string()),
         timeout,
         env: vec![],

@@ -26,6 +26,9 @@ serde-saphyr = { workspace = true }
 serde_json = { workspace = true }
 reqwest = { workspace = true }
 base64 = "0.22"
+# The Runner's uid:gid, the user its tool containers run as when the
+# configuration names none (#145); already in the tree through `reqwest`.
+libc = "0.2"
 # Cache key of the per-binary analyses (#105); already in the tree via sqt-types.
 sha2 = { workspace = true }
 jiff = { workspace = true }

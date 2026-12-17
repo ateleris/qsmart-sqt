@@ -23,6 +23,9 @@ backend: docker                      # execution backend (default: docker)
 
 binary:
   path: /usr/bin/hostname  # relative or absolute; resolved to absolute at load time
+  # The binary, its directory and the job's input file must be readable (the
+  # binary also executable) by the user the tool containers run as — the
+  # Runner's own uid:gid unless docker.container.user says otherwise.
   # args: ["--model", "resnet50"]    # optional: fixed args always appended
   # env:                             # optional: env vars set for every run
   #   LD_LIBRARY_PATH: /opt/libs
@@ -32,6 +35,15 @@ binary:
 workspace: ./sqt-workspace           # evidence and tool output dir (default: /tmp/sqt-dev-server)
 # keep_job_workspaces: false         # keep each job's subdirectory after it finished (default: removed)
 # max_finished_jobs: 1000            # finished jobs kept for GET /api/v1/jobs/{id}, at least 1; older ones answer 404
+
+# Which host directories a job's `input` path may come from (the input is a
+# client-supplied path, bind-mounted into the tool container read-only).
+# Canonicalised; a path outside these directories — or `/` — is refused at
+# submission with 400 VALIDATION_ERROR. Default: the directory of `binary.path`
+# (of `docker.build.source` in build mode). `/` is never allowed.
+# job_input:
+#   allowed_dirs:
+#     - ./datasets
 
 # Docker-backend-specific settings (tools + optional build step).
 docker:
@@ -47,6 +59,19 @@ docker:
     #   token_env: SONAR_TOKEN       # default: SONAR_TOKEN
     # static_analysis:               # optional; enables static.warnings metric
     #   image: sqt-static:latest
+
+  # Isolation and resource limits of every tool container (all optional; the
+  # defaults are shown). Every container always runs with `--cap-drop ALL` and
+  # `--security-opt no-new-privileges`, and only the per-job workspace is
+  # mounted writable — the binary's directory and the input's directory are
+  # read-only. The limits bound the measurement environment: see METRICS.md.
+  # container:
+  #   network: none              # docker --network; default none (no network at all)
+  #   user: "1000:1000"          # docker --user; default: the Runner's own uid:gid
+  #   memory_mb: 8192            # docker --memory, MiB; raise it for a larger model
+  #   pids_limit: 1024           # docker --pids-limit (bounds a fork bomb)
+  #   cpus: 4                    # docker --cpus; default: unset (no quota — a quota
+  #                              # below the core count distorts time and cpu figures)
 
   # build:                           # optional; compile from source before each job
   #   image: gcc:14-bookworm         # compiler Docker image

@@ -67,6 +67,17 @@ pub struct BinaryConfig {
     pub input_mode: InputMode,
 }
 
+impl BinaryConfig {
+    /// The names of the configured environment variables, in a stable order,
+    /// for logging. The values are never logged: they may hold credentials
+    /// (SRS-OPS-005, #145).
+    pub fn env_keys(&self) -> Vec<&str> {
+        let mut keys: Vec<&str> = self.env.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        keys
+    }
+}
+
 /// Top-level tool configuration section.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ToolsConfig {
@@ -228,12 +239,97 @@ pub enum Backend {
     Docker,
 }
 
+/// Isolation and resource limits applied to every tool container (the
+/// `docker.container:` section, #145).
+///
+/// A hostile or runaway binary under test must not be able to reach the
+/// network, fork-bomb the host or exhaust its memory. The defaults bound it
+/// without distorting the measurements; see `sqt-runner/METRICS.md`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ContainerConfig {
+    /// Docker `--network` of every tool container. Default: `none` — the
+    /// container has no network interface at all (SRS-RES-002). Set e.g.
+    /// `bridge` only when a binary under test genuinely needs the network.
+    #[serde(default = "default_network")]
+    pub network: String,
+
+    /// Docker `--user` (`uid:gid`) the containers run as. Default: the uid
+    /// and gid of the Runner process. The binary, its input and the job
+    /// workspace must be readable (and the workspace writable) by that user.
+    #[serde(default)]
+    pub user: Option<String>,
+
+    /// Docker `--memory` limit in MiB. Default: 8192. Generous for an ML-L
+    /// workload; raise it for a larger model. A binary that exceeds it is
+    /// killed by the kernel and the job fails — the limit therefore bounds
+    /// the measurement environment as well (`METRICS.md`).
+    #[serde(default = "default_memory_mb")]
+    pub memory_mb: u64,
+
+    /// Docker `--pids-limit`. Default: 1024 — bounds a fork bomb while leaving
+    /// room for the threads of a parallel inference engine.
+    #[serde(default = "default_pids_limit")]
+    pub pids_limit: u64,
+
+    /// Docker `--cpus` quota. Default: unset — no quota, so the container may
+    /// use every CPU of the host, which is the count `cpu.avg_normalized_pct`
+    /// is normalised by. A quota below the core count would distort both the
+    /// timing and the CPU figures of the measurements.
+    #[serde(default)]
+    pub cpus: Option<f64>,
+}
+
+impl Default for ContainerConfig {
+    fn default() -> Self {
+        Self {
+            network: default_network(),
+            user: None,
+            memory_mb: default_memory_mb(),
+            pids_limit: default_pids_limit(),
+            cpus: None,
+        }
+    }
+}
+
+fn default_network() -> String {
+    "none".into()
+}
+
+fn default_memory_mb() -> u64 {
+    8192
+}
+
+fn default_pids_limit() -> u64 {
+    1024
+}
+
+/// Which host directories a client-supplied job `input` path may come from
+/// (the `job_input:` section, #145).
+///
+/// A job's `input` is untrusted: it is bind-mounted into the tool container,
+/// so it must be a file under a directory the operator allows. When no
+/// directory is configured, the directory of the configured binary is the
+/// only one allowed — the directory of `build.source` when the Runner builds
+/// the binary per job, as `binary.path` is unused then. `"/"` is never
+/// allowed.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct JobInputConfig {
+    /// Directories whose files a job may name as its `input`. Relative paths
+    /// are resolved to absolute against the working directory at load time.
+    #[serde(default)]
+    pub allowed_dirs: Vec<PathBuf>,
+}
+
 /// Settings specific to the Docker execution backend (the `docker:` section).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct DockerBackendConfig {
     /// Per-tool Docker image configuration.
     #[serde(default)]
     pub tools: ToolsConfig,
+
+    /// Isolation and resource limits of every tool container (#145).
+    #[serde(default)]
+    pub container: ContainerConfig,
 
     /// Build configuration for compiling the main program source.
     ///
@@ -283,9 +379,15 @@ pub struct ServerConfig {
     #[serde(default = "default_max_finished_jobs")]
     pub max_finished_jobs: usize,
 
-    /// Docker backend settings (tools, build step).
+    /// Docker backend settings (tools, build step, container limits).
     #[serde(default)]
     pub docker: DockerBackendConfig,
+
+    /// Which host directories a client-supplied job `input` path may come
+    /// from (#145). An empty section means only the directory of
+    /// `binary.path` (of `docker.build.source` in build mode).
+    #[serde(default)]
+    pub job_input: JobInputConfig,
 
     /// Description of the target hardware.
     ///
@@ -326,11 +428,41 @@ fn default_workspace() -> PathBuf {
 }
 
 impl ServerConfig {
+    /// The host directories a client-supplied job `input` path may lie under:
+    /// `job_input.allowed_dirs` when configured, else the directory of the
+    /// configured binary — of `build.source` in build mode, where `binary.path`
+    /// is unused. `"/"` is refused, as it would allow every file on the
+    /// Runner host (#145).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when one of the directories is `"/"`.
+    pub fn allowed_input_dirs(&self) -> Result<Vec<PathBuf>> {
+        let configured = &self.job_input.allowed_dirs;
+        let dirs: Vec<PathBuf> = if configured.is_empty() {
+            let file =
+                self.docker.build.as_ref().map_or(self.binary.path.as_str(), |b| b.source.as_str());
+            let dir = Path::new(file).parent().unwrap_or_else(|| Path::new("/"));
+            vec![dir.to_path_buf()]
+        } else {
+            configured.clone()
+        };
+        if let Some(root) = dirs.iter().find(|d| d.as_os_str() == "/" || d.as_os_str().is_empty()) {
+            anyhow::bail!(
+                "job_input.allowed_dirs must not contain \"{}\": every file on the Runner host \
+                 would be a valid job input; name the directory the inputs are kept in",
+                root.display()
+            );
+        }
+        Ok(dirs)
+    }
+
     /// Load configuration from a YAML file.
     ///
-    /// Relative paths in `binary.path`, `workspace`, and any `build.*` paths
-    /// are resolved against the current working directory. Docker requires
-    /// absolute paths for all volume mounts and working directories.
+    /// Relative paths in `binary.path`, `workspace`, `job_input.allowed_dirs`,
+    /// and any `build.*` paths are resolved against the current working
+    /// directory. Docker requires absolute paths for all volume mounts and
+    /// working directories.
     pub fn load(path: &Path) -> Result<Self> {
         let contents = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config file: {}", path.display()))?;
@@ -393,6 +525,15 @@ impl ServerConfig {
                 }
             }
         }
+
+        // Resolve the allowed job input directories to absolute, then refuse
+        // a configuration that would allow any path on the host (#145).
+        for dir in &mut config.job_input.allowed_dirs {
+            if dir.is_relative() {
+                *dir = cwd.join(&*dir);
+            }
+        }
+        config.allowed_input_dirs()?;
 
         Ok(config)
     }
@@ -828,6 +969,95 @@ docker:
         assert!(format!("{err:#}").contains("max_finished_jobs"), "{err:#}");
         let ok = load_yaml("binary:\n  path: /bin/true\nmax_finished_jobs: 1\n").unwrap();
         assert_eq!(ok.max_finished_jobs, 1);
+    }
+
+    // --- Job input allow-list and container limits (#145) -------------------
+
+    /// With no `job_input.allowed_dirs`, the directory of the configured binary
+    /// is the only place a job may take its input from.
+    /// Verifies: SRS-RES-001
+    #[test]
+    fn allowed_input_dirs_default_to_the_binaries_directory() {
+        let config = load_yaml("binary:\n  path: /opt/sqt/bin/app\n").unwrap();
+        assert_eq!(config.allowed_input_dirs().unwrap(), [PathBuf::from("/opt/sqt/bin")]);
+        let config = load_yaml(
+            "binary:\n  path: /opt/sqt/bin/app\njob_input:\n  allowed_dirs:\n    - /data/inputs\n    - inputs\n",
+        )
+        .unwrap();
+        let dirs = config.allowed_input_dirs().unwrap();
+        assert_eq!(dirs.len(), 2);
+        assert_eq!(dirs[0], PathBuf::from("/data/inputs"));
+        assert!(dirs[1].is_absolute() && dirs[1].ends_with("inputs"), "{dirs:?}");
+    }
+
+    /// `"/"` as an allowed input directory would make every file on the Runner
+    /// host a valid job input, so the configuration is refused.
+    /// Verifies: SRS-RES-001
+    #[test]
+    fn the_host_root_is_never_an_allowed_input_directory() {
+        let err = load_yaml("binary:\n  path: /bin/app\njob_input:\n  allowed_dirs:\n    - /\n")
+            .expect_err("`/` must be refused");
+        assert!(format!("{err:#}").contains("allowed_dirs"), "{err:#}");
+        // A binary directly in `/` leaves `/` as the default allowed directory.
+        assert!(load_yaml("binary:\n  path: /app\n").is_err());
+    }
+
+    /// The container settings default to no network, no capabilities and
+    /// bounded memory and processes, and to the Runner's own user.
+    /// Verifies: SRS-RES-002, SRS-INST-001
+    #[test]
+    fn container_limits_default_to_a_bounded_environment() {
+        let config = load_yaml("binary:\n  path: /bin/app\n").unwrap();
+        let c = &config.docker.container;
+        assert_eq!(c.network, "none");
+        assert_eq!(c.memory_mb, 8192);
+        assert_eq!(c.pids_limit, 1024);
+        assert!(c.cpus.is_none(), "no CPU quota by default: it would distort the CPU figure");
+        assert!(c.user.is_none(), "the Runner's own uid:gid by default");
+    }
+
+    /// Every limit is configurable for a setup that needs more (or less).
+    /// Verifies: SRS-INST-001
+    #[test]
+    fn container_limits_are_configurable() {
+        let yaml = [
+            "binary:\n",
+            "  path: /bin/app\n",
+            "docker:\n",
+            "  container:\n",
+            "    network: bridge\n",
+            "    user: 1000:1000\n",
+            "    memory_mb: 16384\n",
+            "    pids_limit: 256\n",
+            "    cpus: 2.5\n",
+        ]
+        .concat();
+        let config = load_yaml(&yaml).unwrap();
+        let c = &config.docker.container;
+        assert_eq!(c.network, "bridge");
+        assert_eq!(c.user.as_deref(), Some("1000:1000"));
+        assert_eq!(c.memory_mb, 16384);
+        assert_eq!(c.pids_limit, 256);
+        assert_eq!(c.cpus, Some(2.5));
+    }
+
+    /// Only the names of `binary.env` may be logged: the values may hold
+    /// credentials.
+    /// Verifies: SRS-OPS-005
+    #[test]
+    fn binary_env_keys_never_include_a_value() {
+        let yaml = [
+            "binary:\n",
+            "  path: /bin/app\n",
+            "  env:\n",
+            "    MODEL_DIR: /data/models\n",
+            "    API_TOKEN: s3cr3t\n",
+        ]
+        .concat();
+        let config = load_yaml(&yaml).unwrap();
+        assert_eq!(config.binary.env_keys(), ["API_TOKEN", "MODEL_DIR"]);
+        let logged = format!("{:?}", config.binary.env_keys());
+        assert!(!logged.contains("s3cr3t"), "a value reached the log: {logged}");
     }
 
     /// Verifies: SRS-IF-010

@@ -156,12 +156,31 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   and an out-of-range `repetitions` are 400, and an instrumentation the backend
   cannot provide is 400 (SRS-FUNC-005, SRS-REL-003).
 - **Config** (`config.rs`): `backend:` discriminant + `docker:` section (tools +
-  optional build step), `binary`, `workspace`, `hardware`, `runner_hardware`,
-  optional `docs`. All paths resolved to absolute at load.
+  optional build step + `container` limits), `binary`, `workspace`,
+  `job_input.allowed_dirs`, `hardware`, `runner_hardware`, optional `docs`. All
+  paths resolved to absolute at load. `job_input.allowed_dirs` defaults to the
+  directory of `binary.path` (of `build.source` in build mode); `"/"` is
+  refused at load.
 - **Execution backend** (`executor/`): object-safe `ExecutionBackend` +
   ergonomic `LifecycleBackend` (prepare/run/collect/teardown) with a blanket impl;
   `DockerExecutor` is the shipped backend; `build_executor` factory keyed on
   `backend:`.
+- **Container hardening and untrusted input** (#145): every `docker run` —
+  timed runs, instrumentation tools, build step, preflight binary check and the
+  workspace clean-up — carries `--cap-drop ALL`, `--security-opt
+  no-new-privileges`, `--user` (the Runner's uid:gid unless
+  `docker.container.user`), `--memory` (default 8192 MiB), `--pids-limit`
+  (default 1024), `--cpus` when configured, and `--network` (default `none`,
+  SRS-RES-002). Only the per-job workspace is mounted writable; the binary's
+  directory, the input's directory, build sources and include directories are
+  mounted `:ro`. A client-supplied job `input` is canonicalised and must lie
+  strictly inside one of `job_input.allowed_dirs` (default: the binary's
+  directory); a path outside — `/` included — is refused at submission with 400
+  `VALIDATION_ERROR` naming only the path the client sent. Job error messages
+  returned to clients have the Runner's own host paths replaced by
+  `<runner-path>` (logged in full), and `binary.env` / container env are logged
+  by key only (SRS-OPS-005). lcov receives its paths as positional parameters,
+  not spliced into `sh -c`.
 - **Tools** (`tools/`): `run_binary` (time/RSS/CPU via `/usr/bin/time -v`;
   `time.avg_ms` is the binary's own elapsed time, the Docker overhead goes to
   `harness.docker_overhead_ms`; arguments and stdin target are shell-quoted;
@@ -200,7 +219,9 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   allowed only on a loopback bind; a plain-HTTP bind to any other address is
   refused at startup before the socket is opened.
 - **Docker helpers** (`docker.rs`): container run with timeout enforcement and
-  kill-on-timeout; reader threads avoid pipe-buffer deadlock.
+  kill-on-timeout; reader threads avoid pipe-buffer deadlock; `DockerRun::docker_args`
+  builds the hardened `docker run` line and `Mount` marks a bind mount read-only
+  or writable.
 
 ## sqt-types — Implemented
 
@@ -237,6 +258,13 @@ FUNC-023, RES-003, HF-002. Among them:
   needs a contract change.
 - Closed metric/constraint vocabulary versus SRS-FUNC-006(a): decided to open the
   namespace, issue #17 (`ARCHITECTURE.md` §10.2).
+
+**Runner security (#145).** The hardening and the input allow-list are in place
+(`ARCHITECTURE.md` §5). Open points: the containers run as the Runner's own
+uid:gid, so a Runner started as root starts root containers — the configuration
+is the operator's; and Valgrind needs a sane file-descriptor limit inside the
+container, which is the Docker host's (`--ulimit nofile`) and is not set by the
+Runner.
 
 **Known limitations of `v0.1.0`**, recorded in the SRelD and carried into SW-1:
 - Runner responses are validated by type, required fields and enumerations, not

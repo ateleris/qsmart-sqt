@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: ESA-PL-permissive-2.4
 
 //! Running a container with `docker run --rm`: a timeout, cancellation,
-//! captured output and shell quoting of arguments.
+//! captured output, shell quoting of arguments, and the isolation and resource
+//! limits every tool container runs under (#145).
 
 use std::{
     cell::RefCell,
@@ -10,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -61,14 +62,130 @@ pub(crate) fn cancelled() -> bool {
     CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(Ordering::SeqCst)))
 }
 
+/// The isolation and resource limits of every tool container (#145).
+///
+/// A binary under test is untrusted code: it must not reach the network, gain
+/// capabilities, fork-bomb the host or exhaust its memory. The `docker run`
+/// invocation built by [`DockerRun::docker_args`] therefore always drops all
+/// capabilities, forbids privilege escalation, runs as a non-root user and
+/// bounds memory and processes. Configured from `docker.container:` in
+/// `sqt-runner.yaml`; [`ContainerSettings::default`] applies when nothing is
+/// configured.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContainerSettings {
+    /// `--network` value. `none` by default: no network interface at all.
+    pub network: String,
+    /// `--user` value (`uid:gid`); `None` → the Runner's own uid and gid.
+    pub user: Option<String>,
+    /// `--memory` limit in MiB.
+    pub memory_mb: u64,
+    /// `--pids-limit`.
+    pub pids_limit: u64,
+    /// `--cpus` quota; `None` → no quota (the host's CPUs are the bound).
+    pub cpus: Option<f64>,
+}
+
+impl Default for ContainerSettings {
+    fn default() -> Self {
+        Self { network: "none".into(), user: None, memory_mb: 8192, pids_limit: 1024, cpus: None }
+    }
+}
+
+/// The settings every container runs under: what `configure_container` was
+/// given at startup, else [`ContainerSettings::default`].
+static CONTAINER: OnceLock<ContainerSettings> = OnceLock::new();
+
+/// Apply the container limits of the configuration to every container the
+/// Runner starts from now on. Called once at startup; later calls are ignored.
+pub fn configure_container(settings: ContainerSettings) {
+    let user = settings.user.clone().unwrap_or_else(current_user);
+    if user == "0:0" {
+        tracing::warn!(
+            user = %user,
+            "the tool containers run as root: the Runner itself does, and \
+             docker.container.user is not set (#145)"
+        );
+    }
+    tracing::info!(
+        network = %settings.network,
+        user = %user,
+        memory_mb = settings.memory_mb,
+        pids_limit = settings.pids_limit,
+        cpus = ?settings.cpus,
+        "container isolation and resource limits"
+    );
+    let _ = CONTAINER.set(settings);
+}
+
+/// The settings [`run_container`] applies.
+fn container_settings() -> ContainerSettings {
+    CONTAINER.get().cloned().unwrap_or_default()
+}
+
+impl From<&crate::config::ContainerConfig> for ContainerSettings {
+    fn from(config: &crate::config::ContainerConfig) -> Self {
+        Self {
+            network: config.network.clone(),
+            user: config.user.clone(),
+            memory_mb: config.memory_mb,
+            pids_limit: config.pids_limit,
+            cpus: config.cpus,
+        }
+    }
+}
+
+/// A bind mount of a host path into a tool container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    /// Path on the Runner host.
+    pub host: PathBuf,
+    /// Path inside the container.
+    pub container: String,
+    /// Mounted read-only (`:ro`). Only the per-job workspace is writable
+    /// (#145): the binary's directory, the input's directory and the build
+    /// sources are all the host's own files.
+    pub read_only: bool,
+}
+
+impl Mount {
+    /// The host path mounted at the same path inside the container,
+    /// **read-only** — the right mount for every host directory except the
+    /// job workspace.
+    pub fn read_only(path: &Path) -> Self {
+        Self { host: path.to_path_buf(), container: path.display().to_string(), read_only: true }
+    }
+
+    /// The host path mounted at the same path inside the container,
+    /// **writable** — only for the per-job workspace.
+    pub fn writable(path: &Path) -> Self {
+        Self { read_only: false, ..Self::read_only(path) }
+    }
+
+    /// The mounts with duplicates merged: a container path is mounted once, in
+    /// the position of its first appearance, and is writable when any of its
+    /// mounts was writable. Docker refuses a container path mounted twice with
+    /// different read-only modes, and a path is easily mounted twice in build
+    /// mode, where the binary lives in the job workspace.
+    fn merged(volumes: &[Self]) -> Vec<Self> {
+        let mut merged: Vec<Self> = Vec::with_capacity(volumes.len());
+        for mount in volumes {
+            match merged.iter_mut().find(|m| m.container == mount.container) {
+                Some(existing) => existing.read_only &= mount.read_only,
+                None => merged.push(mount.clone()),
+            }
+        }
+        merged
+    }
+}
+
 /// Specification for a Docker container run.
 pub struct DockerRun {
     /// Image to run.
     pub image: String,
     /// Command and arguments inside the container.
     pub command: Vec<String>,
-    /// Bind mounts: host path and container path.
-    pub volumes: Vec<(PathBuf, String)>,
+    /// Bind mounts.
+    pub volumes: Vec<Mount>,
     /// Working directory inside the container.
     pub working_dir: Option<String>,
     /// When this elapses the container is killed and the run fails with an
@@ -76,6 +193,65 @@ pub struct DockerRun {
     pub timeout: Duration,
     /// Environment variables passed to the container via `-e`.
     pub env: Vec<(String, String)>,
+}
+
+impl DockerRun {
+    /// The arguments of the `docker run` invocation for this spec — everything
+    /// after `docker run`, the image and command included — with the isolation
+    /// and resource limits of `settings` applied.
+    ///
+    /// Every container gets `--network <settings.network>` (default `none`),
+    /// `--cap-drop ALL`, `--security-opt no-new-privileges`, `--user` (the
+    /// Runner's uid:gid by default), `--memory` and `--pids-limit`, and
+    /// `--cpus` when one is configured (#145).
+    pub fn docker_args(&self, name: &str, settings: &ContainerSettings) -> Vec<String> {
+        let mut args: Vec<String> = vec!["run".into(), "--rm".into(), "--name".into(), name.into()];
+        args.push("--network".into());
+        args.push(settings.network.clone());
+        args.push("--cap-drop".into());
+        args.push("ALL".into());
+        args.push("--security-opt".into());
+        args.push("no-new-privileges".into());
+        args.push("--user".into());
+        args.push(settings.user.clone().unwrap_or_else(current_user));
+        args.push("--memory".into());
+        args.push(format!("{}m", settings.memory_mb));
+        args.push("--pids-limit".into());
+        args.push(settings.pids_limit.to_string());
+        if let Some(cpus) = settings.cpus {
+            args.push("--cpus".into());
+            args.push(cpus.to_string());
+        }
+        for mount in Mount::merged(&self.volumes) {
+            let mode = if mount.read_only { ":ro" } else { "" };
+            args.push("-v".into());
+            args.push(format!("{}:{}{mode}", mount.host.display(), mount.container));
+        }
+        for (key, val) in &self.env {
+            args.push("-e".into());
+            args.push(format!("{key}={val}"));
+        }
+        if let Some(ref wd) = self.working_dir {
+            args.push("-w".into());
+            args.push(wd.clone());
+        }
+        args.push(self.image.clone());
+        args.extend(self.command.iter().cloned());
+        args
+    }
+}
+
+/// The `uid:gid` of the Runner process, the user every container runs as
+/// unless `docker.container.user` says otherwise. Asked once and remembered.
+pub fn current_user() -> String {
+    static USER: OnceLock<String> = OnceLock::new();
+    USER.get_or_init(|| {
+        // SAFETY: `getuid`/`getgid` take no arguments, touch no memory and
+        // cannot fail.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        format!("{uid}:{gid}")
+    })
+    .clone()
 }
 
 /// Output captured from a Docker container run.
@@ -102,32 +278,29 @@ pub fn run_container(spec: &DockerRun) -> Result<DockerOutput> {
     }
     // Stable name so we can kill the container by name on timeout.
     let container_name = format!("sqt-{}", Uuid::new_v4().simple());
+    let settings = container_settings();
+    let args = spec.docker_args(&container_name, &settings);
 
     let mut cmd = Command::new("docker");
-    cmd.arg("run").arg("--rm").arg("--name").arg(&container_name);
-
-    for (host_path, container_path) in &spec.volumes {
-        cmd.arg("-v").arg(format!("{}:{}", host_path.display(), container_path));
-    }
-    for (key, val) in &spec.env {
-        cmd.arg("-e").arg(format!("{key}={val}"));
-    }
-    if let Some(ref wd) = spec.working_dir {
-        cmd.arg("-w").arg(wd);
-    }
-    cmd.arg(&spec.image);
-    for arg in &spec.command {
-        cmd.arg(arg);
-    }
-
+    cmd.args(&args);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     tracing::info!(
         image = %spec.image,
         container = %container_name,
         cmd = ?spec.command,
-        env = ?spec.env,
-        volumes = ?spec.volumes.iter().map(|(h, c)| format!("{}:{}", h.display(), c)).collect::<Vec<_>>(),
+        // Only the names: a value may be a credential (SRS-OPS-005, #145).
+        env_keys = ?env_key_names(&spec.env),
+        volumes = ?spec
+            .volumes
+            .iter()
+            .map(|m| format!(
+                "{}:{}{}",
+                m.host.display(),
+                m.container,
+                if m.read_only { ":ro" } else { "" }
+            ))
+            .collect::<Vec<_>>(),
         "starting docker container"
     );
 
@@ -230,6 +403,14 @@ fn kill_container(container_name: &str, child: &mut std::process::Child) {
     child.wait().ok();
 }
 
+/// The names of the environment variables of a container, for logging. The
+/// values are never logged: they may hold credentials (SRS-OPS-005, #145).
+pub fn env_key_names(env: &[(String, String)]) -> Vec<&str> {
+    let mut keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+    keys.sort_unstable();
+    keys
+}
+
 /// Single-quote a string for safe use as one `sh` word.
 ///
 /// Wrapping in single quotes disables all shell interpretation (word splitting,
@@ -239,12 +420,6 @@ fn kill_container(container_name: &str, child: &mut std::process::Child) {
 /// including untrusted, client-supplied values (SRS security, F-C1).
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-/// Helper: create a volume mount pair from a host path, mapping it to
-/// the same absolute path inside the container.
-pub fn identity_mount(path: &Path) -> (PathBuf, String) {
-    (path.to_path_buf(), path.display().to_string())
 }
 
 /// The number of CPUs of the Docker daemon's host (`docker info` `NCPU`),
@@ -298,8 +473,10 @@ pub fn check_image(image: &str) -> Result<()> {
 /// Docker image.
 ///
 /// The binary must exist on the host filesystem - this is the binary under test,
-/// not a system utility. Its parent directory is mounted into the container at
-/// the same path, then `test -x` verifies it's executable inside the container.
+/// not a system utility. Its parent directory is mounted read-only into the
+/// container at the same path, then `test -x` verifies it's executable inside
+/// the container — as the container's user, so the check fails when the
+/// configured `docker.container.user` may not read the binary.
 pub fn check_binary_in_image(image: &str, binary: &str) -> Result<()> {
     let binary_path = Path::new(binary);
 
@@ -311,30 +488,25 @@ pub fn check_binary_in_image(image: &str, binary: &str) -> Result<()> {
     }
 
     let binary_dir = binary_path.parent().unwrap_or(Path::new("/"));
-    let volume_mount = format!("{}:{}", binary_dir.display(), binary_dir.display());
+    let spec = DockerRun {
+        image: image.to_string(),
+        command: vec!["test".into(), "-x".into(), binary.to_string()],
+        volumes: vec![Mount::read_only(binary_dir)],
+        working_dir: None,
+        timeout: Duration::from_mins(1),
+        env: vec![],
+    };
 
-    tracing::info!(
-        "preflight binary check: docker run --rm -v {} {} test -x {}",
-        volume_mount,
-        image,
-        binary
-    );
+    tracing::info!(image, binary, "preflight binary check");
 
-    let output = Command::new("docker")
-        .args(["run", "--rm"])
-        .arg("-v")
-        .arg(&volume_mount)
-        .arg(image)
-        .args(["test", "-x", binary])
-        .output()
-        .context("failed to run binary check in container")?;
+    let output = run_container(&spec).context("failed to run binary check in container")?;
 
-    if !output.status.success() {
+    if output.exit_code != 0 {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!(
             "binary '{binary}' is not executable inside image '{image}' \
-             - check that the file has execute permissions. \
-             stderr: {}",
+             - check that the file has execute permissions and is readable by the \
+             container user. stderr: {}",
             stderr.trim()
         );
     }
@@ -362,5 +534,127 @@ mod tests {
         assert!(!cancelled(), "the flag belongs to the scope only");
         let running = Arc::new(AtomicBool::new(false));
         assert!(!with_cancel(running, cancelled));
+    }
+
+    fn spec_with(volumes: Vec<Mount>) -> DockerRun {
+        DockerRun {
+            image: "sqt-run:latest".into(),
+            command: vec!["/opt/bin/app".into()],
+            volumes,
+            working_dir: Some("/opt/bin".into()),
+            timeout: Duration::from_mins(1),
+            env: vec![],
+        }
+    }
+
+    /// Every value that follows `flag` in `args`.
+    fn values_of<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
+        args.iter()
+            .enumerate()
+            .filter(|(i, a)| *i > 0 && args[i - 1] == flag && *a != flag)
+            .map(|(_, a)| a.as_str())
+            .collect()
+    }
+
+    /// The option and the value that follow `flag` in `args`.
+    fn value_of<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).map(String::as_str)
+    }
+
+    /// Every tool container is isolated: no network, no capabilities, no
+    /// privilege escalation, a non-root user, and bounded memory and
+    /// processes (#145).
+    /// Verifies: SRS-RES-002, SRS-INST-001
+    #[test]
+    fn every_container_is_isolated_and_bounded() {
+        let args = spec_with(vec![]).docker_args("sqt-1", &ContainerSettings::default());
+        assert_eq!(args[0], "run");
+        assert!(args.contains(&"--rm".to_string()));
+        assert_eq!(value_of(&args, "--network"), Some("none"), "{args:?}");
+        assert_eq!(value_of(&args, "--cap-drop"), Some("ALL"), "{args:?}");
+        assert_eq!(value_of(&args, "--security-opt"), Some("no-new-privileges"), "{args:?}");
+        assert_eq!(Some(value_of(&args, "--user")), Some(Some(current_user().as_str())));
+        assert_eq!(value_of(&args, "--memory"), Some("8192m"), "{args:?}");
+        assert_eq!(value_of(&args, "--pids-limit"), Some("1024"), "{args:?}");
+        assert!(!args.contains(&"--cpus".to_string()), "no CPU quota by default");
+        assert!(current_user().contains(':'), "uid:gid, got {}", current_user());
+        // The image and its command come last, after every option.
+        let image_at = args.iter().position(|a| a == "sqt-run:latest").expect("image");
+        assert_eq!(args[image_at + 1], "/opt/bin/app");
+    }
+
+    /// The configured limits reach `docker run`, the network and the user
+    /// included (#145).
+    /// Verifies: SRS-RES-002, SRS-INST-001
+    #[test]
+    fn configured_container_limits_reach_docker_run() {
+        let settings = ContainerSettings {
+            network: "bridge".into(),
+            user: Some("1000:1000".into()),
+            memory_mb: 16384,
+            pids_limit: 256,
+            cpus: Some(2.5),
+        };
+        let args = spec_with(vec![]).docker_args("sqt-1", &settings);
+        assert_eq!(value_of(&args, "--network"), Some("bridge"));
+        assert_eq!(value_of(&args, "--user"), Some("1000:1000"));
+        assert_eq!(value_of(&args, "--memory"), Some("16384m"));
+        assert_eq!(value_of(&args, "--pids-limit"), Some("256"));
+        assert_eq!(value_of(&args, "--cpus"), Some("2.5"));
+        // The isolation that is not configurable stays on whatever the limits.
+        assert_eq!(value_of(&args, "--cap-drop"), Some("ALL"));
+        assert_eq!(value_of(&args, "--security-opt"), Some("no-new-privileges"));
+    }
+
+    /// Only the job workspace is mounted writable; the binary's directory and
+    /// every other host directory are read-only (#145).
+    /// Verifies: SRS-RES-001
+    #[test]
+    fn host_directories_are_mounted_read_only_and_the_workspace_writable() {
+        let spec = spec_with(vec![
+            Mount::read_only(Path::new("/opt/sqt/bin")),
+            Mount::writable(Path::new("/var/sqt/workspace/job-1")),
+        ]);
+        let args = spec.docker_args("sqt-1", &ContainerSettings::default());
+        let volumes = values_of(&args, "-v");
+        assert_eq!(
+            volumes,
+            ["/opt/sqt/bin:/opt/sqt/bin:ro", "/var/sqt/workspace/job-1:/var/sqt/workspace/job-1"],
+            "{args:?}"
+        );
+    }
+
+    /// A path mounted twice is mounted once, writable when either mount was:
+    /// Docker refuses the same container path with two different modes, and in
+    /// build mode the binary sits in the job workspace.
+    /// Verifies: SRS-RES-001
+    #[test]
+    fn a_duplicate_mount_is_merged_and_writable_if_any_was() {
+        let spec = spec_with(vec![
+            Mount::read_only(Path::new("/var/sqt/workspace/job-1")),
+            Mount::writable(Path::new("/var/sqt/workspace/job-1")),
+            Mount::read_only(Path::new("/home/sqt/src")),
+            Mount::read_only(Path::new("/home/sqt/src")),
+        ]);
+        let args = spec.docker_args("sqt-1", &ContainerSettings::default());
+        assert_eq!(
+            values_of(&args, "-v"),
+            ["/var/sqt/workspace/job-1:/var/sqt/workspace/job-1", "/home/sqt/src:/home/sqt/src:ro"],
+            "{args:?}"
+        );
+    }
+
+    /// Environment variable values may hold credentials and must never reach
+    /// the log: only the names are kept (#145).
+    /// Verifies: SRS-OPS-005
+    #[test]
+    fn container_env_is_logged_by_key_only() {
+        let env = vec![
+            ("API_TOKEN".to_string(), "s3cr3t".to_string()),
+            ("MODEL_DIR".to_string(), "/data/models".to_string()),
+        ];
+        let keys = env_key_names(&env);
+        assert_eq!(keys, ["API_TOKEN", "MODEL_DIR"]);
+        assert!(!format!("{keys:?}").contains("s3cr3t"));
     }
 }

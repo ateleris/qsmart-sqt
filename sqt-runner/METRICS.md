@@ -38,6 +38,28 @@ their own.
   to 127 itself; the evidence on stderr is required. GNU time cannot exec the
   binary and still prints its report, with exit 127: its
   `/usr/bin/time: cannot run ./app: …` line marks that run the same way.
+- **The measurement environment is bounded (#145).** Every container runs with
+  `--cap-drop ALL`, `--security-opt no-new-privileges`, as a non-root user and
+  under `docker.container`'s limits: `memory_mb` (default 8192), `pids_limit`
+  (default 1024) and, when configured, `cpus`. These limits bound what is
+  measured as much as the hardware does:
+  - `--memory` is the ceiling of `memory.peak_rss_kb`. A binary whose peak RSS
+    needs more is killed by the kernel and the job fails — it does not report a
+    truncated figure. Raise `memory_mb` for a model that needs more.
+  - `--pids-limit` bounds threads and processes. A parallel inference engine
+    needs one thread per worker, so 1024 leaves room; a binary that needs more
+    is limited to it and fails.
+  - `--cpus` is unset by default, so the container may use every CPU of the
+    host — the count `cpu.avg_normalized_pct` is normalised by. A quota below
+    that count throttles the container and distorts both the timing figures and
+    `cpu.avg_normalized_pct`; set it only when the qualification is meant to
+    measure the workload under that quota, and record the value with the run.
+  - `--network none` (the default) removes the network interface; a binary that
+    needs the network under test fails instead of silently reaching it, and
+    `docker.container.network` has to be set to allow it.
+  Only the per-job workspace is mounted writable; the binary's directory and the
+  input's directory are read-only. A binary that writes next to itself outside
+  the workspace fails rather than modifying the Runner host.
 
 ## Execution
 
@@ -59,7 +81,7 @@ their own.
 | `memory.avg_rss_kb` | Not measured. GNU time's "Average resident set size" is always 0 on Linux, where the kernel does not account it, so it would be a false figure. | Always. |
 | `cpu.avg_normalized_pct` | Mean over the runs of GNU time's "Percent of CPU this job got", divided by the CPU count, capped at 100. The CPU count is `hardware.cores` from the configuration, else that of the Docker daemon's host, else the CPUs available to the Runner. | GNU time is missing from the run image. |
 | `memory.leaks_bytes` | `instrumentation: valgrind` only. After the timed runs, one run of the binary under Valgrind memcheck (`--leak-check=full`, XML report) in the Valgrind image; the sum of `leakedbytes` over the report's leak records. Bytes still reachable at exit are not leaks. | Another instrumentation. |
-| `memory.asan_errors` | `instrumentation: asan` only (build mode). The binary is built with `-fsanitize=address -fsanitize-recover=address` and runs with `halt_on_error=0`; the number of distinct errors in the ASan and LeakSanitizer reports of all runs, listed in `asan_findings`. | Another instrumentation. |
+| `memory.asan_errors` | `instrumentation: asan` only (build mode). The binary is built with `-fsanitize=address -fsanitize-recover=address` and runs with `halt_on_error=0`; the number of distinct errors in the ASan and LeakSanitizer reports of all runs, listed in `asan_findings`. The reports name a path in the job workspace, the one mount the run container has writable; ASan needs no capability beyond that. | Another instrumentation. |
 | `memory.heap_allocations` | Not measured. Valgrind's XML report, which the leak figure comes from, does not include the heap summary; measuring it would take a second Valgrind run. | Always. |
 | `memory.stack_kb` | Not measured. It needs a stack tool (Valgrind massif with `--stacks=yes`) or static stack analysis; meaningful mostly on targets with fixed stacks. | Always. |
 
@@ -68,7 +90,11 @@ their own.
 All `instrumentation: coverage` only, which needs build mode and a coverage
 image (`docker.tools.coverage.image`). The binary is built with
 `--coverage -g -O0`; after the timed runs, lcov (`--capture`, with branch data)
-reads the gcov data of all runs and `lcov --summary` gives the figures.
+reads the gcov data of all runs and `lcov --summary` gives the figures. gcov
+writes the `.gcda` files next to the binary, which in build mode is the job
+workspace — the one writable mount — so the coverage image needs no write
+access to the source directory; lcov writes its tracefile into the workspace
+as well, and receives both paths as positional parameters of `sh -c`.
 
 | Metric | Method | `null` when |
 |---|---|---|

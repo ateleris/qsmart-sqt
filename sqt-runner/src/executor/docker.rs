@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     config::{BinaryConfig, BuildConfig, ToolConfig},
-    docker::{self, DockerRun, shell_quote},
+    docker::{self, DockerRun, Mount, shell_quote},
     tools::{
         analysis_cache::{self, AnalysisCache},
         asan, binary_size, coverage, gprof, output_capture, repetition, run_binary, sonarqube,
@@ -40,6 +40,10 @@ pub struct DockerExecutor {
     binary_config: BinaryConfig,
     build_config: Option<BuildConfig>,
     tool_config: ToolConfig,
+    /// The directories a client-supplied job `input` path may come from
+    /// (`job_input.allowed_dirs`, else the binary's directory, #145). Empty -
+    /// as constructed when nothing was configured - allows no input at all.
+    allowed_input_dirs: Vec<PathBuf>,
     hardware: HardwareInfo,
     target_id: String,
     toolchain_versions: std::collections::HashMap<String, String>,
@@ -47,6 +51,50 @@ pub struct DockerExecutor {
     static_cache: AnalysisCache<i64>,
     /// `SonarQube`'s `(critical, major)` counts per binary (#105).
     sonar_cache: AnalysisCache<(i64, i64)>,
+}
+
+/// Canonicalise a client-supplied job `input` path and check that it lies under
+/// one of the Runner's allowed input directories (#145).
+///
+/// `input` is untrusted: its directory is bind-mounted into the tool container,
+/// so the Runner accepts only a file under a directory the operator allows
+/// (`job_input.allowed_dirs`, else the binary's directory). Both sides are
+/// canonicalised first, so `..` and symlinks cannot leave an allowed directory;
+/// the canonical directory of the file is what gets mounted. `"/"` is never an
+/// allowed directory, and the input must be strictly inside one, so that the
+/// directory to mount is inside it as well.
+///
+/// The error returned names only the path the client sent, never a host
+/// directory of the Runner; the reason is logged.
+///
+/// # Errors
+///
+/// Returns an error when the path does not exist or is not under an allowed
+/// directory. The caller refuses the job with 400 `VALIDATION_ERROR`.
+pub fn resolve_input_path(input: &str, allowed_dirs: &[PathBuf]) -> Result<PathBuf> {
+    let refuse = |reason: String| {
+        tracing::warn!(
+            input = %input,
+            reason = %reason,
+            "refusing a job input outside the allowed input directories"
+        );
+        anyhow::anyhow!("input '{input}' is not an allowed input path")
+    };
+
+    let canonical =
+        std::fs::canonicalize(input).map_err(|e| refuse(format!("not an accessible path: {e}")))?;
+    if canonical.parent().is_none() {
+        return Err(refuse("the file system root is not an input file".into()));
+    }
+
+    for dir in allowed_dirs.iter().filter_map(|d| std::fs::canonicalize(d).ok()) {
+        // `canonical != dir` keeps the file - and with it the directory to
+        // mount, its parent - inside the allowed directory.
+        if dir.as_os_str() != "/" && canonical != dir && canonical.starts_with(&dir) {
+            return Ok(canonical);
+        }
+    }
+    Err(refuse(format!("not under any of {} allowed directories", allowed_dirs.len())))
 }
 
 /// Bound on each measurement tool: Valgrind, coverage, the `ASan` reports,
@@ -98,12 +146,20 @@ impl DockerExecutor {
             binary_config,
             build_config,
             tool_config,
+            allowed_input_dirs: Vec::new(),
             hardware,
             target_id,
             toolchain_versions,
             static_cache: AnalysisCache::default(),
             sonar_cache: AnalysisCache::default(),
         }
+    }
+
+    /// Allow job inputs only from `dirs` (`job_input.allowed_dirs`, else the
+    /// binary's directory, #145). Without it no job may name an input.
+    pub fn with_allowed_input_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.allowed_input_dirs = dirs;
+        self
     }
 
     /// The file whose directory static analysis checks, and whose content
@@ -165,17 +221,17 @@ impl DockerExecutor {
 
         let compile_timeout = Duration::from_secs(build.compile_timeout_secs.unwrap_or(300));
 
-        // Collect unique volume mounts
-        let mut volumes: Vec<(PathBuf, String)> = vec![
-            docker::identity_mount(source_dir),
-            docker::identity_mount(engine_lib_dir),
-            docker::identity_mount(workspace),
-        ];
-        for inc in &build.include_dirs {
-            let inc_path = Path::new(inc);
-            volumes.push(docker::identity_mount(inc_path));
-        }
-        dedup_volumes(&mut volumes);
+        // Collect the volume mounts: the sources and include directories are
+        // the host's and mounted read-only; only the job workspace is writable
+        // (#145). `docker_args` merges a path mounted twice.
+        let volumes: Vec<Mount> = vec![
+            Mount::read_only(source_dir),
+            Mount::read_only(engine_lib_dir),
+            Mount::writable(workspace),
+        ]
+        .into_iter()
+        .chain(build.include_dirs.iter().map(|inc| Mount::read_only(Path::new(inc))))
+        .collect();
 
         let spec = DockerRun {
             image: build.image.clone(),
@@ -208,6 +264,18 @@ impl LifecycleBackend for DockerExecutor {
         tracing::info!("running Docker backend preflight checks...");
 
         docker::check_docker().context("Docker check failed")?;
+
+        // A missing allowed input directory is not fatal — the ML-L Provider
+        // may fill it before the first job — but the operator should know, as
+        // every job input under it will be refused (#145).
+        for dir in &self.allowed_input_dirs {
+            if !dir.is_dir() {
+                tracing::warn!(
+                    directory = %dir.display(),
+                    "allowed job input directory does not exist; job inputs from it are refused"
+                );
+            }
+        }
 
         let images: Vec<(&str, &str)> = [
             (self.tool_config.run_image.as_deref(), "run"),
@@ -248,7 +316,35 @@ impl LifecycleBackend for DockerExecutor {
     }
 
     fn check_request(&self, request: &JobRequest) -> Result<()> {
-        instrumentation_plan(&request.instrumentation, self.tools()).map(|_| ())
+        instrumentation_plan(&request.instrumentation, self.tools())?;
+        // A client-supplied input must not name a file outside the allowed
+        // input directories (#145). Checked here, at submission, so a refused
+        // job is never queued.
+        if let Some(input) = request.input.as_ref().and_then(serde_json::Value::as_str) {
+            resolve_input_path(input, &self.allowed_input_dirs)?;
+        }
+        Ok(())
+    }
+
+    /// The host paths of the Runner's configuration, which must not appear in
+    /// an error message the client sees (#145).
+    fn host_paths(&self) -> Vec<String> {
+        let mut paths = vec![self.binary_config.path.clone()];
+        let push_dir = |paths: &mut Vec<String>, file: &str| {
+            if let Some(dir) = Path::new(file).parent() {
+                paths.push(dir.display().to_string());
+            }
+        };
+        push_dir(&mut paths, &self.binary_config.path);
+        if let Some(ref build) = self.build_config {
+            paths.push(build.source.clone());
+            push_dir(&mut paths, &build.source);
+            paths.push(build.engine_lib.clone());
+            push_dir(&mut paths, &build.engine_lib);
+            paths.extend(build.include_dirs.iter().cloned());
+        }
+        paths.extend(self.allowed_input_dirs.iter().map(|d| d.display().to_string()));
+        paths
     }
 
     /// Phase 1: resolve the binary to run (compile in build mode, else use the
@@ -272,7 +368,15 @@ impl LifecycleBackend for DockerExecutor {
             self.binary_config.clone()
         };
 
-        let input = ctx.request.input.as_ref().and_then(|v| v.as_str()).map(str::to_string);
+        let input = match ctx.request.input.as_ref().and_then(serde_json::Value::as_str) {
+            // Canonicalised again (it was checked at submission) so that the
+            // directory mounted and the path given to the binary are the ones
+            // verified to be under an allowed input directory (#145).
+            Some(raw) => {
+                Some(resolve_input_path(raw, &self.allowed_input_dirs)?.display().to_string())
+            }
+            None => None,
+        };
 
         Ok(Prepared { binary_config, input })
     }
@@ -547,7 +651,7 @@ impl LifecycleBackend for DockerExecutor {
                     "-c".to_string(),
                     format!("rm -rf -- {quoted}/* {quoted}/.[!.]* {quoted}/..?*"),
                 ],
-                volumes: vec![docker::identity_mount(dir)],
+                volumes: vec![Mount::writable(dir)],
                 working_dir: None,
                 timeout: Duration::from_mins(1),
                 env: vec![],
@@ -783,12 +887,6 @@ fn instrumentation_flags(instrumentation: &Instrumentation) -> &'static [&'stati
     }
 }
 
-/// Remove duplicate volume mounts (same host path), keeping the first entry.
-fn dedup_volumes(volumes: &mut Vec<(PathBuf, String)>) {
-    let mut seen = std::collections::HashSet::new();
-    volumes.retain(|(host, _)| seen.insert(host.clone()));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -797,6 +895,148 @@ mod tests {
     /// Whether the job `err` ends is a timeout (`TIMEOUT`, status `timed_out`).
     fn is_timeout(err: &anyhow::Error) -> bool {
         super::super::job_error(err).code == sqt_types::JobErrorCode::Timeout
+    }
+
+    // --- Job input allow-list (#145) ---------------------------------------
+
+    /// A file under an allowed input directory is accepted, and comes back
+    /// canonicalised; the canonical path is what gets mounted and passed to
+    /// the binary.
+    /// Verifies: SRS-RES-001
+    #[test]
+    fn an_input_under_an_allowed_directory_is_accepted_canonicalised() {
+        let root = tempfile::tempdir().unwrap();
+        let allowed = root.path().join("inputs");
+        std::fs::create_dir(&allowed).unwrap();
+        let file = allowed.join("sample.bin");
+        std::fs::write(&file, b"x").unwrap();
+
+        let resolved =
+            resolve_input_path(file.to_str().unwrap(), std::slice::from_ref(&allowed)).unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&file).unwrap());
+        assert!(resolved.starts_with(std::fs::canonicalize(&allowed).unwrap()));
+        // Also accepted through a path that climbs out and back in.
+        let wandering = format!("{}/inputs/../inputs/sample.bin", root.path().display());
+        assert_eq!(resolve_input_path(&wandering, &[allowed]).unwrap(), resolved);
+    }
+
+    /// A file outside the allowed input directories is refused, whether named
+    /// directly, through `..` or through a symlink pointing out of them, and
+    /// no host directory of the Runner appears in the error.
+    /// Verifies: SRS-RES-001
+    #[test]
+    fn an_input_outside_the_allowed_directories_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let allowed = root.path().join("inputs");
+        let outside = root.path().join("secrets");
+        std::fs::create_dir(&allowed).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let secret = outside.join("passwd");
+        std::fs::write(&secret, b"x").unwrap();
+        std::os::unix::fs::symlink(&secret, allowed.join("link")).unwrap();
+
+        let attempts = [
+            secret.to_str().unwrap().to_string(),
+            format!("{}/../secrets/passwd", allowed.display()),
+            allowed.join("link").to_str().unwrap().to_string(),
+            // A directory of its own: mounting it would mount its parent.
+            allowed.to_str().unwrap().to_string(),
+        ];
+        for attempt in attempts {
+            let err = resolve_input_path(&attempt, std::slice::from_ref(&allowed))
+                .expect_err("outside the allowed directory");
+            // The message is exactly the client's own path and nothing else:
+            // no directory of the Runner's configuration is named.
+            assert_eq!(
+                format!("{err:#}"),
+                format!("input '{attempt}' is not an allowed input path")
+            );
+        }
+    }
+
+    /// A path that does not exist, and the file system root, are refused; with
+    /// no allowed directory configured no input at all is accepted.
+    /// Verifies: SRS-RES-001
+    #[test]
+    fn a_missing_input_and_the_file_system_root_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let allowed = root.path().join("inputs");
+        std::fs::create_dir(&allowed).unwrap();
+        let allowed = [allowed];
+
+        assert!(resolve_input_path("relative/does-not-exist.bin", &allowed).is_err());
+        assert!(
+            resolve_input_path("/", &allowed)
+                .expect_err("`/` is no input")
+                .to_string()
+                .contains("not an allowed input path")
+        );
+        // Even a configuration that allowed `/` would not accept it: `/` is
+        // never an allowed directory and is not a file inside one.
+        assert!(resolve_input_path("/", &[PathBuf::from("/")]).is_err());
+
+        let file = root.path().join("inputs/sample.bin");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(resolve_input_path(file.to_str().unwrap(), &[]).is_err(), "no allowed dir");
+        assert!(resolve_input_path(file.to_str().unwrap(), &allowed).is_ok());
+    }
+
+    /// A request naming an input outside the allowed directories is refused at
+    /// submission with the backend's `check_request`, so the job never queues.
+    /// Verifies: SRS-RES-001, SRS-IF-002
+    #[test]
+    fn check_request_refuses_an_input_outside_the_allowed_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let allowed = root.path().join("inputs");
+        std::fs::create_dir(&allowed).unwrap();
+        let inside = allowed.join("sample.bin");
+        std::fs::write(&inside, b"x").unwrap();
+        let outside = root.path().join("outside.txt");
+        std::fs::write(&outside, b"x").unwrap();
+
+        let executor = DockerExecutor::new(
+            make_config("/opt/bin/app", &[], crate::config::InputMode::Stdin),
+            None,
+            ToolConfig {
+                run_image: Some("sqt-run:latest".into()),
+                valgrind_image: None,
+                coverage_image: None,
+                sonar_url: None,
+                sonar_token: None,
+                static_image: None,
+            },
+            sqt_types::HardwareInfo::default(),
+            "test".into(),
+            std::collections::HashMap::new(),
+        )
+        .with_allowed_input_dirs(vec![allowed]);
+
+        let with_input = |input: &str| {
+            let mut req = request(1, None, MeasurementMode::Latency);
+            req.input = Some(serde_json::Value::from(input));
+            req
+        };
+        assert!(executor.check_request(&with_input(inside.to_str().unwrap())).is_ok());
+        assert!(executor.check_request(&request(1, None, MeasurementMode::Latency)).is_ok());
+        let err = executor
+            .check_request(&with_input(outside.to_str().unwrap()))
+            .expect_err("outside the allowed directory");
+        assert!(format!("{err:#}").contains("not an allowed input path"), "{err:#}");
+        assert!(executor.check_request(&with_input("/")).is_err());
+    }
+
+    /// Helper for [`check_request_refuses_an_input_outside_the_allowed_directories`].
+    fn make_config(
+        path: &str,
+        args: &[&str],
+        input_mode: crate::config::InputMode,
+    ) -> BinaryConfig {
+        BinaryConfig {
+            path: path.to_string(),
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+            env: std::collections::HashMap::new(),
+            input_mode,
+        }
     }
 
     /// Verifies: SRS-REL-003

@@ -439,8 +439,26 @@ binary:
 # Per-job scratch directory for tool output (valgrind XML, coverage data, etc.)
 workspace: /var/sqt/workspace         # default: /tmp/sqt-dev-server
 
+# Which host directories a job's `input` path may come from (#145). The input
+# is a client-supplied path: it is canonicalised, must lie under one of these
+# directories and is mounted read-only. Anything else — `/` included — is
+# refused at submission with 400 VALIDATION_ERROR. Default when omitted: the
+# directory of `binary.path` (of `docker.build.source` in build mode).
+job_input:
+  allowed_dirs:
+    - /data/inputs
+
 # Docker-backend-specific settings
 docker:
+  # Isolation and resource limits of every tool container (#145). The defaults
+  # are shown; every container always drops all capabilities and forbids
+  # privilege escalation.
+  container:
+    network: none                     # docker --network; default none (SRS-RES-002)
+    user: "1000:1000"                 # docker --user; default: the Runner's own uid:gid
+    memory_mb: 8192                   # docker --memory, MiB (SRS-RES-003)
+    pids_limit: 1024                  # docker --pids-limit
+    cpus: 4                           # docker --cpus; unset by default (no quota)
   # Per-tool Docker image configuration
   tools:
     run:
@@ -497,6 +515,34 @@ docs:
 The binary and artifacts are configured at Runner startup, not per job (AD-018).
 To qualify a different version, restart the Runner with an updated config file.
 
+**Untrusted input (#145).** A job's `input` is a path on the Runner host chosen
+by the client, so the Runner treats it as untrusted: it is canonicalised and
+must be a file strictly inside one of `job_input.allowed_dirs` (default: the
+directory of the binary, or of `build.source` in build mode; `/` is never
+allowed). A path outside is refused at submission with 400 `VALIDATION_ERROR`,
+and the error names only the path the client sent. The file's canonical
+directory is bind-mounted **read-only**. Every tool container mounts only the
+per-job workspace writable; the binary's directory, the input's directory, the
+build sources and the include directories are read-only, so nothing next to
+the binary can be modified from inside a container. Tools that write next to
+the binary redirect their output into the workspace instead: gcov writes its
+`.gcda` files there (the coverage binary is built there), `gmon.out` is written
+to the container's working directory, the Valgrind XML and the ASan reports
+name workspace paths.
+
+**Container hardening (#145).** Every `docker run` — the timed runs, the
+instrumentation tools, the build step and the preflight binary check — drops
+all capabilities (`--cap-drop ALL`), forbids privilege escalation
+(`--security-opt no-new-privileges`), runs as a non-root user (`--user`, the
+Runner's uid:gid unless `docker.container.user` says otherwise) and is bounded
+by `--memory` and `--pids-limit` (and `--cpus` when configured). The network is
+`--network none` unless `docker.container.network` says otherwise, so a binary
+under test has no network interface at all (SRS-RES-002). No tool needs a
+capability beyond these: Valgrind memcheck runs unprivileged, ASan needs none
+and lcov/cppcheck only read the mounted host directories. The limits are
+recorded in `sqt-runner/METRICS.md` because they bound the measurement
+environment.
+
 ### 3.2 Configuration Validation
 
 Both components validate on startup, before doing any real work.
@@ -520,8 +566,10 @@ not by config validation.
 
 **Runner** (`ServerConfig::load` + `run_preflight_checks`, `sqt-runner/src/`):
 `load` parses the YAML and resolves `binary.path`, `workspace`, `docs.directory`,
-and any `docker.build.*` paths to absolute (Docker bind mounts require absolute
-paths). Startup readiness is then delegated to the execution backend's own
+`job_input.allowed_dirs`, and any `docker.build.*` paths to absolute (Docker
+bind mounts require absolute paths); it refuses a configuration whose allowed
+input directories contain `/`. Startup readiness is then delegated to the
+execution backend's own
 `preflight()` (for the Docker backend: daemon up, configured images present, the
 binary executable inside the run image) plus a backend-independent check that the
 configured `docs.directory`, if any, exists and is readable. A failing check
@@ -1112,6 +1160,16 @@ without a Valgrind image; `asan`, `gprof` or `coverage` without a build step;
 `VALIDATION_ERROR`. Static analysis and SonarQube run whenever they are
 configured, whatever the value. The coverage image's `gcov` must match the build
 image's compiler, since it reads the `.gcno`/`.gcda` files that compiler wrote.
+The lcov invocation passes the directory and the tracefile as positional
+parameters of `sh -c` (`"$1"`, `"$2"`), never as text spliced into the script.
+
+**Error messages and the client (#145).** A `JobError` or `ErrorResponse`
+returned to a client states the reason without the Runner's own host paths:
+the Runner logs the message in full and replaces its configured paths (binary,
+build paths, allowed input directories, the job workspace) with
+`<runner-path>`. A refusal of a job `input` names only the path the client
+sent. Environment variable values of `binary.env` are never logged, only their
+names (SRS-OPS-005).
 
 Static analysis and SonarQube depend only on the binary and its source, so the
 reference Runner runs them once per binary and reuses the result in every later
@@ -1489,7 +1547,7 @@ cpu.avg_normalized_pct = (average CPU used across all cores) / (core_count * 100
 ```
 
 **Error Codes**:
-- `VALIDATION_ERROR`: Invalid request parameters (e.g., unknown workload type)
+- `VALIDATION_ERROR`: Invalid request parameters (e.g., unknown workload type, or a job `input` path the Runner does not accept, §5)
 - `NOT_FOUND`: Job not found
 - `TIMEOUT`: Reserved; no route returns it (a job that outlasts its timeout ends `timed_out` with `error.code` `TIMEOUT`, not an `ErrorResponse`)
 - `UNAUTHORIZED`: Missing or invalid Bearer token
@@ -2143,7 +2201,10 @@ for them under `docker/` (`Dockerfile.run`, `.valgrind`, `.coverage`, `.static`,
 `.sonar`) built by `docker/build-all.sh`.
 
 For each job the backend creates a per-job workspace directory and bind-mounts it
-(plus the binary and any input) into the relevant tool container:
+(writable) plus the binary's directory and any input's directory (read-only)
+into the relevant tool container. Every container runs unprivileged, without
+capabilities, without privileges to gain and without a network (§5, “Untrusted
+input”, “Container hardening”):
 
 ```yaml
 docker:
