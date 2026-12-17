@@ -463,7 +463,7 @@ mod tests {
 
     /// `--host` takes an IP address, IPv6 included: the bind address is built
     /// from it and `--port`, not formatted and re-parsed (#147).
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner command-line options, not an SRS requirement)
     #[test]
     fn cli_parses_an_ipv6_host_and_builds_the_bind_address() {
         let cli =
@@ -496,7 +496,7 @@ mod tests {
 
     /// The `--port` and `--host` help says what they do: they are the bind
     /// address, not overrides of a configuration field (the config has none).
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner command-line options, not an SRS requirement)
     #[test]
     fn cli_help_describes_the_bind_flags_without_claiming_config_overrides() {
         use clap::CommandFactory as _;

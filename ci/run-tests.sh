@@ -14,7 +14,9 @@
 # if COVERAGE_FAIL_UNDER is set and the Orchestrator's line coverage is below it
 # (the release gate: measured on every merge, enforced at the tag), or if
 # MATRIX_GATE is set to the release version and a Test requirement planned up
-# to that release has no passing test (the requirements release gate).
+# to that release has no test that ran and passed in the gated job (the
+# requirements release gate; a `#[ignore]`d test counts only when the JUnit of
+# the job that ran it is supplied in EXTRA_JUNIT).
 set -uo pipefail
 
 # The target dir is a persistent cache shared by all CI runs. --no-report does
@@ -54,10 +56,25 @@ if [ -f "$JUNIT" ]; then
 fi
 
 # Fulfilment matrix from the tests' `/// Verifies:` lines and their results,
-# against the SRS requirement list (ci/requirements.csv). Fails the job if a
-# test names no requirement or one the SRS does not have; at a release tag
-# (MATRIX_GATE), also if a planned Test requirement has no passing test.
-python3 ci/fulfilment-matrix.py --junit "$JUNIT" --requirements ci/requirements.csv \
+# against the SRS requirement list (ci/requirements.csv). A requirement is
+# `verified` only when a test tagged with it ran and passed in this job; tests
+# skipped here (`#[ignore]`, e.g. the Docker end-to-end suite) are reported in
+# a separate category and only count when the report of the job that ran them
+# is supplied in EXTRA_JUNIT (space-separated JUnit paths, passed as
+# --extra-junit). Fails the job if a test names no requirement or one the SRS
+# does not have; at a release tag (MATRIX_GATE), also if a planned Test
+# requirement has no passing test.
+extra_junit_args=()
+for f in ${EXTRA_JUNIT:-}; do
+  if [ -f "$f" ]; then
+    extra_junit_args+=(--extra-junit "$f")
+  else
+    echo "EXTRA_JUNIT names $f, which does not exist" >&2
+    status=1
+  fi
+done
+python3 ci/fulfilment-matrix.py --junit "$JUNIT" "${extra_junit_args[@]}" \
+  --requirements ci/requirements.csv \
   ${MATRIX_GATE:+--release-gate "$MATRIX_GATE"} \
   --json fulfilment-matrix.json --markdown fulfilment-matrix.md \
   --summary fulfilment-summary.md || status=1

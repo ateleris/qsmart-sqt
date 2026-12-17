@@ -113,21 +113,21 @@ mod tests {
         b.body(Body::empty()).unwrap()
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-006
     #[tokio::test]
     async fn protected_route_without_header_returns_401() {
         let resp = app("secret").oneshot(get_req("/protected", None)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-006
     #[tokio::test]
     async fn protected_route_with_wrong_token_returns_401() {
         let resp = app("secret").oneshot(get_req("/protected", Some("Bearer nope"))).await.unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-006
     #[tokio::test]
     async fn protected_route_with_correct_token_passes() {
         let resp =
@@ -135,7 +135,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-006
     #[tokio::test]
     async fn protected_route_with_non_bearer_scheme_returns_401() {
         let resp =
@@ -143,7 +143,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-006
     #[tokio::test]
     async fn health_route_is_unauthenticated() {
         let resp = app("secret").oneshot(get_req("/health", None)).await.unwrap();
@@ -155,7 +155,7 @@ mod tests {
     /// The `Authorization` header is parsed as RFC 9110 defines it (#147): the
     /// scheme name in any letter case, one or more spaces after it, optional
     /// surrounding whitespace around the token — and nothing else is accepted.
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-006
     #[test]
     fn the_bearer_scheme_is_matched_case_insensitively_with_one_or_more_spaces() {
         for header in [
@@ -192,7 +192,7 @@ mod tests {
     /// A token is compared whole: a prefix, a suffix or a token of another
     /// length is not the token (#147). The comparison itself is constant time
     /// over the bytes ([`tokens_match`], `subtle`).
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-006
     #[tokio::test]
     async fn only_the_whole_token_is_accepted() {
         let app = app("s3cr3t-token");
@@ -214,7 +214,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-006
     #[test]
     fn tokens_match_requires_equal_bytes_of_equal_length() {
         assert!(tokens_match("secret", "secret"));

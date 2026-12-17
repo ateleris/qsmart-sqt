@@ -2908,13 +2908,19 @@ tool containers, not by a Reporter-side crate.
 Clippy is configured per crate: `pedantic = warn` with `module_name_repetitions`
 and `must_use_candidate` allowed (SRS-QUAL-001).
 
-**Quality gates (CI, `.github/workflows/rust.yml`)**: `cargo clippy --workspace
--- -D warnings` (static-analysis gate, SRS-QUAL-001), `cargo fmt --check`
-against `rustfmt.toml` (code-style gate, SRS-QUAL-002 — still advisory,
-`continue-on-error: true`, which SRS-CDR-003 does not allow), and the test suite
-under `cargo llvm-cov` with nextest (`ci/run-tests.sh`, SRS-QUAL-003). SQT-TN-AP
-additionally plans `cargo-deny` (licence gate), `cargo-audit` (advisories) and a
-`rust-toolchain.toml` toolchain pin; none of the three is in the repository yet.
+**Quality gates (CI, `.github/workflows/rust.yml` and `release.yml`)**:
+`cargo clippy --workspace --all-targets -- -D warnings` (static-analysis gate,
+SRS-QUAL-001), `cargo fmt --all -- --check` against `rustfmt.toml` (code-style
+gate, SRS-QUAL-002), the test suite under `cargo llvm-cov` with nextest
+(`ci/run-tests.sh`, SRS-QUAL-003), `ci/supply-chain.sh` (cargo-deny licences and
+advisories, cargo-audit, SPDX headers, SBOM) and the Docker end-to-end job
+against the reference Runner (SRS-VAL-001, SRS-QUAL-003). The requirements
+fulfilment matrix (`ci/fulfilment-matrix.py`) reads the tests' `/// Verifies:`
+lines and the nextest JUnit report: a requirement is `verified` only when a test
+carrying its UID ran and passed in the gated job; `#[ignore]`d tests count in a
+separate `verified by a separate job` category, which the release gate accepts
+only when the report of the job that ran them is supplied (`--extra-junit`; the
+release workflow runs the end-to-end job first and passes `EXTRA_JUNIT`).
 
 The language choice answers SRS-DES-001 (statically typed, memory-safe without a
 managed runtime, single self-contained executable); the ADD ("Portability and

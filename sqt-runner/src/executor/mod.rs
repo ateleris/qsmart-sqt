@@ -448,7 +448,7 @@ mod tests {
             .unwrap();
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner job-workspace clean-up, internal to the Runner)
     #[test]
     fn a_missing_or_ordinary_workspace_is_removed_without_the_fallback() {
         let dir = tempfile::tempdir().unwrap();
@@ -466,7 +466,7 @@ mod tests {
         assert!(!called.get(), "no fallback for a directory the Runner may delete");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner job-workspace clean-up, internal to the Runner)
     #[test]
     fn a_refused_removal_falls_back_and_then_removes_the_workspace() {
         let dir = tempfile::tempdir().unwrap();
@@ -484,7 +484,7 @@ mod tests {
         assert!(!ws.exists(), "the workspace must be gone afterwards");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner job-workspace clean-up, internal to the Runner)
     #[test]
     fn a_failing_fallback_is_reported() {
         let dir = tempfile::tempdir().unwrap();

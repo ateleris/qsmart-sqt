@@ -1187,7 +1187,7 @@ mod tests {
     /// Every tool container is isolated: no network, no capabilities, no
     /// privilege escalation, a non-root user, and bounded memory and
     /// processes (#145).
-    /// Verifies: SRS-RES-002, SRS-INST-001
+    /// Verifies: SRS-RES-002
     #[test]
     fn every_container_is_isolated_and_bounded() {
         let args = spec_with(vec![]).docker_args("sqt-1", &ContainerSettings::default());
@@ -1208,7 +1208,7 @@ mod tests {
 
     /// The configured limits reach `docker run`, the network and the user
     /// included (#145).
-    /// Verifies: SRS-RES-002, SRS-INST-001
+    /// Verifies: SRS-RES-002
     #[test]
     fn configured_container_limits_reach_docker_run() {
         let settings = ContainerSettings {
@@ -1232,7 +1232,7 @@ mod tests {
 
     /// The Valgrind container gets its configured file-descriptor limit as
     /// `--ulimit nofile=N:N`; containers without one get no `--ulimit` (#149).
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn ulimit_nofile_reaches_docker_run_when_configured() {
         let mut spec = spec_with(vec![]);

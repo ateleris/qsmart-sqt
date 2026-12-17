@@ -62,7 +62,7 @@ fn parse_outputs(text: &str) -> Vec<serde_json::Value> {
 mod tests {
     use super::*;
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-REL-004
     #[test]
     fn json_array_stdout_becomes_outputs_vector() {
         let out = build_job_output("classification", br#"[{"label":"cat"},{"label":"dog"}]"#, true);
@@ -73,7 +73,7 @@ mod tests {
         assert_eq!(out.output_type, "classification");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-REL-004
     #[test]
     fn single_json_object_becomes_one_element_vector() {
         let out = build_job_output("regression", br#"{"prediction":0.87}"#, true);
@@ -82,7 +82,7 @@ mod tests {
         assert_eq!(outputs[0]["prediction"], 0.87);
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-REL-004
     #[test]
     fn non_json_stdout_is_wrapped_as_string() {
         let out = build_job_output("raw", b"hello world\n", true);
@@ -92,7 +92,7 @@ mod tests {
 
     /// A binary that prints nothing still yields an output block: an empty
     /// `outputs`, the checksum of `[]` and `result_consistent` (#57).
-    /// Verifies: SRS-INST-001, SRS-REL-004
+    /// Verifies: SRS-REL-004
     #[test]
     fn empty_or_whitespace_stdout_yields_an_empty_output() {
         for stdout in [&b""[..], b"   \n\t "] {
@@ -130,7 +130,7 @@ mod tests {
         assert_eq!(checksum, "5b165c22ccb96ef5523a2be70faf115cb4f49fccc665246f2e1a1624bd6b853f");
     }
 
-    /// Verifies: SRS-INST-001, SRS-REL-004
+    /// Verifies: SRS-REL-004
     #[test]
     fn identical_bytes_share_a_checksum() {
         let a = build_job_output("x", b"same output", true);

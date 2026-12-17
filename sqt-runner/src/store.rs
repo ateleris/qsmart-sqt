@@ -140,7 +140,7 @@ mod tests {
         }
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner job-store internals, not an SRS requirement)
     #[test]
     fn job_state_new_sets_accepted_status() {
         let req = make_request(WorkloadType::ImageClassification, 1);
@@ -148,7 +148,7 @@ mod tests {
         assert_eq!(job.status, JobStatus::Accepted);
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner job-store internals, not an SRS requirement)
     #[test]
     fn job_state_new_copies_fields_from_request() {
         let mut tags = HashMap::new();
@@ -164,7 +164,7 @@ mod tests {
         assert_eq!(job.tags, Some(tags));
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner job-store internals, not an SRS requirement)
     #[test]
     fn job_state_new_optional_fields_are_none() {
         let req = make_request(WorkloadType::Regression, 1);
@@ -175,7 +175,7 @@ mod tests {
         assert!(job.metrics.is_none());
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner job-store internals, not an SRS requirement)
     #[test]
     fn new_store_is_empty() {
         let store = new_store();
@@ -196,7 +196,7 @@ mod tests {
         (jobs, ids)
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner job-store internals, not an SRS requirement)
     #[test]
     fn queue_position_counts_the_jobs_waiting_ahead() {
         use JobStatus::{Accepted, Complete, Running};
@@ -209,7 +209,7 @@ mod tests {
         assert_eq!(queue_position(&jobs, "unknown"), None);
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner job-store internals, not an SRS requirement)
     #[test]
     fn eviction_drops_only_the_oldest_finished_jobs() {
         use JobStatus::{Accepted, Complete, Failed, Running};
