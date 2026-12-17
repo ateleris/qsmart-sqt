@@ -41,8 +41,16 @@ pub struct ConfigSummary {
     /// Name of the bearer-token env var, or `null` when unauthenticated.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_env: Option<String>,
-    /// Concurrency limit from the configuration.
+    /// Concurrency bound the run actually used: the configured bound, lowered
+    /// to the Runner's declared `max_concurrent_jobs` (SRS-PERF-002).
     pub max_concurrent_jobs: u32,
+    /// The configured bound (`runner.max_concurrent_jobs`), before the
+    /// Runner's declaration lowered it.
+    pub max_concurrent_jobs_configured: u32,
+    /// The bound the Runner declared in `GET /api/v1/version`, or absent when
+    /// it made no statement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runner_max_concurrent_jobs: Option<u32>,
 }
 
 /// Provenance information recorded at the start of every qualification run.
@@ -851,6 +859,8 @@ mod tests {
                 runner_url: "http://localhost:8080".to_string(),
                 token_env: None,
                 max_concurrent_jobs: 8,
+                max_concurrent_jobs_configured: 8,
+                runner_max_concurrent_jobs: None,
             },
         }
     }
@@ -1255,6 +1265,22 @@ mod tests {
         assert_eq!(parsed["provenance"]["sqt_version"], "0.5.0");
         assert_eq!(parsed["provenance"]["runner_version"], "1.2.3");
         assert_eq!(parsed["provenance"]["runner_target_id"], "test-target");
+    }
+
+    /// Verifies: SRS-PERF-002, SRS-DATA-003
+    #[test]
+    fn config_summary_records_effective_configured_and_declared_concurrency() {
+        let run_result = make_run_result(vec![passing_spec_result("REQ-001", "/bin/app")]);
+        let mut provenance = make_provenance();
+        provenance.config_summary.max_concurrent_jobs = 1;
+        provenance.config_summary.max_concurrent_jobs_configured = 8;
+        provenance.config_summary.runner_max_concurrent_jobs = Some(1);
+        let report = Report::from_run_result(&run_result, provenance);
+        let json = serde_json::to_value(&report).expect("serialize");
+        let cfg = &json["provenance"]["config_summary"];
+        assert_eq!(cfg["max_concurrent_jobs"], 1, "the bound the run used");
+        assert_eq!(cfg["max_concurrent_jobs_configured"], 8, "the configured bound");
+        assert_eq!(cfg["runner_max_concurrent_jobs"], 1, "the Runner-declared bound");
     }
 
     /// Verifies: SRS-FUNC-009

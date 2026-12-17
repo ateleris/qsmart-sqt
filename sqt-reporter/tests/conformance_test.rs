@@ -8,7 +8,7 @@
 //! (SRS-OPS-008).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Write as _,
     io::Write as _,
     sync::{
@@ -33,10 +33,18 @@ use tokio_util::sync::CancellationToken;
 /// What the mock Runner saw and how it behaves.
 struct Mock {
     api_version: &'static str,
+    /// What `/version` declares for `max_concurrent_jobs` (SRS-PERF-002).
+    max_concurrent_jobs: Option<u32>,
     /// Polls of a job before it reports `complete`; `usize::MAX` never does.
     complete_after: usize,
+    /// How long a status poll takes before it answers, so that overlapping
+    /// jobs are observable in `max_in_flight`.
+    poll_delay: Duration,
     submitted: AtomicUsize,
     polls: Mutex<HashMap<String, usize>>,
+    /// Jobs submitted but not yet terminal, and the most ever at once.
+    in_flight: Mutex<HashSet<String>>,
+    max_in_flight: AtomicUsize,
 }
 
 fn status(job_id: &str, status: JobStatus) -> JobStatusResponse {
@@ -67,17 +75,19 @@ fn status(job_id: &str, status: JobStatus) -> JobStatusResponse {
 
 async fn spawn(mock: Arc<Mock>) -> String {
     let (m1, m2, m3) = (mock.clone(), mock.clone(), mock.clone());
+    let api_version = m1.api_version;
+    let declared = m1.max_concurrent_jobs;
     let app = Router::new()
         .route(
             "/api/v1/version",
             get(move || async move {
                 Json(VersionResponse {
-                    api_version: m1.api_version.into(),
+                    api_version: api_version.into(),
                     runner_version: "0.1.0-test".into(),
                     target_id: "test-x86".into(),
                     os: "linux".into(),
                     toolchain_versions: HashMap::new(),
-                    max_concurrent_jobs: None,
+                    max_concurrent_jobs: declared,
                 })
             }),
         )
@@ -89,8 +99,14 @@ async fn spawn(mock: Arc<Mock>) -> String {
             "/api/v1/jobs",
             post(move || async move {
                 let n = m2.submitted.fetch_add(1, Ordering::SeqCst) + 1;
+                let job_id = format!("job-{n}");
+                {
+                    let mut live = m2.in_flight.lock().unwrap();
+                    live.insert(job_id.clone());
+                    m2.max_in_flight.fetch_max(live.len(), Ordering::SeqCst);
+                }
                 Json(JobAccepted {
-                    job_id: format!("job-{n}"),
+                    job_id,
                     status: sqt_types::AcceptedStatus::Accepted,
                     queue_position: 0,
                     created_at: "2026-01-01T00:00:00Z".into(),
@@ -100,6 +116,9 @@ async fn spawn(mock: Arc<Mock>) -> String {
         .route(
             "/api/v1/jobs/{job_id}",
             get(move |Path(job_id): Path<String>| async move {
+                if !m3.poll_delay.is_zero() {
+                    tokio::time::sleep(m3.poll_delay).await;
+                }
                 let polls = {
                     let mut p = m3.polls.lock().unwrap();
                     let n = p.entry(job_id.clone()).or_default();
@@ -111,6 +130,9 @@ async fn spawn(mock: Arc<Mock>) -> String {
                 } else {
                     JobStatus::Running
                 };
+                if s.is_terminal() {
+                    m3.in_flight.lock().unwrap().remove(&job_id);
+                }
                 Json(status(&job_id, s))
             }),
         );
@@ -120,13 +142,33 @@ async fn spawn(mock: Arc<Mock>) -> String {
     format!("http://{addr}")
 }
 
-fn mock(api_version: &'static str, complete_after: usize) -> Arc<Mock> {
+fn mock_with(
+    api_version: &'static str,
+    max_concurrent_jobs: Option<u32>,
+    complete_after: usize,
+    poll_delay: Duration,
+) -> Arc<Mock> {
     Arc::new(Mock {
         api_version,
+        max_concurrent_jobs,
         complete_after,
+        poll_delay,
         submitted: AtomicUsize::new(0),
         polls: Mutex::new(HashMap::new()),
+        in_flight: Mutex::new(HashSet::new()),
+        max_in_flight: AtomicUsize::new(0),
     })
+}
+
+fn mock(api_version: &'static str, complete_after: usize) -> Arc<Mock> {
+    mock_with(api_version, None, complete_after, Duration::ZERO)
+}
+
+/// A mock Runner that declares it runs `max_concurrent_jobs` jobs at once
+/// (SRS-PERF-002), completes each job on its first poll, and counts how many
+/// jobs were in flight at once.
+fn mock_declaring(api_version: &'static str, max_concurrent_jobs: u32) -> Arc<Mock> {
+    mock_with(api_version, Some(max_concurrent_jobs), 0, Duration::from_millis(100))
 }
 
 /// A configuration with one spec per workload type in `workloads`, each with
@@ -159,6 +201,37 @@ fn client_for(cfg: &config::SqtConfig) -> api::ApiClient {
     api::ApiClient::new(&cfg.runner.url, None, (&cfg.runner).into()).unwrap()
 }
 
+/// A configuration with `jobs` distinct jobs (one specification per distinct
+/// input) and the given `max_concurrent_jobs`.
+fn config_with_jobs(
+    url: &str,
+    dir: &std::path::Path,
+    jobs: usize,
+    max_concurrent_jobs: u32,
+) -> config::SqtConfig {
+    let mut files = String::new();
+    for i in 0..jobs {
+        let spec = dir.join(format!("j{i}.spec.yaml"));
+        std::fs::write(
+            &spec,
+            format!(
+                "requirement_uid: REQ-J-{i}\nuse_case: regression\ninput: in-{i}.bin\nconstraints:\n  - metric: return_code\n    operator: eq\n    value: 0\n"
+            ),
+        )
+        .unwrap();
+        let _ = writeln!(files, "    - \"{}\"", spec.display());
+    }
+    let cfg = dir.join("sqt-reporter.yaml");
+    let mut f = std::fs::File::create(&cfg).unwrap();
+    write!(
+        f,
+        "project:\n  name: C\n  version: \"1.0\"\ntest_specs:\n  files:\n{files}runner:\n  url: \"{url}\"\n  max_concurrent_jobs: {max_concurrent_jobs}\n  retry_max: 0\n  retry_backoff_initial_secs: 0\n  poll_interval_initial_secs: 1\n  poll_interval_max_secs: 1\nreport:\n  output_dir: \"{}\"\n",
+        dir.join("out").display()
+    )
+    .unwrap();
+    config::load_config(&cfg).unwrap()
+}
+
 fn load(cfg: &config::SqtConfig) -> Vec<specs::TestSpec> {
     specs::loader::load_specs(&cfg.test_specs.files, cfg.runner.job_timeout_secs).unwrap()
 }
@@ -175,6 +248,106 @@ async fn preflight_refuses_an_incompatible_contract_version() {
 
     assert!(result.is_err(), "pre-flight must fail on contract major version 2");
     assert_eq!(m.submitted.load(Ordering::SeqCst), 0);
+}
+
+/// Verifies: SRS-IF-007
+#[tokio::test]
+async fn a_run_refuses_a_runner_that_declares_zero_concurrency() {
+    // The contract says `minimum: 1`, so a declared 0 is a non-conformant
+    // `/version` response and must stop the run before any job is submitted.
+    let m = mock_with("2.1", Some(0), 0, Duration::ZERO);
+    let url = spawn(m.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_for(&url, dir.path(), &["regression"]);
+    let specs = load(&cfg);
+    let client = client_for(&cfg);
+    let mut store =
+        evidence::EvidenceStore::new(evidence::RunDir::create(&cfg.report.output_dir).unwrap())
+            .unwrap();
+
+    let err = orchestrator::run(&specs, &client, &cfg, CancellationToken::new(), &mut store)
+        .await
+        .expect_err("a declared 0 is non-conformant");
+    assert!(format!("{err:#}").contains("max_concurrent_jobs"), "{err:#}");
+    assert_eq!(m.submitted.load(Ordering::SeqCst), 0, "no job is submitted");
+}
+
+/// Verifies: SRS-IF-007, SRS-OPS-007
+#[tokio::test]
+async fn preflight_refuses_a_runner_that_declares_zero_concurrency() {
+    let m = mock_with("2.1", Some(0), 0, Duration::ZERO);
+    let url = spawn(m.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_for(&url, dir.path(), &["regression"]);
+
+    let result = preflight::preflight(&cfg, &client_for(&cfg)).await;
+
+    assert!(result.is_err(), "pre-flight must fail on a non-conformant /version");
+    assert_eq!(m.submitted.load(Ordering::SeqCst), 0);
+}
+
+/// Verifies: SRS-PERF-002
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_holds_the_bound_the_runner_declares() {
+    // Eight jobs are configured, but the Runner says it runs one at a time.
+    let m = mock_declaring("2.1", 1);
+    let url = spawn(m.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_with_jobs(&url, dir.path(), 8, 8);
+    let specs = load(&cfg);
+    let client = client_for(&cfg);
+    let mut store =
+        evidence::EvidenceStore::new(evidence::RunDir::create(&cfg.report.output_dir).unwrap())
+            .unwrap();
+
+    let (result, provenance) =
+        orchestrator::run(&specs, &client, &cfg, CancellationToken::new(), &mut store)
+            .await
+            .unwrap();
+
+    assert_eq!(result.results.len(), 8, "every configured job ran");
+    assert!(result.results.iter().all(|r| r.passed), "every job completed");
+    assert_eq!(
+        m.max_in_flight.load(Ordering::SeqCst),
+        1,
+        "the declared bound of 1 must keep the jobs from overlapping on the Runner"
+    );
+
+    // The report records the effective bound actually used, the configured one
+    // and the Runner's declaration.
+    let report = report::Report::from_run_result(&result, provenance);
+    let json = serde_json::to_value(&report).unwrap();
+    let summary = &json["provenance"]["config_summary"];
+    assert_eq!(summary["max_concurrent_jobs"], 1, "the bound the run used");
+    assert_eq!(summary["max_concurrent_jobs_configured"], 8, "the configured bound");
+    assert_eq!(summary["runner_max_concurrent_jobs"], 1, "the Runner-declared bound");
+}
+
+/// Verifies: SRS-PERF-001, SRS-PERF-002
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_concurrency_probe_sees_jobs_overlap_when_the_bound_allows_it() {
+    // The control for the test above: with a bound of 8 the same probe must see
+    // the jobs overlap, so a probe that always reads 1 cannot pass it.
+    let m = mock_declaring("2.1", 8);
+    let url = spawn(m.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_with_jobs(&url, dir.path(), 8, 8);
+    let specs = load(&cfg);
+    let client = client_for(&cfg);
+    let mut store =
+        evidence::EvidenceStore::new(evidence::RunDir::create(&cfg.report.output_dir).unwrap())
+            .unwrap();
+
+    let (result, _) =
+        orchestrator::run(&specs, &client, &cfg, CancellationToken::new(), &mut store)
+            .await
+            .unwrap();
+
+    assert_eq!(result.results.len(), 8);
+    assert!(
+        m.max_in_flight.load(Ordering::SeqCst) > 1,
+        "with a bound of 8 the probe must observe overlapping jobs"
+    );
 }
 
 /// Verifies: SRS-OPS-003, SRS-FUNC-009

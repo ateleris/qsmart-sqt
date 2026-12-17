@@ -20,7 +20,7 @@ runner:
   # ca_cert: certs/runner-ca.pem    # optional: PEM CA certificate of an https:// Runner from a private CA
 
   # Optional tuning (values shown are the defaults; allowed range after #):
-  # max_concurrent_jobs: 8          # >= 1
+  # max_concurrent_jobs: 8          # >= 1; the Reporter also never exceeds the Runner's declared bound
   # job_timeout_secs: 300           # >= 1
   # retry_max: 3                    # 0..=10
   # retry_backoff_initial_secs: 1   # 0..=60, doubles per retry

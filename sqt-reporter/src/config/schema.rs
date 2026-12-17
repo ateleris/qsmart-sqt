@@ -40,7 +40,10 @@ pub struct RunnerConfig {
     /// Name of the environment variable holding the bearer token (SRS-IF-006);
     /// `None` to run unauthenticated.
     pub token_env: Option<String>,
-    /// Jobs in flight at once (SRS-PERF-002); at least 1, default 8.
+    /// Upper bound on jobs in flight at once (SRS-PERF-002); at least 1,
+    /// default 8. The Reporter never keeps more jobs in flight than the bound
+    /// the Runner declares in `/version`, so a serial Runner gets one job at a
+    /// time even when more are configured.
     #[serde(default = "default_max_concurrent_jobs")]
     pub max_concurrent_jobs: u32,
     /// Default per-job timeout in seconds, for specifications that set none

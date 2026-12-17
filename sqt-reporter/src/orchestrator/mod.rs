@@ -309,7 +309,14 @@ fn build_provenance(version: &VersionResponse, config: &SqtConfig) -> RunProvena
         config_summary: ConfigSummary {
             runner_url: config.runner.url.clone(),
             token_env: config.runner.token_env.clone(),
-            max_concurrent_jobs: config.runner.max_concurrent_jobs,
+            // The bound the run uses: the configured one, lowered to what the
+            // Runner declares it executes at once (SRS-PERF-002).
+            max_concurrent_jobs: jobs_in_flight(
+                config.runner.max_concurrent_jobs,
+                version.max_concurrent_jobs,
+            ),
+            max_concurrent_jobs_configured: config.runner.max_concurrent_jobs,
+            runner_max_concurrent_jobs: version.max_concurrent_jobs,
         },
     }
 }
@@ -627,7 +634,10 @@ fn requested_outcome(
 /// How many jobs to keep in flight: the configured bound (SRS-PERF-002),
 /// lowered to what the Runner declares it executes at the same time. More
 /// would only queue on the Runner, and queued time counts against the
-/// client-side poll timeout. A declared 0 is not meaningful and is ignored.
+/// client-side poll timeout. A Runner that declares 0 is a non-conformant
+/// `/version` response, refused by [`crate::api::client`] before this point
+/// (SRS-IF-007), so a `Some(0)` cannot reach here; the configured bound is
+/// the fallback.
 fn jobs_in_flight(configured: u32, runner_declares: Option<u32>) -> u32 {
     match runner_declares {
         Some(n) if n >= 1 => configured.min(n),
@@ -1719,7 +1729,10 @@ mod tests {
         assert_eq!(jobs_in_flight(8, None), 8, "no declaration: the configured bound");
         assert_eq!(jobs_in_flight(8, Some(1)), 1, "a serial Runner gets one job at a time");
         assert_eq!(jobs_in_flight(2, Some(4)), 2, "never more than configured");
-        assert_eq!(jobs_in_flight(8, Some(0)), 8, "a declared 0 is ignored");
+        // A declared 0 never reaches this function: the client refuses it as a
+        // non-conformant /version response (SRS-IF-007). If it did, the
+        // configured bound is the fallback.
+        assert_eq!(jobs_in_flight(8, Some(0)), 8, "unreachable: 0 is refused earlier (SRS-IF-007)");
     }
 
     /// Verifies: SRS-PERF-001, SRS-PERF-002

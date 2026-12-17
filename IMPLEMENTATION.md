@@ -86,8 +86,9 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
 - **Orchestrator** (`orchestrator/mod.rs`): version-compatibility gate at session
   start (SRS-IF-008); groups specs by (workload type, input, measurement
   settings) into jobs; submits and polls the
-  jobs concurrently, holding a `max_concurrent_jobs` permit from submit to
-  completion (SRS-PERF-001/002), then evaluates; INFRA_ERROR outcome category,
+  jobs concurrently, holding a permit from submit to completion under a bound
+  that is the configured `max_concurrent_jobs` lowered to the Runner's declared
+  `max_concurrent_jobs` (SRS-PERF-001/002), then evaluates; INFRA_ERROR outcome category,
   including a failed submit, that does not abort the run (SRS-OPS-006); after a
   successful primary job, one tooling job per instrumentation a spec needs
   (valgrind, asan, gprof, coverage), and NOT_SUPPORTED for one the Runner

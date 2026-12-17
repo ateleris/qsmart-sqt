@@ -185,6 +185,8 @@ async fn one_failing_workload_type_fails_the_requirement() {
                 runner_url: url.clone(),
                 token_env: None,
                 max_concurrent_jobs: 1,
+                max_concurrent_jobs_configured: 1,
+                runner_max_concurrent_jobs: None,
             },
         },
     );
@@ -223,6 +225,8 @@ async fn spec_with_use_case_submits_exactly_one_job() {
                 runner_url: url,
                 token_env: None,
                 max_concurrent_jobs: 1,
+                max_concurrent_jobs_configured: 1,
+                runner_max_concurrent_jobs: None,
             },
         },
     ))
