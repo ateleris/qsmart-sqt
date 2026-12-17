@@ -10,7 +10,7 @@
 //! directory as the Runner's declared requirements. Its timing and memory
 //! figures are functional evidence, not normative for a target platform.
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{net::IpAddr, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use axum::{
     Router,
@@ -66,16 +66,43 @@ fn now_iso() -> String {
     jiff::Timestamp::now().to_string()
 }
 
-/// Warn when the Runner serves plain HTTP on an address other machines can
-/// reach. The contract is carried over TLS (SRS-IF-010); without a `tls:`
-/// section that takes a TLS-terminating proxy in front of the Runner.
-fn warn_if_plain_http_is_exposed(addr: SocketAddr) {
-    if !addr.ip().is_loopback() {
-        tracing::warn!(
-            "serving PLAIN HTTP on {addr}, which other machines can reach: the Runner API \
-             contract requires TLS (SRS-IF-010) — add a `tls:` section to the configuration, \
-             or put a TLS-terminating proxy in front of the Runner"
-        );
+/// Whether `ip` is the local machine: a loopback address, the IPv4-mapped
+/// IPv6 loopback included, so it matches the Reporter's transport rule
+/// (`check_transport`, SRS-IF-010).
+fn is_loopback_bind(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// Refuse to serve plain HTTP on a bind address other machines can reach. The
+/// contract is carried over TLS (SRS-IF-010); a non-loopback bind therefore
+/// needs a `tls:` section. A TLS-terminating proxy works with a Runner bound
+/// to a loopback address. `0.0.0.0` and `::` are non-loopback.
+///
+/// Returns the operator-facing error when plain HTTP would be exposed on
+/// `addr`, and `None` when `addr` is a loopback address.
+fn plain_http_bind_error(addr: SocketAddr) -> Option<String> {
+    if is_loopback_bind(addr.ip()) {
+        return None;
+    }
+    Some(format!(
+        "refusing to serve plain HTTP on {addr}, which other machines can reach: the Runner \
+         API contract requires TLS (SRS-IF-010) — add a `tls:` section to the configuration, \
+         or bind a loopback address (behind a TLS-terminating proxy if other machines need \
+         the Runner)"
+    ))
+}
+
+/// Refuse to start when plain HTTP would be exposed on `addr` (SRS-IF-010),
+/// before any socket is bound.
+fn refuse_plain_http_exposure(addr: SocketAddr, has_tls: bool) {
+    if !has_tls && let Some(err) = plain_http_bind_error(addr) {
+        eprintln!("{err}");
+        std::process::exit(1);
     }
 }
 
@@ -269,13 +296,35 @@ async fn main() {
 
     let addr: SocketAddr = format!("{}:{}", cli.host, cli.port).parse().expect("invalid host:port");
 
+    // Plain HTTP may only reach a loopback bind (SRS-IF-010).
+    refuse_plain_http_exposure(addr, tls_config.is_some());
+
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     if let Some(tls_config) = tls_config {
         tracing::info!("sqt-runner listening on https://{addr}");
         tls::serve(listener, app, tls_config).await;
     } else {
-        warn_if_plain_http_is_exposed(addr);
         tracing::info!("sqt-runner listening on http://{addr}");
         axum::serve(listener, app).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use super::plain_http_bind_error;
+
+    /// Verifies: SRS-IF-010
+    #[test]
+    fn plain_http_is_refused_on_a_non_loopback_bind() {
+        for addr in ["0.0.0.0:3000", "[::]:3000", "192.168.1.10:3000", "[2001:db8::1]:3000"] {
+            let addr: SocketAddr = addr.parse().unwrap();
+            assert!(plain_http_bind_error(addr).is_some(), "{addr} must be refused");
+        }
+        for addr in ["127.0.0.1:3000", "127.5.6.7:3000", "[::1]:3000", "[::ffff:127.0.0.1]:3000"] {
+            let addr: SocketAddr = addr.parse().unwrap();
+            assert!(plain_http_bind_error(addr).is_none(), "{addr} must be allowed");
+        }
     }
 }

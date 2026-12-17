@@ -364,7 +364,8 @@ test_specs:
 
 # SQT Runner connection + operational tuning
 runner:
-  url: "http://runner-host:8080"     # http:// or https:// (validated at load)
+  url: "https://runner-host:8080"   # https:// for any remote Runner; plain http:// only
+                                     # to the local host (validated at load, SRS-IF-010)
   token_env: "SQT_RUNNER_TOKEN"      # optional: env var holding the bearer token;
                                      # value is redacted from all output (SRS-OPS-005).
                                      # If set, the var must be present and non-empty
@@ -491,7 +492,9 @@ Both components validate on startup, before doing any real work.
 **Reporter** (`SqtConfig::validate`, `sqt-reporter/src/config/schema.rs`): runs
 before the API client is constructed or any network call is made (SRS-FUNC-002).
 It rejects an empty `project.name`/`project.version`, a `runner.url` whose scheme
-is not `http`/`https` (case-insensitive), and an empty `test_specs.files`; when
+is not `http`/`https` (case-insensitive), a plain-HTTP `runner.url` to a host
+other than the local host, whether or not a token is configured (SRS-IF-010), and
+an empty `test_specs.files`; when
 `runner.token_env` is set, the named environment variable must be present and
 non-empty (SRS-IF-006). Relative `test_specs.files` and `report.output_dir` paths
 are resolved against the config file's directory. Each error names the offending
@@ -508,7 +511,9 @@ paths). Startup readiness is then delegated to the execution backend's own
 `preflight()` (for the Docker backend: daemon up, configured images present, the
 binary executable inside the run image) plus a backend-independent check that the
 configured `docs.directory`, if any, exists and is readable. A failing check
-aborts startup before the server binds.
+aborts startup before the server binds. The server also refuses to serve plain
+HTTP on a non-loopback bind address without a `tls:` section (SRS-IF-010); a
+loopback bind needs no TLS.
 
 ---
 
@@ -2643,8 +2648,9 @@ qsmart-sqt/                       # Cargo workspace root (ADD ids: §2.4)
    - Scope is deliberately small: UID, TITLE, STATUS and VERIFICATION of `[REQUIREMENT]` / `[COMPOSITE_REQUIREMENT]` blocks. Extend it only if requirement discovery needs more fields
 
 6. **REST API Authentication** — *decided: bearer token*
-   - Bearer token on every contract operation (SRS-IF-006; `bearerAuth` in `job-api.openapi.yaml`). Reporter: token from the variable named by `runner.token_env`, redacted in all output (`api/client.rs`). Runner: optional `auth.token_env`, middleware in `sqt-runner/src/auth.rs` on every route except `/health`, `401 UNAUTHORIZED` otherwise (§3.1, §5.1)
-   - Transport security is `https://` to the configured endpoint; mTLS is not part of the contract
+   - Bearer token on every contract operation, when the Runner has authentication
+     configured (SRS-IF-006; `bearerAuth` in `job-api.openapi.yaml`). Reporter: token from the variable named by `runner.token_env`, redacted in all output (`api/client.rs`). Runner: optional `auth.token_env`, middleware in `sqt-runner/src/auth.rs` on every route except `/health`, `401 UNAUTHORIZED` otherwise (§3.1, §5.1)
+   - Transport security is `https://` to the configured endpoint, or plain `http://` only to a Runner on the local host; a remote Runner refuses a non-loopback plain bind. mTLS is not part of the contract
 
 7. **Report Template Engine** — *decided: `printpdf`*
    - The PDF summary is rendered with `printpdf` (AD-006, §9.4). Typst and LaTeX/Tectonic were not adopted; either would be a substitution behind `write_pdf` if a richer layout is needed

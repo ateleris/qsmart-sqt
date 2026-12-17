@@ -47,8 +47,8 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
 - **Config** (`config/`): `SqtConfig` (`project`, `test_specs.files`, `runner`,
   `report`); validates before any network call; resolves relative paths; rejects
   empty required fields, bad URL scheme, empty spec list, and a set-but-empty
-  `token_env` (SRS-FUNC-002, SRS-IF-006), and a token with a plain `http://`
-  Runner URL to any host but the local one (SRS-IF-010). Optional
+  `token_env` (SRS-FUNC-002, SRS-IF-006), and a plain `http://` Runner URL to
+  any host but the local one, whether or not a token is configured (SRS-IF-010). Optional
   `runner.ca_cert`: a PEM CA certificate trusted, in addition to the public
   roots, for an `https://` Runner whose certificate comes from a private CA;
   parsed as an X.509 certificate at load, and refused with an `http://` URL.
@@ -169,8 +169,9 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   image.
 - **TLS** (`tls.rs`): with a `tls:` section the Runner serves HTTPS only
   (rustls, ring provider, no OpenSSL), with the configured certificate chain
-  and key, checked at start-up (SRS-IF-010). Without it, plain HTTP, with a
-  warning when bound to a non-loopback address.
+  and key, checked at start-up (SRS-IF-010). Without it, plain HTTP, which is
+  allowed only on a loopback bind; a plain-HTTP bind to any other address is
+  refused at startup before the socket is opened.
 - **Docker helpers** (`docker.rs`): container run with timeout enforcement and
   kill-on-timeout; reader threads avoid pipe-buffer deadlock.
 
@@ -212,9 +213,11 @@ FUNC-023, RES-003, HF-002. Among them:
 **Contract / behaviour:**
 - `input`: the OpenAPI `JobInput` union versus the free-form value the code
   accepts is still a pending contract decision (rest of F-H2).
-- SRS-IF-010 is implemented on the Orchestrator side (a bearer token travels
-  only over `https://`, or over plain `http://` to the local host and never
-  through a proxy) but is in no release of the SQT-TN-AP plan yet (R-10).
+- SRS-IF-010 is implemented on the Orchestrator and the reference Runner: a
+  plain-`http://` Runner URL to any host but the local one is refused, with or
+  without a bearer token and never through a proxy, and the Runner refuses to
+  serve plain HTTP on a non-loopback bind. Still in no release of the
+  SQT-TN-AP plan yet (R-10).
 - Robustness item F-M8 (traceability provenance).
 
 **Dependencies:** cargo-audit reports no vulnerability and no warning (R-7

@@ -15,7 +15,7 @@ test_specs:
     - ./specs/REQ-ML-L-004.sqt.yaml # REQ-ML-L-004: binary size budget
 
 runner:
-  url: http://localhost:3000        # sqt-runner base URL (http:// or https://)
+  url: http://localhost:3000        # https:// for a remote Runner; plain http:// only to the local host
   # token_env: SQT_API_TOKEN        # optional: name of env var holding the bearer token
   # ca_cert: certs/runner-ca.pem    # optional: PEM CA certificate of an https:// Runner from a private CA
 

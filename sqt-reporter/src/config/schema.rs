@@ -35,7 +35,8 @@ pub struct TestSpecsConfig {
 /// The `runner:` block: how to reach the Runner and how to pace the jobs.
 #[derive(Debug, Deserialize)]
 pub struct RunnerConfig {
-    /// Base URL of the Runner; `http://` or `https://`.
+    /// Base URL of the Runner; `http://` only to a Runner on the local host,
+    /// `https://` otherwise (SRS-IF-010).
     pub url: String,
     /// Name of the environment variable holding the bearer token (SRS-IF-006);
     /// `None` to run unauthenticated.
@@ -196,9 +197,9 @@ impl SqtConfig {
     /// # Errors
     ///
     /// Returns an error naming the offending field (SRS-FUNC-002) if a required field is
-    /// empty, `runner.url` has an invalid scheme, `test_specs.files` is empty, a runner
-    /// setting is out of range, the bearer token env var is missing/empty, or a token
-    /// would travel over plain `http://` to a host other than the local one (SRS-IF-010).
+    /// empty, `runner.url` has an invalid scheme, `runner.url` uses plain
+    /// `http://` to a host other than the local one, `test_specs.files` is empty, a runner
+    /// setting is out of range, or the bearer token env var is missing/empty (SRS-IF-010).
     pub fn validate(&mut self, config_dir: &Path) -> Result<()> {
         if self.project.name.is_empty() {
             bail!("project.name must not be empty");
@@ -217,13 +218,15 @@ impl SqtConfig {
             bail!("report.output_dir must not be empty");
         }
         self.runner.validate_ranges()?;
+        // The transport rule holds whether or not a token is configured
+        // (SRS-IF-010): plain HTTP may only reach a Runner on the local host.
+        crate::api::client::check_transport(&self.runner.url)
+            .map_err(|e| anyhow::anyhow!("runner.url: {e:#}"))?;
         // Validate bearer token env var if configured.
         if let Some(ref var_name) = self.runner.token_env {
             if var_name.is_empty() {
                 bail!("runner.token_env must not be empty; omit it to run unauthenticated");
             }
-            crate::api::client::check_token_transport(&self.runner.url)
-                .map_err(|e| anyhow::anyhow!("runner.url: {e:#}"))?;
             match std::env::var(var_name) {
                 Ok(val) if !val.is_empty() => {}
                 _ => {
@@ -738,6 +741,22 @@ report:
         let msg = format!("{:#}", load(yaml).unwrap_err());
         assert!(msg.contains("runner.url"), "error should name the field: {msg}");
         assert!(msg.contains("https://"), "error should say what to use: {msg}");
+    }
+
+    /// Verifies: SRS-IF-010, SRS-FUNC-002
+    #[test]
+    fn plain_http_to_a_remote_runner_rejected_without_a_token() {
+        // The rule is about the transport, not the token: even without
+        // token_env, plain http may only reach the local host.
+        let yaml = config_with("", "./reports")
+            .replace("https://example.com", "http://runner.example:3000");
+        let msg = format!("{:#}", load(&yaml).unwrap_err());
+        assert!(msg.contains("runner.url"), "error should name the field: {msg}");
+        assert!(msg.contains("https://"), "error should say what to use: {msg}");
+        // The local host stays allowed over plain http.
+        let yaml =
+            config_with("", "./reports").replace("https://example.com", "http://127.0.0.1:3000");
+        assert!(load(&yaml).is_ok(), "loopback plain http must be accepted");
     }
 
     fn with_ca_cert(ca_cert: &str) -> String {
