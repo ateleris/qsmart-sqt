@@ -102,6 +102,9 @@ infrastructure-errored or not-supported spec, `2` interrupted.
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — target design.
 - [`IMPLEMENTATION.md`](IMPLEMENTATION.md) — current implementation state.
+- [`sqt-runner/EXTENDING.md`](sqt-runner/EXTENDING.md) — adding a metric
+  collector to the reference Runner (SRS-FUNC-006(b)) and the state of
+  Runner-declared metrics over the API (SRS-FUNC-006(a), #17).
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — branches, checks, test tagging and the release procedure.
 - [`REVIEW_FINDINGS.md`](REVIEW_FINDINGS.md) — backlog and SRS compliance.
 - [`job-api.openapi.yaml`](job-api.openapi.yaml) — the runner ↔ reporter contract.

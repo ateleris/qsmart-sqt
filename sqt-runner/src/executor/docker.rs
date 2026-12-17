@@ -10,19 +10,18 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use sqt_types::{AsanFinding, HardwareInfo, Instrumentation, JobMetrics, JobRequest, Profile};
+use sqt_types::{HardwareInfo, Instrumentation, JobRequest};
 
 use super::{
     BackendDescriptor, BuildFailed, ExecutionOutcome, JobContext, LifecycleBackend, TimedOut,
-    ToolFailed,
 };
 use crate::{
+    collectors::{self, Collected, Evidence},
     config::{BinaryConfig, BuildConfig, ToolConfig},
     docker::{self, DockerRun, Mount, shell_quote},
     tools::{
         analysis_cache::{self, AnalysisCache, FileKeyCache},
-        asan, binary_size, build_cache, coverage, gprof, output_capture, repetition, run_binary,
-        sonarqube, static_analysis, valgrind,
+        asan, build_cache, output_capture, repetition, run_binary,
     },
 };
 
@@ -102,12 +101,6 @@ pub fn resolve_input_path(input: &str, allowed_dirs: &[PathBuf]) -> Result<PathB
     Err(refuse(format!("not under any of {} allowed directories", allowed_dirs.len())))
 }
 
-/// Bound on each measurement tool: Valgrind, coverage, the `ASan` reports,
-/// gprof and static analysis. A job's `timeout_secs` bounds only the
-/// binary's runs (#68), so that a slow tool cannot make the ML-L look too
-/// slow; static analysis runs once per binary anyway (#105).
-const TOOL_TIMEOUT: Duration = Duration::from_mins(10);
-
 /// How long `/health` reuses a Docker readiness check before asking the
 /// daemon again (#148).
 const HEALTH_CHECK_TTL: Duration = Duration::from_secs(10);
@@ -131,18 +124,8 @@ pub struct Prepared {
 /// latter trivially testable. Exposed as
 /// `<DockerExecutor as LifecycleBackend>::RawRun`.
 pub struct RawRun {
-    /// The binary's measured runs, combined.
-    primary: repetition::Repeated,
-    leaks_bytes: Option<i64>,
-    coverage: Option<coverage::Coverage>,
-    binary_size_kb: Option<f64>,
-    /// `(critical, major)` issue counts from `SonarQube`, if queried.
-    sonar_issues: Option<(i64, i64)>,
-    static_warnings: Option<i64>,
-    /// The distinct `ASan` errors, for an `asan` job whose reports were read.
-    asan_findings: Option<Vec<AsanFinding>>,
-    /// The gprof profile of a `gprof` job.
-    profile: Option<Profile>,
+    /// Values and evidence returned by the registered collectors that ran.
+    collected: Vec<Collected>,
 }
 
 impl DockerExecutor {
@@ -475,283 +458,71 @@ impl LifecycleBackend for DockerExecutor {
         Ok(Prepared { binary_config, input })
     }
 
-    /// Phase 2: execute the binary and run every configured analysis tool,
-    /// gathering their raw results. Optional tools fail soft (warn + `None`).
-    //
-    // A flat sequence of independent tool invocations; splitting it would only
-    // scatter the soft-fail handling without aiding readability.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one step per metric collector, run in sequence against the same container set-up"
-    )]
+    /// Phase 2: execute the binary and run every registered collector that
+    /// applies to this job, gathering their raw values. Optional collectors
+    /// fail soft (warn + `null`), as their [`collectors::FailureMode`] says.
     fn run(&self, ctx: &JobContext, prepared: &Prepared) -> Result<RawRun> {
-        let config = &self.tool_config;
-        let binary_config = &prepared.binary_config;
-        let input = prepared.input.as_deref();
-        let workspace = ctx.workspace;
+        // An instrumentation this Runner cannot provide is refused here too,
+        // as before (`instrumentation_plan` is the documented one-place table);
+        // the collectors that serve it come from the registry below.
+        let _plan = instrumentation_plan(&ctx.request.instrumentation, self.tools())?;
         // `timeout_secs` bounds the binary's runs, warm-up included (#68);
         // each run gets what is left. The tools after them have their own
         // bound, `TOOL_TIMEOUT`. Checked arithmetic, so a huge timeout can
         // never panic on `Instant + Duration` (#146).
         let deadline = deadline_after(ctx.timeout)?;
-
-        // --- Execution metrics -----------------------------------------------
-        let run_image = config
-            .run_image
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("no run image configured (tools.run.image)"))?;
-
-        tracing::info!(
-            binary = %binary_config.path,
-            input = ?input,
-            image = %run_image,
-            "running binary"
-        );
-        let primary = run_repeated(ctx, deadline, |budget| {
-            run_binary::collect(run_image, binary_config, input, workspace, budget)
-        })?;
-        tracing::info!(
-            return_code = ?primary.return_code,
-            time_avg_ms = ?primary.time_avg_ms,
-            peak_rss_kb = ?primary.memory_peak_rss_kb,
-            cpu_pct = ?primary.cpu_pct,
-            result_consistent = primary.result_consistent,
-            "run_binary complete"
-        );
-
-        // --- The instrumentation's own tool, only when the job asks for it ---
-        // It fails the job (TOOL_ERROR) when it fails after the binary ran
-        // successfully; the job was asked for its figure (#65).
-        let plan = instrumentation_plan(&ctx.request.instrumentation, self.tools())?;
-        let ran_ok = primary.return_code == Some(0);
-        let leaks_bytes = if plan == InstrumentationPlan::Valgrind
-            && let Some(ref image) = config.valgrind_image
-        {
-            tracing::info!(image = %image, "running valgrind");
-            instrumentation_tool(
-                ran_ok,
-                "valgrind",
-                valgrind::collect(
-                    image,
-                    binary_config,
-                    input,
-                    workspace,
-                    TOOL_TIMEOUT,
-                    config.valgrind_nofile_limit,
-                ),
-            )?
-            .flatten()
-            .map(|leaks| {
-                tracing::info!(leaked_bytes = leaks, "valgrind complete");
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "leaked bytes are a whole number parsed from valgrind output"
-                )]
-                let leaks = leaks as i64;
-                leaks
-            })
-        } else {
-            None
-        };
-
-        // --- ASan reports and gprof profile, for those instrumentations ------
-        let asan_findings = if plan == InstrumentationPlan::AsanReports {
-            instrumentation_tool(ran_ok, "asan", asan::collect(run_image, workspace, TOOL_TIMEOUT))?
-                .inspect(|findings| tracing::info!(errors = findings.len(), "ASan reports read"))
-        } else {
-            None
-        };
-        let profile = if plan == InstrumentationPlan::GprofProfile
-            && let Some(ref build) = self.build_config
-        {
-            tracing::info!(image = %build.image, "reading the gprof profile");
-            instrumentation_tool(
-                ran_ok,
-                "gprof",
-                gprof::collect(&build.image, &binary_config.path, workspace, TOOL_TIMEOUT),
-            )?
-        } else {
-            None
-        };
-
-        // --- Coverage of the gcov-built binary --------------------------------
-        let coverage = if plan == InstrumentationPlan::Coverage
-            && let Some(ref image) = config.coverage_image
-        {
-            tracing::info!(image = %image, "running lcov coverage");
-            instrumentation_tool(
-                ran_ok,
-                "lcov",
-                coverage::collect(
-                    image,
-                    &binary_config.path,
-                    self.build_config.as_ref().and_then(|b| Path::new(&b.source).parent()),
-                    workspace,
-                    TOOL_TIMEOUT,
-                ),
-            )?
-            .inspect(|c| tracing::info!(line_pct = c.line_pct, "coverage complete"))
-        } else {
-            None
-        };
-
-        // --- Binary size (no Docker needed) ----------------------------------
-        tracing::info!(binary = %binary_config.path, "collecting binary size");
-        let binary_size_kb = match binary_size::collect(&binary_config.path) {
-            Ok(size_kb) => {
-                tracing::info!(size_kb, "binary_size complete");
-                Some(size_kb)
-            }
-            Err(e) => {
-                tracing::warn!("binary_size failed: {e:#}");
-                None
-            }
-        };
-
-        // --- Per-content analyses: once per content, then reused (#105) ------
-        // Each key is computed only when its tool is configured (#149): no
-        // hashing of the binary or the source directory for a job that runs no
-        // cached analysis.
+        let cpus = cpu_count(self.hardware.cores, docker::daemon_cpu_count(), local_cpu_count());
         let analysed_file = self.analysed_file();
-
-        // --- Optional: SonarQube ---------------------------------------------
-        let sonar_issues = if let (Some(url), Some(token)) =
-            (&config.sonar_url, &config.sonar_token)
-        {
-            let project_key = sonar_project_key(
-                config.sonar_project_key.as_deref(),
-                self.build_config.as_ref().map(|b| b.source.as_str()),
-                &self.binary_config.path,
-            );
-            let key = match self.file_keys.key(Path::new(analysed_file)) {
-                Ok(file_key) => Some(format!("{url}\0{project_key}\0{file_key}")),
-                Err(e) => {
-                    tracing::warn!("cannot key the sonarqube result, running it uncached: {e:#}");
-                    None
-                }
-            };
-
-            match self.sonar_cache.get_or_run(key.as_deref(), || {
-                tracing::info!(url = %url, project_key = %project_key, "querying sonarqube");
-                sonarqube::collect(
-                    url,
-                    token,
-                    &project_key,
-                    config.sonar_connect_timeout,
-                    config.sonar_request_timeout,
-                    deadline,
-                )
-            }) {
-                Ok((critical, major)) => {
-                    tracing::info!(critical, major, "sonarqube complete");
-                    Some((critical, major))
-                }
-                Err(e) if crate::docker::is_cancelled_error(&e) => return Err(e),
-                Err(e) => {
-                    tracing::warn!("sonarqube failed, skipping static metrics: {e:#}");
-                    None
-                }
-            }
-        } else {
-            None
+        let context = collectors::CollectorContext {
+            request: ctx.request,
+            workspace: ctx.workspace,
+            job_timeout: ctx.timeout,
+            binary_config: &prepared.binary_config,
+            input: prepared.input.as_deref(),
+            tool_config: &self.tool_config,
+            build_config: self.build_config.as_ref(),
+            analysed_file,
+            configured_binary: &self.binary_config.path,
+            cpus,
+            deadline,
+            static_cache: &self.static_cache,
+            sonar_cache: &self.sonar_cache,
+            file_keys: &self.file_keys,
         };
-
-        // --- Optional: static analysis ---------------------------------------
-        let static_warnings = if let Some(ref image) = config.static_image {
-            let analysed_dir = Path::new(analysed_file).parent().unwrap_or(Path::new("/"));
-            let key = match analysis_cache::directory_key(&self.file_keys, analysed_dir) {
-                Ok(dir_key) => Some(format!("{image}\0{dir_key}")),
-                Err(e) => {
-                    tracing::warn!("cannot key the static analysis, running it uncached: {e:#}");
-                    None
-                }
-            };
-            match self.static_cache.get_or_run(key.as_deref(), || {
-                tracing::info!(image = %image, file = %analysed_file, "running static analysis");
-                static_analysis::collect(image, analysed_file, workspace, TOOL_TIMEOUT)
-            }) {
-                Ok(warnings) => {
-                    tracing::info!(warnings, "static_analysis complete");
-                    Some(warnings)
-                }
-                Err(e) if crate::docker::is_cancelled_error(&e) => return Err(e),
-                Err(e) => {
-                    tracing::warn!("static analysis failed: {e:#}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        Ok(RawRun {
-            primary,
-            leaks_bytes,
-            coverage,
-            binary_size_kb,
-            sonar_issues,
-            static_warnings,
-            asan_findings,
-            profile,
-        })
+        let collected = collectors::run_collectors(collectors::builtin(), &context)?;
+        Ok(RawRun { collected })
     }
 
-    /// Phase 3: map raw measurements into the `JobMetrics` DTO and capture the
-    /// binary's stdout as the job's [`sqt_types::JobOutput`]. Pure, no IO.
+    /// Phase 3: map the collectors' values into the `JobMetrics` DTO and
+    /// capture the binary's stdout as the job's [`sqt_types::JobOutput`].
+    /// Pure, no IO.
     /// Consumes `RawRun` by value as the terminal owner of the run's output.
     fn collect(&self, ctx: &JobContext, raw: Self::RawRun) -> Result<ExecutionOutcome> {
-        let (static_critical_issues, static_major_issues) = match raw.sonar_issues {
-            Some((critical, major)) => (Some(critical), Some(major)),
-            None => (None, None),
-        };
+        let metrics = collectors::metrics_from_collected(&raw.collected)?;
+        let mut asan_findings = None;
+        let mut profile = None;
+        let mut run_output = None;
+        for collected in raw.collected {
+            match collected.evidence {
+                Some(Evidence::AsanFindings(findings)) => asan_findings = Some(findings),
+                Some(Evidence::Profile(p)) => profile = Some(p),
+                Some(Evidence::RunOutput { stdout, result_consistent }) => {
+                    run_output = Some((stdout, result_consistent));
+                }
+                None => {}
+            }
+        }
+        let (stdout, result_consistent) = run_output.unwrap_or_default();
 
         // Label the output with the workload's wire name (e.g. "regression").
         let output_type = serde_json::to_value(&ctx.request.use_case)
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_else(|| "output".to_string());
-        let output = Some(output_capture::build_job_output(
-            &output_type,
-            &raw.primary.stdout,
-            raw.primary.result_consistent,
-        ));
-        let metrics = JobMetrics {
-            return_code: raw.primary.return_code,
-            time_avg_ms: raw.primary.time_avg_ms,
-            time_latency_p50_ms: raw.primary.latency_p50_ms,
-            time_latency_p95_ms: raw.primary.latency_p95_ms,
-            time_latency_p99_ms: raw.primary.latency_p99_ms,
-            time_throughput_fps: raw.primary.throughput_fps,
-            memory_peak_rss_kb: raw.primary.memory_peak_rss_kb,
-            memory_avg_rss_kb: raw.primary.memory_avg_rss_kb,
-            cpu_avg_normalized_pct: normalize_cpu_pct(
-                raw.primary.cpu_pct,
-                cpu_count(self.hardware.cores, docker::daemon_cpu_count(), local_cpu_count()),
-            ),
-            memory_leaks_bytes: raw.leaks_bytes,
-            memory_asan_errors: raw
-                .asan_findings
-                .as_ref()
-                .map(|f| i64::try_from(f.len()).unwrap_or(i64::MAX)),
-            coverage_line_pct: raw.coverage.map(|c| c.line_pct),
-            coverage_lines_covered: raw.coverage.map(|c| c.lines_covered),
-            coverage_lines_total: raw.coverage.map(|c| c.lines_total),
-            coverage_function_pct: raw.coverage.and_then(|c| c.function_pct),
-            coverage_branch_pct: raw.coverage.and_then(|c| c.branch_pct),
-            binary_size_kb: raw.binary_size_kb,
-            harness_docker_overhead_ms: raw.primary.docker_overhead_ms,
-            static_critical_issues,
-            static_major_issues,
-            static_warnings: raw.static_warnings,
-            ..Default::default()
-        };
+        let output =
+            Some(output_capture::build_job_output(&output_type, &stdout, result_consistent));
 
-        Ok(ExecutionOutcome {
-            metrics,
-            output,
-            asan_findings: raw.asan_findings,
-            profile: raw.profile,
-        })
+        Ok(ExecutionOutcome { metrics, output, asan_findings, profile })
     }
 
     /// Tool containers run as root and leave root-owned files in the job's
@@ -793,45 +564,11 @@ impl LifecycleBackend for DockerExecutor {
     // override it to release boards, power, etc.
 }
 
-/// The result of the job's instrumentation tool. After a successful run of
-/// the binary its failure fails the job as [`ToolFailed`]: the job was asked
-/// for that figure and nothing explains its absence (#65). After a failed
-/// run the binary may well have left nothing to read, so the figure is just
-/// missing and the job reports the run's `return_code`.
-fn instrumentation_tool<T>(
-    ran_ok: bool,
-    tool: &'static str,
-    result: Result<T>,
-) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        // A cancel that arrived while the tool ran is never swallowed, even
-        // after a failed primary run where the tool's own error is only a
-        // warning (#148).
-        Err(e) if crate::docker::is_cancelled_error(&e) => Err(e),
-        // The contract says a measurement tool that exceeds its own time bound
-        // reports its metric as null, not as a job failure (#149).
-        Err(e) if super::is_container_timeout(&e) => {
-            tracing::warn!(
-                tool,
-                error = %format!("{e:#}"),
-                "the tool exceeded its time bound; its metric is null"
-            );
-            Ok(None)
-        }
-        Err(e) if ran_ok => Err(ToolFailed { tool, message: format!("{e:#}") }.into()),
-        Err(e) => {
-            tracing::warn!("{tool} failed after a failed run, the job reports no figure: {e:#}");
-            Ok(None)
-        }
-    }
-}
-
 /// The `SonarQube` project key the issue counts are queried for (#149): the
 /// configured key when there is one, else a stable key hashed from the source
 /// path in build mode (so two projects built by the same Runner do not all
 /// write to the literal `binary`), else the pre-built binary's file name.
-fn sonar_project_key(
+pub(crate) fn sonar_project_key(
     configured: Option<&str>,
     build_source: Option<&str>,
     binary_path: &str,
@@ -853,7 +590,7 @@ fn time_left(deadline: Instant) -> Duration {
 /// `Instant::now() + timeout`, without panicking when `timeout` is too large
 /// for the monotonic clock (#146). Submission already refuses a `timeout_secs`
 /// above the Runner's maximum; this is the last line of defence.
-fn deadline_after(timeout: Duration) -> Result<Instant> {
+pub(crate) fn deadline_after(timeout: Duration) -> Result<Instant> {
     Instant::now().checked_add(timeout).ok_or_else(|| {
         anyhow::anyhow!("timeout of {}s is too large for the monotonic clock", timeout.as_secs())
     })
@@ -871,7 +608,7 @@ fn deadline_after(timeout: Duration) -> Result<Instant> {
 /// fewer would not be the one requested. Only the first
 /// run's output is kept; every later one is compared with it on the spot, so
 /// memory does not grow with the number of runs.
-fn run_repeated(
+pub(crate) fn run_repeated(
     ctx: &JobContext,
     deadline: Instant,
     mut run_once: impl FnMut(Duration) -> Result<run_binary::RunBinaryOutput>,
@@ -935,12 +672,12 @@ fn run_repeated(
 /// The Runner's own count comes last because the Runner may itself run in a
 /// CPU-limited container (as in CI) while the tool containers it starts on the
 /// same daemon are not limited.
-fn cpu_count(configured: Option<u32>, daemon: Option<u32>, local: u32) -> u32 {
+pub(crate) fn cpu_count(configured: Option<u32>, daemon: Option<u32>, local: u32) -> u32 {
     configured.filter(|&c| c > 0).or(daemon.filter(|&c| c > 0)).unwrap_or(local).max(1)
 }
 
 /// The CPUs available to the Runner process; the last fallback of [`cpu_count`].
-fn local_cpu_count() -> u32 {
+pub(crate) fn local_cpu_count() -> u32 {
     std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(u32::MAX))
 }
 
@@ -949,7 +686,7 @@ fn local_cpu_count() -> u32 {
 /// `cpu.avg_normalized_pct` (backlog F-M10). A raw figure above what `cpus`
 /// CPUs can produce means the count is wrong; it is logged as a warning and the
 /// result is capped at 100.
-fn normalize_cpu_pct(raw_pct: Option<f64>, cpus: u32) -> Option<f64> {
+pub(crate) fn normalize_cpu_pct(raw_pct: Option<f64>, cpus: u32) -> Option<f64> {
     let cpus = f64::from(cpus.max(1));
     raw_pct.map(|pct| {
         if pct > cpus * 100.0 {
@@ -1062,6 +799,7 @@ fn instrumentation_flags(instrumentation: &Instrumentation) -> &'static [&'stati
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collectors::instrumentation_tool;
     use sqt_types::MeasurementMode;
 
     /// Whether the job `err` ends is a timeout (`TIMEOUT`, status `timed_out`).

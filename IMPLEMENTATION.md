@@ -210,6 +210,19 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   ergonomic `LifecycleBackend` (prepare/run/collect/teardown) with a blanket impl;
   `DockerExecutor` is the shipped backend; `build_executor` factory keyed on
   `backend:`.
+- **Collector extension point** (`collectors/`, SRS-FUNC-006(b),
+  SRS-MAINT-001): the `Collector` trait (name, scope — always or an
+  instrumentation, the images/config it needs, failure mode, `collect` returning
+  metric values keyed by `JobMetrics` wire name plus optional inline evidence) and
+  one registration list in `collectors/mod.rs` (`collectors!`). The executor
+  iterates over the registry; `collectors::metrics_from_collected` maps all values
+  into `JobMetrics` in one place by wire name (serde with `deny_unknown_fields`).
+  A new collector that reuses an existing metric name is one new file plus one
+  registration line; a new metric name still needs a `JobMetrics` field and a
+  Reporter constraint name until the open namespace of #17. Both extension paths
+  are documented in `sqt-runner/EXTENDING.md` (linked from README and
+  ARCHITECTURE.md); path (a), Runner-declared metrics over the API, is not
+  available yet and tracked in #17.
 - **Container hardening and untrusted input** (#145): every `docker run` —
   timed runs, instrumentation tools, build step, preflight binary check and the
   workspace clean-up — carries `--cap-drop ALL`, `--security-opt
@@ -336,7 +349,12 @@ FUNC-023, HF-002. Among them:
 - Triggering verification activities through the Runner API (SRS-FUNC-014/015):
   needs a contract change.
 - Closed metric/constraint vocabulary versus SRS-FUNC-006(a): decided to open the
-  namespace, issue #17 (`ARCHITECTURE.md` §10.2).
+  namespace, issue #17 (`ARCHITECTURE.md` §10.2). The local collector path
+  SRS-FUNC-006(b) / SRS-MAINT-001 is in place: a new collector reusing an existing
+  `JobMetrics` name is one file plus one registration line in
+  `sqt-runner/src/collectors/mod.rs`; a new metric name still needs the
+  `JobMetrics` field (contract) and Reporter constraint until #17. Documented in
+  `sqt-runner/EXTENDING.md`; the API path (a) is not available yet.
 
 **Runner security (#145).** The hardening and the input allow-list are in place
 (`ARCHITECTURE.md` §5). Open point: the containers run as the Runner's own

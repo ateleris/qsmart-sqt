@@ -16,6 +16,7 @@ use clap::Parser;
 use tokio::sync::Semaphore;
 
 mod auth;
+mod collectors;
 mod config;
 mod docker;
 mod executor;

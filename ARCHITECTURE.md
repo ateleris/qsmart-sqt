@@ -2619,9 +2619,10 @@ which is the shape this code already has.
 
 **All measurement happens in the SQT Runner.** For the shipped Docker backend, each
 metric is produced by a tool step in `sqt-runner/src/tools/` (`run_binary`,
-`valgrind`, `coverage`, `static_analysis`, `sonarqube`, `binary_size`), run inside
-its configured container and mapped into the flat `JobMetrics` DTO
-(`sqt-types::JobMetrics`). The **SQT Reporter never runs tools**; it reads
+`valgrind`, `coverage`, `static_analysis`, `sonarqube`, `binary_size`), wrapped by
+the registered `Collector`s in `sqt-runner/src/collectors/` (the extension point
+of §10.1(b)), run inside its configured container and mapped by wire name into
+the flat `JobMetrics` DTO (`sqt-types::JobMetrics`). The **SQT Reporter never runs tools**; it reads
 `JobMetrics` off the job response and evaluates constraints against it.
 
 ```
@@ -2640,13 +2641,20 @@ clone the runner, add a `Backend` variant + config section + a `build_executor`
 match arm, implement `prepare/run/collect/describe`, recompile. The HTTP/store
 layer and the Reporter are untouched.
 
-**(b) A new *metric* from a new tool** on the existing Docker backend → today: add
-a step under `sqt-runner/src/tools/`, populate the corresponding `JobMetrics` field
-in `collect`, and add a matching constraint name on the Reporter side. The ADD
-target ("Portability and lifetime design"; SRS-FUNC-006(b), SRS-MAINT-001) is one
-registration entry at a designated collector extension point in the reference
-Runner, one file, and — via the open namespace of §10.2 — no Reporter change; that
-extension point does not exist yet (SQT-SW-1). There is no
+**(b) A new *metric* from a new tool** on the existing Docker backend → the
+collector extension point in the reference Runner
+(`sqt-runner/src/collectors/mod.rs`: the `Collector` trait and the single
+`collectors!` registration list; SRS-FUNC-006(b), SRS-MAINT-001). A collector is
+one new file under `sqt-runner/src/collectors/` plus one registration line; it
+declares its scope (always or an `instrumentation` value), the images/config it
+needs, its failure mode (null metric vs job error), and returns its values keyed
+by `JobMetrics` wire name (plus optional evidence). The executor iterates over
+the registry instead of calling each tool, and `collectors::metrics_from_collected`
+maps the values into `JobMetrics` in one place, by name. A collector that reuses
+an existing metric name needs nothing else. A genuinely new metric name still
+needs a `JobMetrics` field in `sqt-types` (the contract) and a Reporter
+constraint name until the open namespace of §10.2 lands (#17); both paths are
+documented step by step in `sqt-runner/EXTENDING.md`. There is no
 runtime plugin protocol, no dynamic loading, and no external process bridge — the
 Runner is a single auditable statically-linked binary, which suits a qualification
 tool, and the ADD rules out run-time plug-in discovery in the Orchestrator. (The
