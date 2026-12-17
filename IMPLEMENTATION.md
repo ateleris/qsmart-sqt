@@ -3,10 +3,14 @@
 **Status**: Working end-to-end (reporter + reference runner). First release
 `v0.1.0` (SQT-SW-0) tagged and published on 2026-11-19; SQT-SW-1 (`v0.2.0`) in
 progress on `dev`.
-**Date**: 2026-11-20 (`dev` at `f9c5639`, after #47), checked against SRS I1R2
-and the ADD
-**Tests**: 363 tests, every one naming the SRS requirement it verifies; all CI
-gates green (rustfmt, clippy, supply-chain, test, e2e)
+**Date**: 2026-12-17 (`dev` at `97e80b5`, after stack #142: PRs #131–#141,
+issues #115–#130); checked against the approved SRS (REVISION 3) and the ADD
+**Tests**: 485 tests plus the Docker end-to-end test, every one naming the SRS
+requirement it verifies; all CI gates green (rustfmt, clippy, doc,
+supply-chain, test, e2e)
+
+Every PR that changes behaviour updates this file in the same PR, including
+this header.
 
 ---
 
@@ -85,7 +89,9 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   (SRS-OPS-002). Every Runner response is recorded as raw bytes for the
   evidence store.
 - **Orchestrator** (`orchestrator/mod.rs`): version-compatibility gate at session
-  start (SRS-IF-008); groups specs by (workload type, input, measurement
+  start and in pre-flight (SRS-IF-008): it accepts exactly the contract version it
+  was built for (`SUPPORTED_API`, 2.1) and refuses older or newer minors and
+  malformed versions (#116, #127); groups specs by (workload type, input, measurement
   settings) into jobs; submits and polls the
   jobs concurrently, holding a permit from submit to completion under a bound
   that is the configured `max_concurrent_jobs` lowered to the Runner's declared
@@ -203,14 +209,19 @@ and the DTOs disagree on field names.
 
 ## Known Gaps & Deviations
 
-Full detail, severity and evidence live in **`REVIEW_FINDINGS.md`**, including
-the SQT-SW-1 plan (steps P-1 to P-5), the release follow-ups R-1 to R-10 and the
-conformance check against the SRS and the ADD (C-1 to C-5, 2026-11-20). The SRS
-and the ADD in the documentation repository are authoritative. Summary of what
-is *not* yet aligned with them:
+The live backlog is the GitHub issues of `ateleris/qsmart-sqt` and
+`ateleris/qsmart-sqt-documentation`. `REVIEW_FINDINGS.md` holds the earlier
+findings (SW-1 plan P-1 to P-5, release follow-ups R-1 to R-10, conformance
+check C-1 to C-5) and what has been fixed since. The SRS and the ADD in the
+documentation repository (`main`) are authoritative. Summary of what is *not*
+yet aligned with them:
 
-**Deviations from the SRS and the ADD:** none known. The five found by the
-check (C-1 to C-5) are fixed in #48.
+**Deviations from the SRS and the ADD:** the cross-checks of 2026-12-10 found
+SRS, ADD, SUM and TN-AP texts that no longer match the implementation. They
+are tracked as change proposals in the documentation repository, issues #17
+to #23 (for example SRS-IF-008 as an exact contract version, SRS-PERF-001/002
+and the Runner-declared concurrency bound, SRS-FUNC-014/015 and the closed
+instrumentation set, LLR-DER-004 and instrumentation refusal).
 
 **SQT-SW-1 requirements without a test yet** (the fulfilment matrix lists them on
 in every CI run): FUNC-011, FUNC-012, FUNC-013, FUNC-014, FUNC-021, FUNC-022,
@@ -232,8 +243,8 @@ FUNC-023, RES-003, HF-002. Among them:
 - SRS-IF-010 is implemented on the Orchestrator and the reference Runner: a
   plain-`http://` Runner URL to any host but the local one is refused, with or
   without a bearer token and never through a proxy, and the Runner refuses to
-  serve plain HTTP on a non-loopback bind. Still in no release of the
-  SQT-TN-AP plan yet (R-10).
+  serve plain HTTP on a non-loopback bind. SQT-TN-AP assigns IF-010 to
+  SQT-SW-1.
 - Robustness item F-M8 (traceability provenance).
 
 **Dependencies:** cargo-audit reports no vulnerability and no warning (R-7
