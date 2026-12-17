@@ -111,10 +111,11 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   element-wise precision comparison against spec-declared references (SRS-FUNC-016,
   SRS-FUNC-017), fed by the output the runner now returns.
 - **Baseline** (`baseline/`): parses the requirement documents the Runner
-  declares (`GET /api/v1/docs`), classifies them by verification method and
-  keeps the documents and attachments verbatim as evidence. A failed fetch
-  stops the run before any job is submitted; an empty set proceeds with a
-  diagnostic (SRS-FUNC-018).
+  declares (`GET /api/v1/docs`), drops requirements with `STATUS: Deleted`
+  (withdrawn ones need no specification and are not in the matrix), classifies
+  the rest by verification method and keeps the documents and attachments
+  verbatim as evidence. A failed fetch stops the run before any job is
+  submitted; an empty set proceeds with a diagnostic (SRS-FUNC-018).
 - **Evidence / report / traceability** (`evidence/`, `report.rs`,
   `traceability/`, `outputs.rs`): one directory per run (`runs/<run_id>/`), raw
   Runner responses and per-spec outcomes as evidence with a SHA-256 manifest;

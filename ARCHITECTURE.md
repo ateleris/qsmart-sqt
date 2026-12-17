@@ -213,9 +213,10 @@ SQT Reporter                            SQT Runner
                             ◄── ECSS baseline + static test results
    If empty → proceed with project-declared specs + emit diagnostic.
 
-3. Parse Strictdoc requirements from fetched docs; partition by
-   VERIFICATION_METHOD (SRS-FUNC-018): non-Test → compliant by Runner
-   declaration, no further evaluation; Test → needs a registered spec
+3. Parse Strictdoc requirements from fetched docs; drop `STATUS: Deleted`,
+   then partition by VERIFICATION_METHOD (SRS-FUNC-018): non-Test →
+   compliant by Runner declaration, no further evaluation; Test → needs a
+   registered spec
 
 4. Match registered specs to Test requirements by UID (SRS-MAINT-002)
    Gate: Test requirement without a spec → UNCOVERED → non-zero exit
@@ -614,7 +615,7 @@ of SRS-FUNC-018 needs:
 pub struct Requirement {
     pub uid: String,
     pub title: String,
-    pub status: String,
+    pub status: String,                      // "Deleted" → the block is skipped
     pub verification_methods: Vec<String>,   // from VERIFICATION_METHOD (or the older VERIFICATION) field
 }
 
@@ -626,11 +627,16 @@ pub struct RequirementSet {
 ```
 
 `[REQUIREMENT]` and `[COMPOSITE_REQUIREMENT]` blocks are recognised; any other
-`[...]` block ends the current requirement. Only single-line `UID`, `TITLE`,
-`STATUS` and `VERIFICATION` fields are read: multi-line fields (`STATEMENT: >>>`),
-relations, and grammars that name the verification field differently are not
-interpreted. The raw `.sdoc` text and the attachments are not yet persisted as
-evidence (ADD C-ORC-07 requires them verbatim; F-M11 in `REVIEW_FINDINGS.md`).
+`[...]` block ends the current requirement. A requirement whose `STATUS` is
+`Deleted` (case-insensitive, surrounding whitespace ignored) is withdrawn: it is
+dropped before the partition, so it needs no test specification and stays out of
+the traceability matrix - a deleted, testable requirement can never be
+UNCOVERED. The raw document is still preserved as evidence. Only single-line
+`UID`, `TITLE`, `STATUS` and `VERIFICATION` fields are read: multi-line fields
+(`STATEMENT: >>>`), relations, and grammars that name the verification field
+differently are not interpreted. The raw `.sdoc` text and the attachments are not
+yet persisted as evidence (ADD C-ORC-07 requires them verbatim; F-M11 in
+`REVIEW_FINDINGS.md`).
 
 ### 4.3 Requirements-to-Tests Mapping
 
@@ -885,6 +891,7 @@ the following rule:
 |---|---|
 | Includes `Test` | Must be covered by a `.sqt.yaml` spec; evaluated normally |
 | Does **not** include `Test` | Marked **compliant** on the server's authority |
+| `STATUS: Deleted` | Dropped as withdrawn: not evaluated, not in the matrix (SRS-FUNC-018) |
 | Requirement absent from server docs | Not applicable (not owned by server) |
 
 Requirements in the second row - inspection-only, review-only, or
@@ -2645,7 +2652,7 @@ qsmart-sqt/                       # Cargo workspace root (ADD ids: §2.4)
 
 5. **Strictdoc Parser Implementation** — *decided: own Rust parser*
    - The Reporter parses StrictDoc itself (`sqt-reporter/src/baseline/mod.rs`, §4.2); no Python StrictDoc CLI at run time, which keeps the Reporter a single self-contained executable (SRS-DES-001)
-   - Scope is deliberately small: UID, TITLE, STATUS and VERIFICATION of `[REQUIREMENT]` / `[COMPOSITE_REQUIREMENT]` blocks. Extend it only if requirement discovery needs more fields
+   - Scope is deliberately small: UID, TITLE, STATUS and VERIFICATION of `[REQUIREMENT]` / `[COMPOSITE_REQUIREMENT]` blocks. STATUS is used to drop `Deleted` requirements; extend the parser only if requirement discovery needs more fields
 
 6. **REST API Authentication** — *decided: bearer token*
    - Bearer token on every contract operation, when the Runner has authentication

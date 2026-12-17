@@ -6,6 +6,11 @@
 //! Fetches qualification documents from the Runner, parses ECSS `[REQUIREMENT]`
 //! blocks, and matches them against the loaded test specs. Testable requirements
 //! without a matching spec are UNCOVERED → non-zero exit before any jobs run.
+//!
+//! Requirements with `STATUS: Deleted` (case-insensitive, surrounding
+//! whitespace ignored) are not part of the baseline any more: they are dropped
+//! entirely, so they neither need a test specification nor appear in the
+//! traceability matrix. The raw document stays preserved as evidence.
 
 use anyhow::{Result, bail};
 use base64::Engine as _;
@@ -21,7 +26,9 @@ pub struct Requirement {
     pub uid: String,
     /// Requirement title (`TITLE:`).
     pub title: String,
-    /// Requirement status (`STATUS:`), as written in the document.
+    /// Requirement status (`STATUS:`), as written in the document. A
+    /// requirement whose status is `Deleted` is skipped by
+    /// [`parse_requirements`].
     pub status: String,
     /// Verification methods from the `VERIFICATION_METHOD:` field (the
     /// project's `StrictDoc` grammar) or the older `VERIFICATION:` field.
@@ -33,6 +40,15 @@ impl Requirement {
     /// True if the verification methods include "Test" (case-insensitive).
     pub fn is_testable(&self) -> bool {
         self.verification_methods.iter().any(|m| m.trim().eq_ignore_ascii_case("test"))
+    }
+
+    /// True if the status is `Deleted` (case-insensitive, trimmed).
+    ///
+    /// A deleted requirement is withdrawn from the baseline, so
+    /// [`parse_requirements`] drops it and it never reaches the coverage
+    /// check or the traceability matrix.
+    pub fn is_deleted(&self) -> bool {
+        self.status.trim().eq_ignore_ascii_case("deleted")
     }
 }
 
@@ -162,14 +178,23 @@ pub fn record_discovery(
 
 /// Parse `StrictDoc` documents from `DocsResponse`.
 /// Extracts `[REQUIREMENT]` blocks and classifies them.
+///
+/// A requirement with `STATUS: Deleted` is dropped: it is not testable, not
+/// compliant by declaration and not unclassified, so it is never reported as
+/// UNCOVERED and never enters the traceability matrix (SRS-FUNC-018).
 pub fn parse_requirements(docs: &DocsResponse) -> RequirementSet {
     let mut testable = Vec::new();
     let mut by_declaration = Vec::new();
     let mut unclassified = Vec::new();
+    let mut deleted = 0usize;
 
     for doc in &docs.documents {
         for req in parse_document(&doc.content) {
             if req.uid.is_empty() {
+                continue;
+            }
+            if req.is_deleted() {
+                deleted += 1;
                 continue;
             }
             if req.is_testable() {
@@ -180,6 +205,10 @@ pub fn parse_requirements(docs: &DocsResponse) -> RequirementSet {
                 unclassified.push(req);
             }
         }
+    }
+
+    if deleted > 0 {
+        tracing::info!(deleted, "skipped requirements with STATUS: Deleted");
     }
 
     RequirementSet { testable, compliant_by_declaration: by_declaration, unclassified }
@@ -476,6 +505,85 @@ VERIFICATION: Test
         let set = parse_requirements(&docs);
         assert!(set.testable.is_empty(), "requirement without UID must be skipped");
         assert!(set.unclassified.is_empty());
+    }
+
+    /// Fixture of the tests below: a deleted, testable requirement next to a
+    /// live one. SRS-IF-004 in the real SRS has exactly this shape.
+    const DELETED_REQ_DOC: &str = "\
+[DOCUMENT]
+TITLE: SRS
+
+[REQUIREMENT]
+UID: SRS-IF-003
+TITLE: Live requirement
+STATUS: Active
+VERIFICATION_METHOD: Test
+
+[REQUIREMENT]
+UID: SRS-IF-004
+TITLE: Withdrawn requirement
+STATUS: Deleted
+VERIFICATION_METHOD: Test
+
+[REQUIREMENT]
+UID: SRS-IF-005
+TITLE: Withdrawn, non-testable
+STATUS: Deleted
+VERIFICATION_METHOD: Inspection
+
+[REQUIREMENT]
+UID: SRS-IF-006
+TITLE: Withdrawn, unclassified
+STATUS: Deleted
+";
+
+    /// Verifies: SRS-FUNC-018
+    #[test]
+    fn deleted_requirement_is_skipped() {
+        let set = parse_requirements(&make_docs(DELETED_REQ_DOC));
+        let uids = |rs: &[Requirement]| rs.iter().map(|r| r.uid.clone()).collect::<Vec<_>>();
+        // A deleted requirement is neither testable, compliant by declaration
+        // nor unclassified - it is dropped from every bucket.
+        assert_eq!(uids(&set.testable), ["SRS-IF-003"], "only the live requirement is testable");
+        assert!(set.compliant_by_declaration.is_empty());
+        assert!(set.unclassified.is_empty());
+    }
+
+    /// Verifies: SRS-FUNC-018
+    #[test]
+    fn deleted_status_is_case_insensitive_and_trimmed() {
+        for status in ["Deleted", "deleted", "DELETED", "  Deleted  "] {
+            let content =
+                format!("[REQUIREMENT]\nUID: REQ-DEL\nSTATUS: {status}\nVERIFICATION: Test\n");
+            let set = parse_requirements(&make_docs(&content));
+            assert!(set.testable.is_empty(), "STATUS: {status:?} must be treated as deleted");
+        }
+    }
+
+    /// Verifies: SRS-FUNC-018, SRS-OPS-001
+    #[test]
+    fn check_coverage_passes_despite_uncovered_deleted_requirement() {
+        let set = parse_requirements(&make_docs(DELETED_REQ_DOC));
+        // No spec exists for SRS-IF-004/005/006; the run must still pass
+        // because the deleted requirements are not testable.
+        let spec_uids = vec!["SRS-IF-003".to_string()];
+        check_coverage(&set, &spec_uids).expect("deleted requirements must not be UNCOVERED");
+    }
+
+    /// Verifies: SRS-FUNC-018
+    #[test]
+    fn is_deleted_matches_deleted_status_only() {
+        let with_status = |status: &str| Requirement {
+            uid: "REQ-X".to_string(),
+            title: String::new(),
+            status: status.to_string(),
+            verification_methods: vec![],
+        };
+        assert!(with_status("Deleted").is_deleted());
+        assert!(with_status(" Deleted ").is_deleted());
+        assert!(!with_status("Active").is_deleted());
+        assert!(!with_status("Draft").is_deleted());
+        assert!(!with_status("").is_deleted());
     }
 
     /// Verifies: SRS-FUNC-018

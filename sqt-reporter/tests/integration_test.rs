@@ -617,6 +617,52 @@ async fn discovered_documents_and_attachments_are_preserved_verbatim() {
     assert_eq!(declared.unwrap()["status"], "compliant_by_declaration");
 }
 
+/// A deleted, testable requirement next to a live one, as SRS-IF-004 has it.
+const BASELINE_SDOC_WITH_DELETED: &str = "[DOCUMENT]\nTITLE: SRS\n\n[REQUIREMENT]\n\
+UID: REQ-DISC-LIVE\nTITLE: Exit code\nVERIFICATION: Test\n\n[REQUIREMENT]\n\
+UID: REQ-DISC-DELETED\nTITLE: Withdrawn\nSTATUS: Deleted\nVERIFICATION: Test\n";
+
+/// Verifies: SRS-FUNC-018, SRS-OPS-001
+#[tokio::test]
+async fn deleted_requirement_does_not_make_the_run_uncovered() {
+    let docs = sqt_types::DocsResponse {
+        documents: vec![sqt_types::StrictdocDocument {
+            filename: "srs.sdoc".into(),
+            title: None,
+            content: BASELINE_SDOC_WITH_DELETED.into(),
+        }],
+        attachments: vec![],
+    };
+    let url = spawn_mock_runner_full("2.1", Arc::new(AtomicUsize::new(0)), Some(docs)).await;
+    let dir = tempfile::tempdir().unwrap();
+    // A spec for the live requirement only: the deleted one has none.
+    let spec_path = dir.path().join("del.spec.yaml");
+    std::fs::write(
+        &spec_path,
+        "requirement_uid: REQ-DISC-LIVE\nuse_case: regression\nconstraints:\n  \
+         - metric: return_code\n    operator: eq\n    value: 0\n",
+    )
+    .unwrap();
+
+    // `run_and_write` unwraps the session, which fails with UNCOVERED when a
+    // declared testable requirement has no spec; the deleted requirement must
+    // not trigger that.
+    let (report, written) = run_and_write(&url, &spec_path, &dir.path().join("out"), None).await;
+    let d = report.discovery.as_ref().expect("report records the discovery");
+    assert_eq!((d.testable, d.compliant_by_declaration), (1, 0), "deleted is not testable");
+
+    // The matrix keeps the live requirement and leaves the deleted one out.
+    let trace: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(written.run_dir.join("traceability.json")).unwrap())
+            .unwrap();
+    let entries = trace["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e["uid"] == "REQ-DISC-LIVE"));
+    assert!(
+        !entries.iter().any(|e| e["uid"] == "REQ-DISC-DELETED"),
+        "a deleted requirement must not appear in the matrix: {entries:?}"
+    );
+}
+
 /// Verifies: SRS-FUNC-018
 #[tokio::test]
 async fn failed_discovery_stops_the_run_before_any_submission() {
