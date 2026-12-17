@@ -263,9 +263,11 @@ impl SqtConfig {
     /// # Errors
     ///
     /// Returns an error naming the offending field (SRS-FUNC-002) if a required field is
-    /// empty, `runner.url` has an invalid scheme, `runner.url` uses plain
-    /// `http://` to a host other than the local one, `test_specs.files` is empty, a runner
-    /// setting is out of range, or the bearer token env var is missing/empty (SRS-IF-010).
+    /// empty, `runner.url` has an invalid scheme, `runner.url` carries a
+    /// user name or password (SRS-OPS-005), `runner.url` uses plain `http://`
+    /// to a host other than the local one, `test_specs.files` is empty, a
+    /// runner setting is out of range, or the bearer token env var is
+    /// missing/empty (SRS-IF-010).
     pub fn validate(&mut self, config_dir: &Path) -> Result<()> {
         if self.project.name.is_empty() {
             bail!("project.name must not be empty");
@@ -284,6 +286,11 @@ impl SqtConfig {
             bail!("report.output_dir must not be empty");
         }
         self.runner.validate_ranges()?;
+        // Credentials belong in the environment variable named by
+        // `token_env`, never in the URL that is saved in the report
+        // (SRS-OPS-005).
+        crate::api::client::check_url_has_no_credentials(&self.runner.url)
+            .map_err(|e| anyhow::anyhow!("runner.url: {e:#}"))?;
         // The transport rule holds whether or not a token is configured
         // (SRS-IF-010): plain HTTP may only reach a Runner on the local host.
         crate::api::client::check_transport(&self.runner.url)
@@ -329,7 +336,10 @@ impl SqtConfig {
     /// Log the main configuration values at info level; never the token value.
     pub fn print_summary(&self) {
         tracing::info!("Project: {} v{}", self.project.name, self.project.version);
-        tracing::info!("Runner URL: {}", self.runner.url);
+        tracing::info!(
+            "Runner URL: {}",
+            crate::api::client::strip_url_credentials(&self.runner.url)
+        );
         if let Some(env) = &self.runner.token_env {
             tracing::info!("Runner token env: {env}");
         } else {
@@ -913,5 +923,22 @@ report:
             load(&with_ca_cert(&ca.display().to_string())).expect("a PEM CA certificate loads");
         assert_eq!(cfg.runner.ca_cert.as_deref(), Some(ca.as_path()));
         assert!(cfg.runner.ca_cert_pem().unwrap().is_some());
+    }
+
+    /// Verifies: SRS-OPS-005
+    #[test]
+    fn runner_url_with_credentials_is_refused() {
+        let yaml = config_with("", "./reports")
+            .replace("https://example.com", "https://svc-user:hunter2@example.com");
+        let msg = format!("{:#}", load(&yaml).expect_err("URL credentials must be refused"));
+        assert!(msg.contains("runner.url"), "error should name the field: {msg}");
+        assert!(msg.contains("token_env"), "error should say where to put the credential: {msg}");
+        for secret in ["svc-user", "hunter2"] {
+            assert!(!msg.contains(secret), "{secret} leaked into the error: {msg}");
+        }
+        // A user name alone is credentials in a URL too.
+        let yaml = config_with("", "./reports")
+            .replace("https://example.com", "https://svc-user@example.com");
+        assert!(load(&yaml).is_err(), "a user name alone must be refused");
     }
 }

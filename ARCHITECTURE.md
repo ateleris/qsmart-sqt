@@ -367,7 +367,8 @@ test_specs:
 # SQT Runner connection + operational tuning
 runner:
   url: "https://runner-host:8080"   # https:// for any remote Runner; plain http:// only
-                                     # to the local host (validated at load, SRS-IF-010)
+                                     # to the local host (validated at load, SRS-IF-010);
+                                     # no user name or password in the URL (SRS-OPS-005)
   token_env: "SQT_RUNNER_TOKEN"      # optional: env var holding the bearer token;
                                      # value is redacted from all output (SRS-OPS-005).
                                      # If set, the var must be present and non-empty
@@ -646,7 +647,9 @@ Both components validate on startup, before doing any real work.
 **Reporter** (`SqtConfig::validate`, `sqt-reporter/src/config/schema.rs`): runs
 before the API client is constructed or any network call is made (SRS-FUNC-002).
 It rejects an empty `project.name`/`project.version`, a `runner.url` whose scheme
-is not `http`/`https` (case-insensitive), a plain-HTTP `runner.url` to a host
+is not `http`/`https` (case-insensitive), a `runner.url` that carries a user name
+or password (credentials belong in `runner.token_env`; the URL is saved in the
+report, SRS-OPS-005), a plain-HTTP `runner.url` to a host
 other than the local host, whether or not a token is configured (SRS-IF-010), an
 optional `runner.ca_cert` that is not a parseable PEM X.509 certificate or that
 is set with a plain-`http://` URL, and
@@ -1223,6 +1226,13 @@ operational output (log lines, terminal summary, persisted evidence, verbose
 request/response traces) at every verbosity level without exception. The token is
 carried in a `Redacted` newtype whose `Debug`/`Display` print `[REDACTED]`
 (`sqt-reporter/src/api/client.rs`), the ADD's "credential carrier" (LLR-003).
+Every Runner response body is redacted as soon as it is read — before it is
+recorded as evidence, parsed, or quoted in an error — so a token a Runner echoes
+in a job response, an error body or a free-text field (`runner_os`, toolchain
+versions, document text) reaches no file and no message. A URL that has a user
+name or password is refused by configuration validation and stripped from every
+URL the Reporter persists or prints (report config summary, provenance, evidence
+metadata, logs, error messages).
 
 **Single network egress (SRS-RES-002, ADD LLR-007):** `ApiClient` is the only
 Reporter component that opens connections, and only to `runner.url`; it must not
@@ -2468,10 +2478,12 @@ per-format on/off switch. `-o <path>` additionally copies `report.json` elsewher
 An evidence artefact's stable identifier is its path relative to the run
 directory. The report names the manifest (`evidence_manifest`) and, per spec,
 the ids of its evidence (`evidence_ids`): the Runner's final response for the
-job and the persisted outcomes. Raw responses are stored byte for byte as
-received; request headers, and so the bearer token, are never recorded. When a
-run stops early, the responses received so far and the manifest are still
-written.
+job and the persisted outcomes. Responses are stored byte for byte as received,
+except that any occurrence of the bearer token is replaced by `[REDACTED]`
+(SRS-OPS-005); `runner.url` is stored without a user name or password. Request
+headers are never recorded. The manifest SHA-256 and size are computed over the
+stored (redacted) bytes. When a run stops early, the responses received so far
+and the manifest are still written.
 
 #### JSON Report (Machine-Readable) — the primary artefact
 - **Target audience**: CI/CD, automation, downstream tooling
