@@ -79,10 +79,13 @@ pub struct ConfigSummary {
 /// Provenance information recorded at the start of every qualification run.
 ///
 /// Fields are populated from the `VersionResponse` returned by the Runner's
-/// `GET /api/v1/version` endpoint plus the reporter's own `CARGO_PKG_VERSION`.
+/// `GET /api/v1/version` endpoint, plus the reporter's own build stamp: crate
+/// version, `git describe` and commit (SRS-DATA-003, SRS-CDR-001).
 #[derive(Debug, Clone, Serialize)]
 pub struct RunProvenance {
-    /// Version of the `sqt-reporter` binary that produced this report.
+    /// Version of the `sqt-reporter` binary that produced this report: crate
+    /// version, `git describe` and commit (SRS-CDR-001), so the report names
+    /// the exact build (SRS-DATA-003).
     pub sqt_version: String,
     /// Version of the SQT Runner binary (from `VersionResponse.runner_version`).
     pub runner_version: String,

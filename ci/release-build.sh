@@ -11,11 +11,16 @@
 # Usage: ci/release-build.sh <version>   (version without the leading "v")
 # Expects ci/supply-chain.sh to have written sbom/. SOURCE_DATE_EPOCH (the tag
 # commit time) fixes the archive timestamps so the tarballs are reproducible.
+# Expects SQT_BUILD_DESCRIBE and SQT_BUILD_COMMIT to name the released tag and
+# commit: the build image has no git, so the release workflow passes them, and
+# the binaries carry them (SRS-CDR-001).
 set -euo pipefail
 
 VERSION="${1:?usage: release-build.sh <version>}"
 TARGET=x86_64-unknown-linux-musl
 : "${SOURCE_DATE_EPOCH:?set SOURCE_DATE_EPOCH to the tag commit time}"
+: "${SQT_BUILD_DESCRIBE:?set SQT_BUILD_DESCRIBE to git describe of the released commit}"
+: "${SQT_BUILD_COMMIT:?set SQT_BUILD_COMMIT to the released commit}"
 
 # The tag must match the crate versions.
 for crate in sqt-types sqt-reporter sqt-runner; do
@@ -34,6 +39,18 @@ TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 rm -rf dist && mkdir -p dist/bin
 for bin in sqt-reporter sqt-runner; do
   install -m 0755 "$TARGET_DIR/$TARGET/release/$bin" "dist/bin/$bin"
+  # SRS-CDR-001: the release identifier and the delivered artefact must name
+  # the same commit, so the binary must print the stamp it was built with.
+  stamp=$("dist/bin/$bin" --version)
+  for expected in "$SQT_BUILD_DESCRIBE" "$SQT_BUILD_COMMIT"; do
+    case "$stamp" in
+      *"$expected"*) ;;
+      *)
+        echo "::error::$bin --version does not name '$expected': $stamp" >&2
+        exit 1
+        ;;
+    esac
+  done
   # A dynamically linked binary lists its libraries as "name => path".
   if ldd "dist/bin/$bin" 2>&1 | grep -q '=>'; then
     echo "::error::$bin is dynamically linked:" >&2

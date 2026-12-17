@@ -371,7 +371,7 @@ impl std::fmt::Display for Failure {
 /// Build a `RunProvenance` from the runner version response and config.
 fn build_provenance(version: &VersionResponse, config: &SqtConfig) -> RunProvenance {
     RunProvenance {
-        sqt_version: env!("CARGO_PKG_VERSION").to_string(),
+        sqt_version: crate::build_info::version(),
         runner_version: version.runner_version.clone(),
         runner_target_id: version.target_id.clone(),
         runner_os: version.os.clone(),
@@ -1205,12 +1205,11 @@ async fn session(
     // Session start: version check (SRS-IF-008)
     // -----------------------------------------------------------------------
     let runner_url = strip_url_credentials(&config.runner.url);
+    let reporter = crate::build_info::version();
     tracing::info!(
-        reporter_version = env!("CARGO_PKG_VERSION"),
+        reporter_version = %reporter,
         runner_url = %runner_url,
-        "SQT Reporter {} -- checking Runner at {}",
-        env!("CARGO_PKG_VERSION"),
-        runner_url,
+        "SQT Reporter {reporter} -- checking Runner at {runner_url}",
     );
 
     let version = match client.get_version().await {
@@ -1259,12 +1258,7 @@ async fn session(
         ),
     );
 
-    tracing::info!(
-        "SQT Reporter {} -- Runner {} at {}",
-        env!("CARGO_PKG_VERSION"),
-        version.runner_version,
-        runner_url,
-    );
+    tracing::info!("SQT Reporter {reporter} -- Runner {} at {runner_url}", version.runner_version);
 
     let provenance = build_provenance(&version, config);
 

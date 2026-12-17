@@ -1425,7 +1425,10 @@ validation is strict (SRS-IF-007): a newer minor may add a response field or an
 enum value the client would refuse, and an older minor lacks the cancel
 operation. The Runner-supplied
 fields (`runner_version`, `target_id`, `os`, `toolchain_versions`) are stamped
-into every report for provenance (SRS-DATA-003).
+into every report for provenance (SRS-DATA-003). `runner_version` is the
+Runner's crate version with its build stamp (`git describe` and commit), so the
+report names the exact Runner build (SRS-CDR-001); the Reporter records it
+verbatim.
 
 #### 5.5.1 Submit Job
 
@@ -2549,8 +2552,9 @@ responses received so far and the manifest are still written.
   passed, and a cancelled or not-supported one is counted apart), the
   Runner-declared requirements and their discovery record (`discovery`,
   including `duplicate_uids` when the Runner declares a UID twice),
-  plus run metadata: `schema_version` (SRS-DATA-001), provenance (SQT version,
-  Runner version/target/OS/toolchain, the project name/version, the
+  plus run metadata: `schema_version` (SRS-DATA-001), provenance (SQT version —
+  crate version, `git describe` and commit, SRS-CDR-001; Runner
+  version/target/OS/toolchain; project name/version; the
   effective/configured/Runner-declared concurrency bound — SRS-DATA-003), the
   `interrupted` flag (SRS-OPS-008), and `summary.output_errors` when a write
   failed (#157). An `INFRA_ERROR` or `CANCELLED` specification reports one
@@ -2908,19 +2912,39 @@ tool containers, not by a Reporter-side crate.
 Clippy is configured per crate: `pedantic = warn` with `module_name_repetitions`
 and `must_use_candidate` allowed (SRS-QUAL-001).
 
-**Quality gates (CI, `.github/workflows/rust.yml` and `release.yml`)**:
-`cargo clippy --workspace --all-targets -- -D warnings` (static-analysis gate,
-SRS-QUAL-001), `cargo fmt --all -- --check` against `rustfmt.toml` (code-style
-gate, SRS-QUAL-002), the test suite under `cargo llvm-cov` with nextest
-(`ci/run-tests.sh`, SRS-QUAL-003), `ci/supply-chain.sh` (cargo-deny licences and
-advisories, cargo-audit, SPDX headers, SBOM) and the Docker end-to-end job
-against the reference Runner (SRS-VAL-001, SRS-QUAL-003). The requirements
+**Quality gates (CI, `.github/workflows/rust.yml` and `release.yml`;
+SRS-CDR-003)**: `cargo fmt --all -- --check` against `rustfmt.toml` (code-style
+gate, SRS-QUAL-002) — every option there is stable (`edition`, `max_width`,
+`tab_spaces`, `use_small_heuristics`), so no nightly rustfmt is needed;
+`cargo clippy --locked --workspace --all-targets -- -D warnings` and
+`cargo doc --locked --workspace --no-deps --document-private-items` with
+`RUSTDOCFLAGS="-D warnings"` (static-analysis gate, SRS-QUAL-001); the test
+suite under `cargo llvm-cov` with nextest (`ci/run-tests.sh`, SRS-QUAL-003)
+and the end-to-end run against the reference Runner; and `ci/supply-chain.sh`,
+which runs `cargo deny --locked check licenses bans sources` (`deny.toml`: a
+licence allow-list that excludes copyleft, wildcard requirements banned but
+wildcard path dependencies allowed, multiple versions allowed, the crates.io
+registry as the only source), `cargo audit` against the RustSec advisories, a
+check that every Rust source carries the SPDX header, and a CycloneDX SBOM per
+delivered binary. `rust-toolchain.toml` pins the toolchain (`1.96.0`, the same
+as the CI image `ci/Dockerfile`; SRS-CDR-002). The requirements
 fulfilment matrix (`ci/fulfilment-matrix.py`) reads the tests' `/// Verifies:`
 lines and the nextest JUnit report: a requirement is `verified` only when a test
 carrying its UID ran and passed in the gated job; `#[ignore]`d tests count in a
 separate `verified by a separate job` category, which the release gate accepts
 only when the report of the job that ran them is supplied (`--extra-junit`; the
 release workflow runs the end-to-end job first and passes `EXTRA_JUNIT`).
+
+**Build stamp (SRS-CDR-001)**: `sqt-reporter/build.rs` and `sqt-runner/build.rs`
+stamp the commit and `git describe --tags --always --dirty` into the binaries
+through `sqt_types::build_info`. The values come from `SQT_BUILD_DESCRIBE` and
+`SQT_BUILD_COMMIT` when set — the CI build image has no git, so
+`.github/workflows/release.yml` passes the tag and commit — else from git in the
+checkout, else `unknown` (a source archive). `--version` prints `crate version
+(describe, commit …)`; the Runner reports the same string as `runner_version`
+in `GET /api/v1/version` and the Reporter stamps it into the report's
+`provenance.sqt_version`. `ci/release-build.sh` refuses a binary whose
+`--version` does not name the released commit and tag.
 
 The language choice answers SRS-DES-001 (statically typed, memory-safe without a
 managed runtime, single self-contained executable); the ADD ("Portability and
@@ -2948,22 +2972,26 @@ qsmart-sqt/                       # Cargo workspace root (ADD ids: §2.4)
 ├── Cargo.toml                    # [workspace] + [workspace.dependencies]
 ├── Cargo.lock
 ├── LICENSE                       # ESA-PL Permissive v2.4 (SRS-DES-002)
-├── rustfmt.toml                  # code-style ruleset (SRS-QUAL-002)
-├── .github/workflows/rust.yml    # CI gates: clippy, rustfmt, tests + coverage
+├── rustfmt.toml                  # code-style ruleset (SRS-QUAL-002), stable options only
+├── deny.toml                     # dependency licence, ban and source gate (SRS-CDR-003)
+├── rust-toolchain.toml           # pinned toolchain, as in ci/Dockerfile (SRS-CDR-002)
+├── .github/workflows/rust.yml    # CI gates: clippy + doc, rustfmt, supply-chain, tests, e2e
 ├── ARCHITECTURE.md               # This document
 ├── IMPLEMENTATION.md             # Current implementation state
 ├── REVIEW_FINDINGS.md            # Gaps / decisions from the 2026-07-03 review
 ├── job-api.openapi.yaml          # Runner API contract
 ├── docker/                       # Tool images (Dockerfile.run/.valgrind/.coverage/.static/.sonar)
 ├── examples/                     # Example reporter/runner configs + specs
-├── ci/                           # CI Dockerfile + test scripts
+├── ci/                           # CI Dockerfile, test, supply-chain and release scripts
 │
 ├── sqt-types/                    # Shared DTOs (the API contract in Rust)
-│   └── src/lib.rs                # JobRequest, JobStatusResponse, JobMetrics,
-│                                 #   JobOutput, HardwareInfo, VersionResponse,
-│                                 #   DocsResponse, HealthResponse, ErrorResponse
+│   ├── src/lib.rs                # JobRequest, JobStatusResponse, JobMetrics,
+│   │                             #   JobOutput, HardwareInfo, VersionResponse,
+│   │                             #   DocsResponse, HealthResponse, ErrorResponse
+│   └── src/build_info.rs         # build stamp: resolve git describe + commit (SRS-CDR-001)
 │
 ├── sqt-reporter/                 # Client CLI (orchestration + evaluation + reporting)
+│   ├── build.rs                  # stamps the commit into the binary (SRS-CDR-001)
 │   └── src/
 │       ├── main.rs               # clap CLI: `run` / `preflight`
 │       ├── config/               # SqtConfig schema + loader/validator
@@ -2980,6 +3008,7 @@ qsmart-sqt/                       # Cargo workspace root (ADD ids: §2.4)
 │       └── metrics/              # specification Target descriptor
 │
 └── sqt-runner/                   # Server (axum) — the reference SQT Runner
+    ├── build.rs                  # stamps the commit into the binary (SRS-CDR-001)
     └── src/
         ├── main.rs               # router, backend factory, startup preflight
         ├── handlers.rs           # jobs / version / docs / health handlers
@@ -3122,15 +3151,15 @@ planning with ESA and the ML-L role. Each release is a tag on this repository
 
 | Release | Tag | Window | SRS requirement groups | Delivery focus | State in this repository |
 |---|---|---|---|---|---|
-| SQT-SW-0 | `v0.1.0` | Sprint 0 to PDR (planned 2026-11-04) | FUNC-001..004, 007..009, 018..020; IF-001..003, 006..008; QUAL-001..003; CDR-001..003; DES-001..005; GEN-001, 002; PORT-001, 002; INST-001 | MVP: Orchestrator core, reference Runner, CI gates, minimal evidence package | Implemented, with the open deltas in `REVIEW_FINDINGS.md` (e.g. default fan-out F-M7, verbatim discovery evidence F-M11, advisory rustfmt gate); tagged `v0.1.0` on 2026-11-19 |
+| SQT-SW-0 | `v0.1.0` | Sprint 0 to PDR (planned 2026-11-04) | FUNC-001..004, 007..009, 018..020; IF-001..003, 006..008; QUAL-001..003; CDR-001..003; DES-001..005; GEN-001, 002; PORT-001, 002; INST-001 | MVP: Orchestrator core, reference Runner, CI gates, minimal evidence package | Implemented, with the open deltas in `REVIEW_FINDINGS.md` (e.g. default fan-out F-M7, verbatim discovery evidence F-M11; the binaries did not name their commit before #166); tagged `v0.1.0` on 2026-11-19 |
 | SQT-SW-1 | `v0.2.0` | PDR to project-level CDR | FUNC-005, 006, 010..015, 021..023; PERF-001..004; REL-001..004; OPS-001..008; HF-001, 002; DATA-001..003; RES-001..003; MAINT-001, 002 | Metric collectors, traceability matrix, verification-activity triggering, operator guidance, performance and reliability; fulfilment matrix becomes authoritative | Partly ahead of plan (concurrency and polling, per-job timeouts PERF-004, cancellation OPS-008, error codes REL-003, metric collectors FUNC-005, exit codes, pre-flight, partial-failure handling, schema version, dual-audience traceability exist). Open: API-profile qualification (§4.7), open metric namespace (§10.2, #17), verification-activity invocation (§13.2 item 8), per-run evidence location (F-M4) |
 | SQT-SW-2 | `v1.0.0` | Project-level CDR to QR | FUNC-016, 017; CDR-004; VAL-001, 002; full non-regression; end-to-end ML-L-QDP generation on GR740 and GR765/NOEL-V emulation | Final release: complete SUM, SRF, SRelD; ISVV-ready artefacts | Accuracy and precision computation exist (`accuracy/`); emulation backend not started (§8.3) |
 | SQT-SW-3 (optional) | `v1.x` | QR to FR | Defect fixes and Task 3 (use case) feedback | Consolidation for the FR data package | — |
 
 ### 14.2 Immediate Actions (to PDR)
 
-1. **Close SQT-SW-0**: work off the SQT-SW-0 items in `REVIEW_FINDINGS.md`, make
-   the rustfmt gate blocking (SRS-CDR-003), and tag `v0.1.0`.
+1. **Close SQT-SW-0**: work off the SQT-SW-0 items in `REVIEW_FINDINGS.md` and
+   tag `v0.1.0`.
 2. **Agree the Runner API contract with the ML-L role** (SQT-TN-AP assumption),
    including the pending `input` decision (§5.1) and the shape of
    verification-activity invocation (§13.2 item 8).

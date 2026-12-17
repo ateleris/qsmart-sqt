@@ -45,6 +45,9 @@ runs:
         if [ "$DOCKER_SOCKET" = "true" ]; then
           socket=(-v /var/run/docker.sock:/var/run/docker.sock)
         fi
+        # The build stamp (SRS-CDR-001): these pass through only when the calling
+        # step sets them — the release job sets the tag and commit because this
+        # image has no git.
         docker run --rm "${socket[@]}" \
           -v "$GITHUB_WORKSPACE":"$GITHUB_WORKSPACE" \
           -w "$GITHUB_WORKSPACE" \
@@ -53,5 +56,7 @@ runs:
           -v sqt-target:/cache/target \
           -e CARGO_TARGET_DIR=/cache/target \
           -e CARGO_TERM_COLOR=always \
+          -e SQT_BUILD_DESCRIBE \
+          -e SQT_BUILD_COMMIT \
           "$IMAGE" \
           bash -c "$RUN"

@@ -16,6 +16,7 @@ use clap::Parser;
 use tokio::sync::Semaphore;
 
 mod auth;
+mod build_info;
 mod collectors;
 mod config;
 mod docker;
@@ -40,7 +41,8 @@ const JOBS_AT_A_TIME: u32 = 1;
 #[derive(Parser)]
 #[command(
     name = "sqt-runner",
-    version,
+    // Crate version, git describe and commit (SRS-CDR-001).
+    version = build_info::VERSION,
     about = "Local job runner for SQT development (executes tools in Docker containers)"
 )]
 struct Cli {
@@ -337,7 +339,7 @@ async fn main() {
         job_queue: Arc::new(handlers::JobQueue::new(server_config.max_queued_jobs)),
         docs_dir: server_config.docs.map(|d| d.directory),
         docs_cache: Arc::new(std::sync::Mutex::new(handlers::DocsCache::default())),
-        runner_version: env!("CARGO_PKG_VERSION").to_string(),
+        runner_version: build_info::VERSION.to_owned(),
         os: std::env::consts::OS.to_string(),
     };
 

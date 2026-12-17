@@ -36,6 +36,11 @@ base64 = "0.22"
 printpdf = { version = "0.12", default-features = false }
 schemars = "1.2.3"
 
+[build-dependencies]
+# The build stamp (SRS-CDR-001): the resolution and the git lookups live in
+# sqt_types::build_info, so both build scripts stay one line.
+sqt-types = { workspace = true }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 axum = { workspace = true }

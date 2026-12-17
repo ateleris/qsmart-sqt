@@ -44,6 +44,11 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
 
+[build-dependencies]
+# The build stamp (SRS-CDR-001): the resolution and the git lookups live in
+# sqt_types::build_info, so both build scripts stay one line.
+sqt-types = { workspace = true }
+
 [dev-dependencies]
 sqt-reporter = { path = "../sqt-reporter" }
 tokio-util = "0.7"

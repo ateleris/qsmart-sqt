@@ -28,7 +28,8 @@ without it is incomplete (the run was interrupted or a write failed).";
 #[derive(Debug, Parser)]
 #[command(
     name = "sqt",
-    version,
+    // Crate version, git describe and commit (SRS-CDR-001).
+    version = crate::build_info::VERSION,
     about = "Software Qualification Toolkit: qualifies an ML library against its requirements \
              through a Runner"
 )]
