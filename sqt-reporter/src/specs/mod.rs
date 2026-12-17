@@ -85,9 +85,10 @@ pub struct UnreconcilableConstraint {
 /// internal server error). It is distinct from a constraint `Fail`, which
 /// means the binary-under-test did not meet its requirement, and from
 /// `NotSupported`, which means this Runner cannot measure what the spec needs
-/// (#103). `Cancelled` means the job was cancelled on the Runner after a
-/// second termination signal (#63, #119): nothing broke, the operator
-/// stopped the run.
+/// (#103). `Cancelled` means the job was cancelled on the Runner: on a second
+/// termination signal (#63, #119), or by the Runner's operator, another client
+/// or the Runner's own bounds (#154): nothing broke. Without a signal it still
+/// fails the gate (SRS-OPS-001).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutcomeKind {
     /// Every constraint passed.
@@ -99,8 +100,9 @@ pub enum OutcomeKind {
     NotSupported,
     /// The Runner could not execute the job.
     InfraError,
-    /// The job was cancelled on the Runner after a second termination signal
-    /// (#63, #119). Distinct from an infrastructure error: nothing broke.
+    /// The job was cancelled on the Runner (second termination signal, or a
+    /// Runner-side cancellation; #63, #119, #154). Distinct from an
+    /// infrastructure error: nothing broke.
     Cancelled,
 }
 
@@ -178,8 +180,8 @@ impl SpecResult {
     }
 
     /// Construct a synthetic `SpecResult` for a specification whose job was
-    /// cancelled on the Runner after a second termination signal (Runner error
-    /// code `CANCELLED`; #63, #119).
+    /// cancelled on the Runner (second termination signal, or a Runner-side
+    /// cancellation; Runner error code `CANCELLED`; #63, #119, #154).
     ///
     /// Distinct from [`SpecResult::infra_error`]: nothing broke, the operator
     /// stopped the run. The single outcome carries the Runner's structured

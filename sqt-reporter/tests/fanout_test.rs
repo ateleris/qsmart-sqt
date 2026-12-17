@@ -203,7 +203,7 @@ async fn one_failing_workload_type_fails_the_requirement() {
         .expect("one failing result");
     assert_eq!(failing["target"]["workload_type"], "pixel_segmentation");
     assert_eq!(failing["target"]["workload_fan_out"], true);
-    assert!(rep.summary.is_gate_failure(), "a failing workload type must fail the run");
+    assert!(rep.summary.is_gate_failure(false), "a failing workload type must fail the run");
 }
 
 /// Verifies: SRS-FUNC-019

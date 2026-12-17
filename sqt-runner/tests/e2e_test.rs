@@ -365,7 +365,7 @@ async fn orchestrator_against_the_reference_runner() {
         "{:?}",
         slow_result.outcomes.iter().map(|o| &o.message).collect::<Vec<_>>()
     );
-    assert!(report.summary.is_gate_failure(), "a failing spec must fail the gate");
+    assert!(report.summary.is_gate_failure(false), "a failing spec must fail the gate");
 
     // The Runner's declared requirements were discovered and preserved.
     // REQ-E2E-DELETED is deleted, so it is neither testable nor compliant by
@@ -399,7 +399,7 @@ async fn orchestrator_against_the_reference_runner() {
     let slow_ok = spec(&dir, "slow-ok.sqt.yaml", "REQ-E2E-SLOW", "", 0);
     let (report, _) = run_session(&url, &dir, &[&pass, &fail_ok, &slow_ok]).await.unwrap();
     assert!(report.results.iter().all(|r| r.outcome_kind == OutcomeKind::Pass));
-    assert!(!report.summary.is_gate_failure(), "an all-pass run must pass the gate");
+    assert!(!report.summary.is_gate_failure(false), "an all-pass run must pass the gate");
 
     // The infrastructure-error path (SRS-VAL-001). Against a second Runner
     // that answers `instrumentation: valgrind` but has no valgrind in its
@@ -425,7 +425,7 @@ async fn orchestrator_against_the_reference_runner() {
         "the infrastructure error is the Valgrind tool, not the primary job: {message}"
     );
     assert_eq!(*outcome_of(&report, "REQ-E2E-PASS"), OutcomeKind::Pass);
-    assert!(report.summary.is_gate_failure(), "an infrastructure error fails the gate");
+    assert!(report.summary.is_gate_failure(false), "an infrastructure error fails the gate");
 }
 
 /// Submit one plain job to `client` and wait for it to end.

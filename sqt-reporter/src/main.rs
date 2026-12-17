@@ -8,7 +8,7 @@ use anyhow::Result;
 use clap::Parser;
 use sqt_reporter::cli::{Cli, Commands, SchemaKind};
 use sqt_reporter::{
-    api, config, evidence, orchestrator, outputs, preflight, report, schema, specs,
+    api, config, evidence, orchestrator, outputs, preflight, report, schema, signals, specs,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -115,11 +115,12 @@ async fn main() -> Result<()> {
                 output.as_deref(),
             )?;
             report::print_terminal(&rep, &written.run_dir);
+            let code = report::exit_code(result.interrupted, &rep.summary);
             if let Some(reason) = &stopped {
                 println!("Run stopped before evaluation: {reason}");
                 // A run a termination signal stopped exits like any interrupted
                 // run (SRS-OPS-008).
-                std::process::exit(if result.interrupted { 2 } else { 1 });
+                std::process::exit(code);
             }
             tracing::info!("Report: {}", written.report_json.display());
             if let Some(ref path) = output {
@@ -127,13 +128,11 @@ async fn main() -> Result<()> {
             }
             tracing::info!("QDP bundle: {}", written.qdp.display());
 
-            // Exit code 2 for interrupted, 1 for any failed, infra-errored or
-            // not-supported spec (SRS-OPS-001/006), 0 only when everything passed.
-            if result.interrupted {
-                std::process::exit(2);
-            }
-            if rep.summary.is_gate_failure() {
-                std::process::exit(1);
+            // Exit code 2 for interrupted, 1 for any failed, infra-errored,
+            // not-supported or un-signalled-cancelled spec (SRS-OPS-001/006),
+            // 0 only when everything passed.
+            if code != 0 {
+                std::process::exit(code);
             }
         }
     }
@@ -158,44 +157,10 @@ fn build_client(cfg: &config::SqtConfig) -> Result<api::ApiClient> {
 /// Handle Ctrl-C and SIGTERM (SRS-OPS-008): the first signal cancels the first
 /// token, which stops submitting and lets the jobs already on the Runner
 /// finish; a second signal cancels the second, which cancels them on the
-/// Runner (#63) and waits only for the Runner to acknowledge that.
+/// Runner (#63) and waits only for the Runner to acknowledge that; a third
+/// ends the process at once with exit code 2 (#154).
 fn spawn_signal_handler() -> (CancellationToken, CancellationToken) {
-    let (shutdown, abort) = (CancellationToken::new(), CancellationToken::new());
-    let (s, a) = (shutdown.clone(), abort.clone());
-    tokio::spawn(async move {
-        wait_for_signal().await;
-        s.cancel();
-        tracing::warn!(
-            "Shutdown signal received -- no further jobs are submitted; waiting for the jobs \
-             already running to finish (signal again to cancel them)"
-        );
-        wait_for_signal().await;
-        a.cancel();
-        tracing::warn!("Second shutdown signal -- cancelling the running jobs on the Runner");
-    });
-    (shutdown, abort)
-}
-
-/// Returns on Ctrl-C or SIGTERM.
-async fn wait_for_signal() {
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {},
-        () = wait_for_sigterm() => {},
-    }
-}
-
-/// Returns when SIGTERM is received (Unix only).  On non-Unix targets this
-/// future never resolves, so the `tokio::select!` in the signal handler
-/// simply ignores this branch.
-async fn wait_for_sigterm() {
-    #[cfg(unix)]
-    {
-        let mut sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install SIGTERM handler");
-        sig.recv().await;
-    }
-    #[cfg(not(unix))]
-    {
-        std::future::pending::<()>().await;
-    }
+    signals::spawn_signal_handler(signals::termination_signals(), |code| {
+        std::process::exit(code);
+    })
 }

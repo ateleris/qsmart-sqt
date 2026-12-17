@@ -456,7 +456,7 @@ impl ApiClient {
                 backoff_secs = backoff.as_secs(),
                 "transient Runner error ({reason}); retrying"
             );
-            tokio::time::sleep(backoff).await;
+            tokio::time::sleep(backoff.min(MAX_DEADLINE)).await;
         }
     }
 
@@ -592,7 +592,7 @@ impl ApiClient {
 
         let resp: JobStatusResponse =
             serde_json::from_slice(&body).context("Failed to parse JobStatusResponse")?;
-        validate_job_status(&resp)?;
+        validate_job_status(&resp, job_id)?;
         Ok(resp)
     }
 
@@ -617,7 +617,7 @@ impl ApiClient {
         }
         let resp: JobStatusResponse =
             serde_json::from_slice(&body).context("Failed to parse JobStatusResponse")?;
-        validate_job_status(&resp)?;
+        validate_job_status(&resp, job_id)?;
         Ok(resp)
     }
 
@@ -626,27 +626,55 @@ impl ApiClient {
     /// acknowledged cancellation"). That is `cancelled`, or the job's own
     /// final status if it finished first; either is returned.
     ///
+    /// The HTTP calls themselves are bounded by `within` too (#154), so a
+    /// Runner that accepts the connection and never answers cannot hold the
+    /// shutdown past the settle window.
+    ///
     /// # Errors
     ///
     /// Returns an error if a request fails or the job is still not terminal
-    /// after `within`.
+    /// (or a request has not answered) within `within`.
     pub async fn cancel_and_settle(
         &self,
         job_id: &str,
         within: Duration,
     ) -> Result<JobStatusResponse> {
-        let deadline = Instant::now() + within;
-        let mut resp = self.cancel_job(job_id).await?;
+        let deadline = deadline_after(Instant::now(), within);
+        let bound = within.min(MAX_DEADLINE);
+        let mut resp = match tokio::time::timeout(bound, self.cancel_job(job_id)).await {
+            Ok(result) => result?,
+            Err(_) => bail!(
+                "job {job_id} did not acknowledge its cancellation within {within:.1?} — \
+                 the cancel request did not answer in time"
+            ),
+        };
         while !resp.status.is_terminal() {
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 bail!(
                     "job {job_id} did not acknowledge its cancellation within {within:.1?} — \
                      last status: {:?}",
                     resp.status
                 );
             }
-            tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
-            resp = self.get_job_status(job_id).await?;
+            tokio::time::sleep(CANCEL_POLL_INTERVAL.min(deadline.saturating_duration_since(now)))
+                .await;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                bail!(
+                    "job {job_id} did not acknowledge its cancellation within {within:.1?} — \
+                     last status: {:?}",
+                    resp.status
+                );
+            }
+            resp = match tokio::time::timeout(remaining, self.get_job_status(job_id)).await {
+                Ok(result) => result?,
+                Err(_) => bail!(
+                    "job {job_id} did not acknowledge its cancellation within {within:.1?} — \
+                     last status: {:?}",
+                    resp.status
+                ),
+            };
         }
         Ok(resp)
     }
@@ -675,9 +703,10 @@ impl ApiClient {
     /// on the Runner instead of leaving it behind (#115, SRS-OPS-008).
     pub async fn wait_for_job(&self, job_id: &str, timeout: Duration) -> Result<JobStatusResponse> {
         // Clamp to a sane floor so a misconfigured 0 can't busy-loop.
-        let max_delay = Duration::from_secs(self.options.poll_interval_max_secs.max(1));
+        let max_delay =
+            Duration::from_secs(self.options.poll_interval_max_secs.max(1)).min(MAX_DEADLINE);
         let queue_timeout = Duration::from_secs(self.options.queue_timeout_secs);
-        let queue_deadline = Instant::now() + queue_timeout;
+        let queue_deadline = deadline_after(Instant::now(), queue_timeout);
         let mut run_deadline = None;
         let mut delay =
             Duration::from_secs(self.options.poll_interval_initial_secs.max(1)).min(max_delay);
@@ -701,7 +730,7 @@ impl ApiClient {
                     }
                     .into());
                 }
-            } else if now >= *run_deadline.get_or_insert(now + timeout) {
+            } else if now >= *run_deadline.get_or_insert_with(|| deadline_after(now, timeout)) {
                 return Err(JobWaitExpired {
                     job_id: job_id.to_owned(),
                     phase: WaitPhase::Run,
@@ -712,7 +741,7 @@ impl ApiClient {
             }
 
             tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(max_delay);
+            delay = delay.saturating_mul(2).min(max_delay);
         }
     }
 }
@@ -720,6 +749,17 @@ impl ApiClient {
 /// How often [`ApiClient::cancel_and_settle`] asks whether a cancelled job
 /// has stopped. A cancelled job stops within moments, so no backoff.
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The farthest deadline [`deadline_after`] will place in the future. Far
+/// above any configured bound (the config validator refuses absurd values),
+/// and small enough that adding it to an `Instant` cannot overflow.
+const MAX_DEADLINE: Duration = Duration::from_hours(24 * 365);
+
+/// `now` moved forward by `duration`, clamped so no configured (or
+/// programmatically built) duration can overflow `Instant` and panic (#154).
+fn deadline_after(now: Instant, duration: Duration) -> Instant {
+    now.checked_add(duration).unwrap_or_else(|| now + MAX_DEADLINE)
+}
 
 /// Which bound [`JobWaitExpired`] reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -844,13 +884,20 @@ fn has_error_object(body: &[u8]) -> bool {
 // Response schema validators  (SRS-IF-007)
 // ---------------------------------------------------------------------------
 
-/// Validate required fields of a `JobStatusResponse`.
+/// Validate required fields of a `JobStatusResponse` for the job
+/// `requested` (SRS-IF-007).
 ///
-/// A missing or empty `job_id` indicates a non-conformant response; the caller
-/// records the affected job as infrastructure-failed.
-fn validate_job_status(resp: &sqt_types::JobStatusResponse) -> anyhow::Result<()> {
+/// An empty `job_id` or one for another job indicates a non-conformant
+/// response; the caller records the affected job as infrastructure-failed.
+fn validate_job_status(resp: &sqt_types::JobStatusResponse, requested: &str) -> anyhow::Result<()> {
     if resp.job_id.is_empty() {
         anyhow::bail!("schema: job_id field is empty in JobStatusResponse");
+    }
+    if resp.job_id != requested {
+        anyhow::bail!(
+            "schema: JobStatusResponse job_id {:?} does not match the requested job {requested:?}",
+            resp.job_id
+        );
     }
     Ok(())
 }
@@ -1070,15 +1117,37 @@ mod tests {
     #[test]
     fn validate_job_status_rejects_empty_job_id() {
         let resp = make_job_status_resp("");
-        let err = validate_job_status(&resp).unwrap_err();
+        let err = validate_job_status(&resp, "job-abc").unwrap_err();
         assert!(err.to_string().contains("job_id"), "error should mention job_id: {err}");
+    }
+
+    /// Verifies: SRS-IF-007
+    #[test]
+    fn validate_job_status_rejects_a_job_id_other_than_the_requested_one() {
+        let resp = make_job_status_resp("job-other");
+        let err = validate_job_status(&resp, "job-abc").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("job-other"), "error should name the response id: {msg}");
+        assert!(msg.contains("job-abc"), "error should name the requested id: {msg}");
     }
 
     /// Verifies: SRS-IF-007
     #[test]
     fn validate_job_status_accepts_valid_response() {
         let resp = make_job_status_resp("job-abc");
-        assert!(validate_job_status(&resp).is_ok());
+        assert!(validate_job_status(&resp, "job-abc").is_ok());
+    }
+
+    /// Verifies: SRS-OPS-008
+    #[test]
+    fn a_huge_configured_duration_cannot_overflow_an_instant() {
+        // #154: an unbounded duration setting used to overflow `Instant +
+        // Duration` and panic. The deadline is clamped instead.
+        let now = Instant::now();
+        let deadline = deadline_after(now, Duration::from_secs(u64::MAX));
+        assert!(deadline > now);
+        let normal = deadline_after(now, Duration::from_secs(30));
+        assert!(normal > now && normal < deadline);
     }
 
     fn make_version_resp(api_version: &str, runner_version: &str) -> sqt_types::VersionResponse {

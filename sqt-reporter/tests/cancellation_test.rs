@@ -101,7 +101,9 @@ async fn spawn_runner(cancel_requested: Arc<AtomicBool>) -> String {
             "/api/v1/jobs/{job_id}/cancel",
             post(move |Path(job_id): Path<String>| {
                 cancel_requested.store(true, Ordering::SeqCst);
-                async move { (axum::http::StatusCode::ACCEPTED, Json(job_status(job_id, false))) }
+                // The job acknowledges its cancellation at once as `cancelled`,
+                // so the settle path does not depend on the poll interval.
+                async move { (axum::http::StatusCode::ACCEPTED, Json(job_status(job_id, true))) }
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -172,7 +174,10 @@ async fn a_second_signal_cancels_the_running_job_and_reports_it_cancelled() {
     assert_eq!(report.summary.cancelled, 1, "counted as cancelled");
     assert_eq!(report.summary.infra_errors, 0, "not an infrastructure error");
     assert_eq!(report.summary.failed, 0, "not a qualification failure");
-    assert!(!report.summary.is_gate_failure(), "an interrupted run exits 2 (SRS-OPS-008), not 1");
+    assert!(
+        !report.summary.is_gate_failure(true),
+        "an interrupted run exits 2 (SRS-OPS-008), not 1"
+    );
     let json = serde_json::to_value(&report).unwrap();
     assert_eq!(json["schema_version"], "2.0");
     assert_eq!(json["results"][0]["outcome_kind"], "CANCELLED");
@@ -346,7 +351,7 @@ async fn spawn_tooling_cancel_runner(
             "/api/v1/jobs/{job_id}/cancel",
             post(move |Path(job_id): Path<String>| {
                 cancel_requested.store(true, Ordering::SeqCst);
-                async move { (axum::http::StatusCode::ACCEPTED, Json(job_status(job_id, false))) }
+                async move { (axum::http::StatusCode::ACCEPTED, Json(job_status(job_id, true))) }
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -494,4 +499,240 @@ async fn a_tooling_job_skipped_by_a_shutdown_is_reported_as_interrupted() {
     let line = text.lines().find(|l| l.starts_with("REQ-SKIP")).unwrap();
     assert!(line.ends_with("BLOCKED"), "{line}");
     assert!(!text.contains("TRANSPORT_ERROR"), "not a transport error: {text}");
+}
+
+/// A mock Runner whose job reports `cancelled` at once, as when the Runner's
+/// operator or another client cancels it: no signal from the Reporter.
+async fn spawn_cancelled_runner() -> String {
+    let app = Router::new()
+        .route(
+            "/api/v1/version",
+            get(|| async {
+                Json(VersionResponse {
+                    api_version: "2.1".into(),
+                    runner_version: "0.1.0-test".into(),
+                    target_id: "test-x86".into(),
+                    os: "linux".into(),
+                    toolchain_versions: std::collections::HashMap::new(),
+                    max_concurrent_jobs: Some(1),
+                })
+            }),
+        )
+        .route(
+            "/api/v1/docs",
+            get(|| async { Json(DocsResponse { documents: vec![], attachments: vec![] }) }),
+        )
+        .route(
+            "/api/v1/jobs",
+            post(|| async {
+                (
+                    axum::http::StatusCode::ACCEPTED,
+                    Json(JobAccepted {
+                        job_id: "j1".into(),
+                        status: sqt_types::AcceptedStatus::Accepted,
+                        queue_position: 1,
+                        created_at: "2026-01-01T00:00:00Z".into(),
+                    }),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/jobs/{job_id}",
+            get(|Path(job_id): Path<String>| async move { Json(job_status(job_id, true)) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// Verifies: SRS-OPS-001, SRS-OPS-008
+#[tokio::test]
+async fn a_runner_side_cancellation_without_a_signal_fails_the_gate() {
+    // #154: the Runner cancels the job on its own (its operator, another
+    // client, its queue timeout). Without a signal the run is not interrupted
+    // and exits 0 today; it must fail the gate (exit 1) because the
+    // requirement was not verified.
+    let url = spawn_cancelled_runner().await;
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("spec.sqt.yaml");
+    std::fs::write(&spec, SPEC).unwrap();
+    let cfg_path = dir.path().join("sqt-reporter.yaml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "project:\n  name: RunnerCancel\n  version: \"1.0\"\ntest_specs:\n  files:\n    - \"{}\"\nrunner:\n  url: \"{url}\"\n  retry_max: 0\n  retry_backoff_initial_secs: 0\n  poll_interval_initial_secs: 1\n  poll_interval_max_secs: 1\nreport:\n  output_dir: \"{}\"\n",
+            spec.display(),
+            dir.path().join("out").display()
+        ),
+    )
+    .unwrap();
+    let cfg = config::load_config(&cfg_path).unwrap();
+    let loaded = specs::loader::load_specs(
+        &cfg.test_specs.files,
+        cfg.runner.job_timeout_secs,
+        cfg.runner.job_safety_timeout_secs,
+    )
+    .unwrap();
+    let client = api::ApiClient::new(&cfg.runner.url, None, (&cfg.runner).into()).unwrap();
+    let mut store =
+        evidence::EvidenceStore::new(evidence::RunDir::create(dir.path()).unwrap()).unwrap();
+
+    let (result, provenance) = orchestrator::run_with_abort(
+        &loaded,
+        &client,
+        &cfg,
+        CancellationToken::new(),
+        CancellationToken::new(),
+        &mut store,
+    )
+    .await
+    .unwrap();
+
+    assert!(!result.interrupted, "no signal arrived, so the run was not interrupted");
+    assert_eq!(result.results[0].outcome, specs::OutcomeKind::Cancelled);
+    let report = report::Report::from_run_result(&result, provenance);
+    assert_eq!(report.summary.cancelled, 1);
+    assert_eq!(report.summary.infra_errors, 0);
+    assert!(
+        report.summary.is_gate_failure(false),
+        "a runner-side cancellation without a signal fails the gate"
+    );
+    assert_eq!(report::exit_code(false, &report.summary), 1);
+    assert_eq!(report::exit_code(true, &report.summary), 2);
+}
+
+/// A mock Runner whose submission takes a moment, then accepts the job; the
+/// cancel request records itself and acknowledges `cancelled`.
+async fn spawn_slow_submit_runner(
+    submit_started: Arc<AtomicBool>,
+    cancel_requested: Arc<AtomicBool>,
+) -> String {
+    let polled = cancel_requested.clone();
+    let app = Router::new()
+        .route(
+            "/api/v1/version",
+            get(|| async {
+                Json(VersionResponse {
+                    api_version: "2.1".into(),
+                    runner_version: "0.1.0-test".into(),
+                    target_id: "test-x86".into(),
+                    os: "linux".into(),
+                    toolchain_versions: std::collections::HashMap::new(),
+                    max_concurrent_jobs: Some(1),
+                })
+            }),
+        )
+        .route(
+            "/api/v1/docs",
+            get(|| async { Json(DocsResponse { documents: vec![], attachments: vec![] }) }),
+        )
+        .route(
+            "/api/v1/jobs",
+            post(move || {
+                let submit_started = submit_started.clone();
+                async move {
+                    submit_started.store(true, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    (
+                        axum::http::StatusCode::ACCEPTED,
+                        Json(JobAccepted {
+                            job_id: "j1".into(),
+                            status: sqt_types::AcceptedStatus::Accepted,
+                            queue_position: 1,
+                            created_at: "2026-01-01T00:00:00Z".into(),
+                        }),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/v1/jobs/{job_id}",
+            get(move |Path(job_id): Path<String>| {
+                let cancelled = polled.load(Ordering::SeqCst);
+                async move { Json(job_status(job_id, cancelled)) }
+            }),
+        )
+        .route(
+            "/api/v1/jobs/{job_id}/cancel",
+            post(move |Path(job_id): Path<String>| {
+                cancel_requested.store(true, Ordering::SeqCst);
+                async move { (axum::http::StatusCode::ACCEPTED, Json(job_status(job_id, true))) }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// Verifies: SRS-OPS-008
+#[tokio::test]
+async fn a_submit_in_flight_during_the_first_signal_is_cancelled_on_arrival() {
+    // #154: a signal that arrives while a submission is in flight must not
+    // leave a job running on the Runner: once the Runner accepts it, the job
+    // is cancelled and reported CANCELLED.
+    let submit_started = Arc::new(AtomicBool::new(false));
+    let cancel_requested = Arc::new(AtomicBool::new(false));
+    let url = spawn_slow_submit_runner(submit_started.clone(), cancel_requested.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("spec.sqt.yaml");
+    std::fs::write(&spec, SPEC).unwrap();
+    let cfg_path = dir.path().join("sqt-reporter.yaml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "project:\n  name: SubmitSignal\n  version: \"1.0\"\ntest_specs:\n  files:\n    - \"{}\"\nrunner:\n  url: \"{url}\"\n  retry_max: 0\n  retry_backoff_initial_secs: 0\n  poll_interval_initial_secs: 1\n  poll_interval_max_secs: 1\nreport:\n  output_dir: \"{}\"\n",
+            spec.display(),
+            dir.path().join("out").display()
+        ),
+    )
+    .unwrap();
+    let cfg = config::load_config(&cfg_path).unwrap();
+    let loaded = specs::loader::load_specs(
+        &cfg.test_specs.files,
+        cfg.runner.job_timeout_secs,
+        cfg.runner.job_safety_timeout_secs,
+    )
+    .unwrap();
+    let client = api::ApiClient::new(&cfg.runner.url, None, (&cfg.runner).into()).unwrap();
+    let mut store =
+        evidence::EvidenceStore::new(evidence::RunDir::create(dir.path()).unwrap()).unwrap();
+
+    let shutdown = CancellationToken::new();
+    let signaller = {
+        let shutdown = shutdown.clone();
+        let submit_started = submit_started.clone();
+        tokio::spawn(async move {
+            while !submit_started.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            shutdown.cancel();
+        })
+    };
+    let (result, _) = orchestrator::run_with_abort(
+        &loaded,
+        &client,
+        &cfg,
+        shutdown,
+        CancellationToken::new(),
+        &mut store,
+    )
+    .await
+    .unwrap();
+    signaller.await.unwrap();
+
+    assert!(
+        cancel_requested.load(Ordering::SeqCst),
+        "the job accepted while the run was interrupted is cancelled on the Runner"
+    );
+    assert!(result.interrupted);
+    let spec = &result.results[0];
+    assert_eq!(spec.outcome, specs::OutcomeKind::Cancelled);
+    assert_eq!(spec.outcomes[0].evidence["error_code"], "CANCELLED");
+    assert!(
+        spec.outcomes[0].message.contains("while the run was interrupted"),
+        "{}",
+        spec.outcomes[0].message
+    );
 }

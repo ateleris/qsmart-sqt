@@ -13,10 +13,11 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 const RUN_AFTER_HELP: &str = "\
 Exit codes:
   0  every specification passed
-  1  a specification failed, hit an infrastructure error, or needed an
-     instrumentation the Runner could not provide (NOT_SUPPORTED)
-  2  the run was interrupted (Ctrl-C or SIGTERM); a specification whose job was
-     cancelled on the Runner is counted as CANCELLED and also exits 2
+  1  a specification failed, hit an infrastructure error, needed an
+     instrumentation the Runner could not provide (NOT_SUPPORTED), or was
+     cancelled on the Runner in a run this process was not asked to stop
+     (CANCELLED)
+  2  the run was interrupted (Ctrl-C or SIGTERM)
 
 Each run writes its report, PDF, traceability matrix, QDP archive and evidence
 into <report.output_dir>/runs/<run_id>/ and prints that location at the end.";

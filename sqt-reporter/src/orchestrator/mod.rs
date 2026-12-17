@@ -7,11 +7,7 @@
 //! the configured limit (SRS-PERF-001, SRS-PERF-002), and evaluates each
 //! specification's constraints against the returned metrics (SRS-FUNC-007).
 
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use anyhow::{Context, Result};
 use sqt_types::{Instrumentation, JobRequest, JobStatus, VersionResponse, WorkloadType};
@@ -26,6 +22,7 @@ use crate::{
     constraint::{ConstraintOutcome, evaluator::evaluate},
     evidence::{EvidenceMeta, EvidenceStore},
     report::{ConfigSummary, RunProvenance},
+    signals::CANCEL_WAIT,
     specs::{Measurement, RunResult, SpecResult, TestSpec},
 };
 
@@ -191,6 +188,35 @@ const SAFETY_TIMEOUT: &str = "SAFETY_TIMEOUT";
 /// `runner.queue_timeout_secs` (#115).
 const QUEUE_TIMEOUT: &str = "QUEUE_TIMEOUT";
 
+/// The error code of a job cancelled on the Runner (`JobErrorCode::Cancelled`
+/// on the wire).
+const CANCELLED: &str = "CANCELLED";
+
+/// A job cancelled on a termination signal — a second signal, or a submit
+/// that came back after the first — whose cancellation the Runner did not
+/// acknowledge or could not be sent (#154, SRS-OPS-008). Reported as
+/// `CANCELLED`, never `INFRA_ERROR`: the operator stopped the run, and the
+/// cancel error is kept in the evidence.
+#[derive(Debug)]
+struct CancelledJob {
+    message: String,
+    /// The error of the cancel request, when it failed.
+    cancel_error: Option<String>,
+}
+
+impl std::fmt::Display for CancelledJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CancelledJob {}
+
+/// The [`CancelledJob`] of an error, if it is one.
+fn cancelled_job(error: &anyhow::Error) -> Option<&CancelledJob> {
+    error.chain().find_map(|e| e.downcast_ref::<CancelledJob>())
+}
+
 /// A job the Orchestrator gave up waiting for and cancelled on the Runner
 /// because it stayed non-terminal past its bound (#115, SRS-OPS-008):
 /// reported as an infrastructure error, with `code` naming the bound
@@ -242,6 +268,16 @@ impl Failure {
                 code: abandoned.code.to_string(),
                 message: abandoned.message.clone(),
                 details: None,
+            };
+        }
+        if let Some(cancelled) = error.chain().find_map(|e| e.downcast_ref::<CancelledJob>()) {
+            return Self {
+                code: CANCELLED.to_string(),
+                message: cancelled.message.clone(),
+                details: cancelled
+                    .cancel_error
+                    .as_ref()
+                    .map(|e| serde_json::json!({ "cancel_error": e }).to_string()),
             };
         }
         match error.chain().find_map(|e| e.downcast_ref::<crate::api::client::RunnerError>()) {
@@ -418,8 +454,76 @@ fn primary_succeeded(result: &Result<sqt_types::JobStatusResponse>) -> bool {
     matches!(result, Ok(r) if r.status == JobStatus::Complete && r.metrics.return_code == Some(0))
 }
 
+/// Submit a job unless a termination signal has already arrived (#118). A
+/// signal that arrives while the submission is in flight does not lose the
+/// job: once the Runner answers with a job id, the job is cancelled on the
+/// Runner and reported `CANCELLED` (#154, SRS-OPS-008). Returns the accepted
+/// job id, or the error along with the job id when one was accepted.
+async fn submit_or_cancel(
+    client: &ApiClient,
+    request: &JobRequest,
+    shutdown: &CancellationToken,
+) -> std::result::Result<String, SubmitFailure> {
+    if shutdown.is_cancelled() {
+        return Err(SubmitFailure {
+            job_id: None,
+            error: skipped_job(tool_name(&request.instrumentation)),
+        });
+    }
+    let job_id =
+        client.submit_job(request).await.map_err(|error| SubmitFailure { job_id: None, error })?;
+    if shutdown.is_cancelled() {
+        tracing::warn!(
+            job_id = %job_id,
+            "shutdown signal arrived while the job was being submitted; cancelling it on the Runner"
+        );
+        let reason = "the job was submitted while the run was interrupted";
+        let error = cancel_after_signal(client, &job_id, reason).await;
+        return Err(SubmitFailure { job_id: Some(job_id), error });
+    }
+    Ok(job_id)
+}
+
+/// A submission that did not yield a job to poll: the error, and the job id
+/// when the Runner accepted the job before the interruption cancelled it.
+struct SubmitFailure {
+    job_id: Option<String>,
+    error: anyhow::Error,
+}
+
+/// Cancel `job_id` on the Runner after a termination signal and return the
+/// `CANCELLED` error to record: a cancel that cannot be sent or acknowledged
+/// is still a cancellation, with the cancel error in the evidence (#154).
+async fn cancel_after_signal(client: &ApiClient, job_id: &str, reason: &str) -> anyhow::Error {
+    match client.cancel_and_settle(job_id, CANCEL_WAIT).await {
+        Ok(settled) => {
+            tracing::warn!(
+                job_id,
+                status = ?settled.status,
+                "{reason}; cancelled it on the Runner (it reports {:?})",
+                settled.status
+            );
+            anyhow::Error::new(CancelledJob {
+                message: format!(
+                    "{reason}; cancelled it on the Runner (it reports {:?})",
+                    settled.status
+                ),
+                cancel_error: None,
+            })
+        }
+        Err(cancel_error) => {
+            tracing::warn!(job_id, error = %cancel_error, "{reason}; cancelling it on the Runner failed");
+            anyhow::Error::new(CancelledJob {
+                message: format!("{reason}; cancelling it on the Runner failed: {cancel_error:#}"),
+                cancel_error: Some(format!("{cancel_error:#}")),
+            })
+        }
+    }
+}
+
 /// Submit and poll one tooling job. A termination signal before the
-/// submission skips it; a second one stops the polling.
+/// submission skips it; one during the submission cancels the accepted job;
+/// a second signal stops the polling.
 async fn run_tooling_job(
     client: &ApiClient,
     request: &JobRequest,
@@ -428,21 +532,16 @@ async fn run_tooling_job(
 ) -> ToolingJob {
     let instrumentation = request.instrumentation.clone();
     let tool = tool_name(&instrumentation);
-    if shutdown.is_cancelled() {
-        return ToolingJob { instrumentation, job_id: None, result: Err(skipped_job(tool)) };
-    }
-    let job_id = match client.submit_job(request).await {
+    let job_id = match submit_or_cancel(client, request, shutdown).await {
         Ok(id) => id,
-        Err(e) => return ToolingJob { instrumentation, job_id: None, result: Err(e) },
+        Err(SubmitFailure { job_id, error }) => {
+            return ToolingJob { instrumentation, job_id, result: Err(error) };
+        }
     };
     tracing::info!(use_case = ?request.use_case, job_id = %job_id, "submitted {tool} job");
     let result = wait_or_cancel(client, &job_id, abort).await;
     ToolingJob { instrumentation, job_id: Some(job_id), result }
 }
-
-/// How long the Orchestrator waits, after a second termination signal, for
-/// the Runner to acknowledge the cancellation of a job (SRS-OPS-008).
-const CANCEL_WAIT: Duration = Duration::from_secs(30);
 
 /// Poll job `job_id` to a terminal state. A second termination signal
 /// (`abort`) stops the waiting and cancels the job on the Runner instead, so
@@ -462,25 +561,70 @@ async fn wait_or_cancel(
     tokio::select! {
         res = client.wait_for_job(job_id, client.job_safety_timeout()) => match res {
             Ok(resp) => Ok(resp),
-            Err(e) => Err(cancel_expired(client, job_id, &e).await),
+            Err(e) => Err(handle_poll_error(client, job_id, e).await),
         },
         () = abort.cancelled() => {
             tracing::warn!(job_id, "second shutdown signal: cancelling the job on the Runner");
-            client.cancel_and_settle(job_id, CANCEL_WAIT).await.with_context(|| {
-                format!("second shutdown signal received; cancelling job {job_id} failed")
-            })
+            match client.cancel_and_settle(job_id, CANCEL_WAIT).await {
+                Ok(resp) => Ok(resp),
+                Err(cancel_error) => {
+                    tracing::warn!(job_id, error = %cancel_error, "cancelling the job on the Runner failed");
+                    // A failed cancel is still a cancellation, not an
+                    // infrastructure error (#154): keep the cancel error.
+                    Err(anyhow::Error::new(CancelledJob {
+                        message: format!(
+                            "second shutdown signal received; cancelling job {job_id} on the \
+                             Runner failed: {cancel_error:#}"
+                        ),
+                        cancel_error: Some(format!("{cancel_error:#}")),
+                    }))
+                }
+            }
         }
     }
 }
 
-/// Cancel job `job_id` on the Runner after [`ApiClient::wait_for_job`] gave it
-/// up, and return the error to record (#115, SRS-OPS-008). A transport error
-/// is returned as it is: the Runner never answered a poll, so nothing could
-/// acknowledge a cancellation either. A job that stayed non-terminal past its
-/// bound is cancelled and settled here instead of being left to run.
-async fn cancel_expired(client: &ApiClient, job_id: &str, error: &anyhow::Error) -> anyhow::Error {
-    let Some(expired) = crate::api::client::job_wait_expired(error) else {
-        return anyhow::anyhow!("{error:#}");
+/// Turn a [`ApiClient::wait_for_job`] error into the error to record (#115,
+/// SRS-OPS-008):
+///
+/// * a job that stayed non-terminal past its bound is cancelled and settled on
+///   the Runner and returned as an [`AbandonedJob`] naming the bound;
+/// * any other poll failure (the Runner answered an error, or could not be
+///   reached) attempts to cancel the job on the Runner, bounded, so it is not
+///   left running there, and returns the original error — with the Runner's
+///   error code preserved (SRS-REL-003, #154) — with the cancel attempt as
+///   context.
+async fn handle_poll_error(
+    client: &ApiClient,
+    job_id: &str,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let Some(expired) = crate::api::client::job_wait_expired(&error) else {
+        let note = match client.cancel_and_settle(job_id, CANCEL_WAIT).await {
+            Ok(settled) => {
+                tracing::warn!(
+                    job_id,
+                    error = %error,
+                    "polling the job failed; cancelled it on the Runner"
+                );
+                format!(
+                    "cancelled it on the Runner after the poll failure (it reports {:?})",
+                    settled.status
+                )
+            }
+            Err(cancel_error) => {
+                tracing::warn!(
+                    job_id,
+                    error = %error,
+                    cancel_error = %cancel_error,
+                    "polling the job failed; cancelling it on the Runner failed"
+                );
+                format!(
+                    "cancelling it on the Runner after the poll failure failed: {cancel_error:#}"
+                )
+            }
+        };
+        return error.context(note);
     };
     let code = match expired.phase {
         crate::api::client::WaitPhase::Queue => QUEUE_TIMEOUT,
@@ -511,6 +655,7 @@ async fn cancel_expired(client: &ApiClient, job_id: &str, error: &anyhow::Error)
 fn tooling_failure(job: &ToolingJob) -> Option<Failure> {
     match &job.result {
         Err(e) if crate::api::client::validation_refusal(e).is_some() => None,
+        Err(e) if cancelled_job(e).is_some() => None,
         Err(e) => Some(Failure::of_request(e)),
         Ok(r) if matches!(r.status, JobStatus::Failed | JobStatus::Cancelled) => {
             Some(Failure::of_job(r))
@@ -816,23 +961,14 @@ async fn submit_and_poll_all(
                     tooling: Vec::new(),
                 };
             };
-            if shutdown.is_cancelled() {
-                return JobOutcome {
-                    key: key.clone(),
-                    job_id: None,
-                    timeout_secs,
-                    result: Err(skipped_job(tool_name(&Instrumentation::None))),
-                    tooling: Vec::new(),
-                };
-            }
-            let job_id = match client.submit_job(request).await {
+            let job_id = match submit_or_cancel(client, request, shutdown).await {
                 Ok(id) => id,
-                Err(e) => {
+                Err(SubmitFailure { job_id, error }) => {
                     return JobOutcome {
                         key: key.clone(),
-                        job_id: None,
+                        job_id,
                         timeout_secs,
-                        result: Err(e),
+                        result: Err(error),
                         tooling: Vec::new(),
                     };
                 }
@@ -1133,14 +1269,19 @@ async fn session(
                 Err(e) => {
                     let failure = Failure::of_request(e);
                     let evidence = failure.evidence(job_ids.get(&key).map(|(id, _)| id.as_str()));
+                    if cancelled_job(e).is_some() {
+                        return SpecResult::cancelled(spec.clone(), failure.to_string(), evidence);
+                    }
                     return SpecResult::infra_error(spec.clone(), failure.to_string(), evidence);
                 }
                 Ok(r) => r,
             };
 
-            // A job cancelled on a second signal is reported as CANCELLED, apart
-            // from infrastructure errors (SRS-OPS-008, #119): no result, but
-            // nothing broke, the operator stopped the run.
+            // A job cancelled on the Runner — on a second signal, or by the
+            // Runner's operator or another client — is reported as CANCELLED,
+            // apart from infrastructure errors (SRS-OPS-008, #119): no result,
+            // but nothing broke. Without a signal, the gate still fails
+            // (SRS-OPS-001, #154).
             if response.status == JobStatus::Cancelled {
                 let failure = Failure::of_job(response);
                 let evidence = failure.evidence(job_ids.get(&key).map(|(id, _)| id.as_str()));
@@ -1163,13 +1304,19 @@ async fn session(
             };
             for instrumentation in spec_instrumentations(spec) {
                 let Some(job) = tooling_job(&instrumentation) else { continue };
-                // A tooling job cancelled on a second signal makes the spec
-                // CANCELLED too (#119), not an infrastructure error.
-                if let Ok(response) = &job.result
-                    && response.status == JobStatus::Cancelled
-                {
-                    let tool = tool_name(&instrumentation);
-                    let failure = Failure::of_job(response);
+                let tool = tool_name(&instrumentation);
+                // A tooling job cancelled — on a second signal, or by a
+                // Runner-side cancellation — makes the spec CANCELLED too
+                // (#119, #154), not an infrastructure error. A failed cancel
+                // keeps its cancel error in the evidence.
+                let cancelled = match &job.result {
+                    Ok(response) if response.status == JobStatus::Cancelled => {
+                        Some(Failure::of_job(response))
+                    }
+                    Err(e) if cancelled_job(e).is_some() => Some(Failure::of_request(e)),
+                    _ => None,
+                };
+                if let Some(failure) = cancelled {
                     let mut evidence = failure.evidence(job.job_id.as_deref());
                     evidence.insert(
                         "instrumentation".to_string(),
@@ -1179,7 +1326,6 @@ async fn session(
                     return SpecResult::cancelled(spec.clone(), msg, evidence);
                 }
                 if let Some(failure) = tooling_failure(job) {
-                    let tool = tool_name(&instrumentation);
                     let mut evidence = failure.evidence(job.job_id.as_deref());
                     evidence.insert(
                         "instrumentation".to_string(),

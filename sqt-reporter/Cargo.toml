@@ -39,7 +39,7 @@ schemars = "1.2.3"
 [dev-dependencies]
 tempfile = { workspace = true }
 axum = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 # A TLS test server for the Runner CA certificate (SRS-IF-010); the same
 # rustls/ring stack reqwest already uses, so no new crypto backend.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
