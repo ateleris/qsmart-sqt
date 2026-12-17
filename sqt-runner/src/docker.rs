@@ -7,6 +7,8 @@
 
 use std::{
     cell::RefCell,
+    collections::VecDeque,
+    fmt::Write as _,
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -133,6 +135,81 @@ impl From<&crate::config::ContainerConfig> for ContainerSettings {
         }
     }
 }
+
+/// How much of a container's output the Runner keeps in memory (#146).
+///
+/// A binary under test is untrusted and may write gigabytes to its pipes: the
+/// Runner drains them so the child never blocks, but keeps at most these
+/// amounts. Stdout over its cap fails the job with `EXECUTION_ERROR` (an
+/// inference payload larger than the cap cannot be delivered); stderr is
+/// diagnostic text and is truncated to its first and last half with a marker,
+/// so GNU time's report at its end is still parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputLimits {
+    /// Most bytes of stdout kept. Default: 64 MiB.
+    pub max_stdout_bytes: usize,
+    /// Most bytes of stderr kept (first and last half). Default: 16 MiB.
+    pub max_stderr_bytes: usize,
+}
+
+impl Default for OutputLimits {
+    fn default() -> Self {
+        Self { max_stdout_bytes: 64 * 1024 * 1024, max_stderr_bytes: 16 * 1024 * 1024 }
+    }
+}
+
+impl From<&crate::config::OutputLimitsConfig> for OutputLimits {
+    fn from(config: &crate::config::OutputLimitsConfig) -> Self {
+        Self {
+            max_stdout_bytes: usize::try_from(config.max_stdout_bytes).unwrap_or(usize::MAX),
+            max_stderr_bytes: usize::try_from(config.max_stderr_bytes).unwrap_or(usize::MAX),
+        }
+    }
+}
+
+/// The output limits every container run applies: what `configure_output_limits`
+/// was given at startup, else [`OutputLimits::default`].
+static OUTPUT_LIMITS: OnceLock<OutputLimits> = OnceLock::new();
+
+/// Apply the output limits of the configuration to every container the Runner
+/// starts from now on. Called once at startup; later calls are ignored.
+pub fn configure_output_limits(limits: OutputLimits) {
+    tracing::info!(
+        max_stdout_bytes = limits.max_stdout_bytes,
+        max_stderr_bytes = limits.max_stderr_bytes,
+        "container output capture limits"
+    );
+    let _ = OUTPUT_LIMITS.set(limits);
+}
+
+/// The output limits [`run_container`] applies.
+fn output_limits() -> OutputLimits {
+    OUTPUT_LIMITS.get().copied().unwrap_or_default()
+}
+
+/// A container wrote more to its standard output than the capture limit
+/// (#146). The job ends `failed` with `EXECUTION_ERROR`; the message names
+/// the limit.
+#[derive(Debug)]
+pub struct OutputLimitExceeded {
+    /// The container whose stdout overflowed.
+    pub container: String,
+    /// The configured stdout cap in bytes.
+    pub limit: usize,
+}
+
+impl std::fmt::Display for OutputLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "docker container '{}' wrote more than the {} byte stdout capture limit \
+             (output_limits.max_stdout_bytes); the job fails rather than keeping an oversized output",
+            self.container, self.limit
+        )
+    }
+}
+
+impl std::error::Error for OutputLimitExceeded {}
 
 /// A bind mount of a host path into a tool container.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,14 +382,19 @@ pub fn run_container(spec: &DockerRun) -> Result<DockerOutput> {
     );
 
     let start = Instant::now();
+    let limits = output_limits();
     let mut child = cmd
         .spawn()
         .context("failed to execute docker command — is Docker installed and running?")?;
 
     // Drain stdout/stderr on separate threads. Pipe buffers are finite:
     // if we don't read, the child blocks on write and try_wait never fires.
-    let out_thread = drain(child.stdout.take().expect("stdout was piped"));
-    let err_thread = drain(child.stderr.take().expect("stderr was piped"));
+    // Past the capture limits the pipes are still drained, but the excess is
+    // discarded (#146).
+    let out_thread =
+        drain(child.stdout.take().expect("stdout was piped"), limits.max_stdout_bytes, false);
+    let err_thread =
+        drain(child.stderr.take().expect("stderr was piped"), limits.max_stderr_bytes, true);
 
     // Poll for exit, enforcing the hard timeout.
     let exit_code = loop {
@@ -352,20 +434,61 @@ pub fn run_container(spec: &DockerRun) -> Result<DockerOutput> {
     };
     let wall_time = start.elapsed();
 
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
+    let out = out_thread.join().unwrap_or_default();
+    let err = err_thread.join().unwrap_or_default();
+    finish_run(spec, &container_name, exit_code, wall_time, out, err, limits)
+}
 
-    let stdout_text = String::from_utf8_lossy(&stdout);
-    let stderr_text = String::from_utf8_lossy(&stderr);
+/// Check the captured streams against `limits` and log their size and digest
+/// (never their content at INFO, #146), then build the [`DockerOutput`].
+fn finish_run(
+    spec: &DockerRun,
+    container_name: &str,
+    exit_code: i32,
+    wall_time: Duration,
+    out: Captured,
+    err: Captured,
+    limits: OutputLimits,
+) -> Result<DockerOutput> {
+    if out.truncated_bytes > 0 {
+        tracing::warn!(
+            image = %spec.image,
+            container = %container_name,
+            exit_code,
+            stdout_bytes = out.bytes.len(),
+            discarded_bytes = out.truncated_bytes,
+            limit = limits.max_stdout_bytes,
+            "docker container exceeded the stdout capture limit"
+        );
+        return Err(OutputLimitExceeded {
+            container: container_name.to_string(),
+            limit: limits.max_stdout_bytes,
+        }
+        .into());
+    }
+    if err.truncated_bytes > 0 {
+        tracing::warn!(
+            image = %spec.image,
+            container = %container_name,
+            stderr_bytes = err.bytes.len(),
+            discarded_bytes = err.truncated_bytes,
+            limit = limits.max_stderr_bytes,
+            "docker container stderr truncated to its head and tail"
+        );
+    }
 
+    let stdout_sha256 = sha256_hex(&out.bytes);
+    let stderr_sha256 = sha256_hex(&err.bytes);
     if exit_code != 0 {
         tracing::warn!(
             image = %spec.image,
             container = %container_name,
             exit_code,
             wall_ms = wall_time.as_secs_f64() * 1000.0,
-            stdout = %stdout_text,
-            stderr = %stderr_text,
+            stdout_bytes = out.bytes.len(),
+            stdout_sha256 = %stdout_sha256,
+            stderr_bytes = err.bytes.len(),
+            stderr_sha256 = %stderr_sha256,
             "docker container exited with non-zero status"
         );
     } else {
@@ -374,23 +497,116 @@ pub fn run_container(spec: &DockerRun) -> Result<DockerOutput> {
             container = %container_name,
             exit_code,
             wall_ms = wall_time.as_secs_f64() * 1000.0,
-            stdout = %stdout_text,
-            stderr = %stderr_text,
+            stdout_bytes = out.bytes.len(),
+            stdout_sha256 = %stdout_sha256,
+            stderr_bytes = err.bytes.len(),
+            stderr_sha256 = %stderr_sha256,
             "docker container finished"
         );
     }
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        tracing::debug!(
+            container = %container_name,
+            stdout_prefix = %preview(&out.bytes, 512),
+            stderr_prefix = %preview(&err.bytes, 512),
+            "docker container output (bounded prefix)"
+        );
+    }
 
-    Ok(DockerOutput { exit_code, stdout, stderr, wall_time })
+    Ok(DockerOutput { exit_code, stdout: out.bytes, stderr: err.bytes, wall_time })
 }
 
 /// Send `docker kill` to stop the container, then kill the CLI process.
-/// Read `pipe` to its end on a thread of its own.
-fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = pipe.read_to_end(&mut buf);
-        buf
+/// Read `pipe` to its end on a thread of its own, keeping at most `cap` bytes:
+/// the head only, or (with `keep_tail`) the first and last half so that the
+/// end of the stream — where GNU time writes its report — is kept too.
+fn drain(
+    pipe: impl Read + Send + 'static,
+    cap: usize,
+    keep_tail: bool,
+) -> thread::JoinHandle<Captured> {
+    thread::spawn(move || capture(pipe, cap, keep_tail))
+}
+
+/// What draining one pipe kept, and how much was read and discarded.
+#[derive(Default)]
+pub(crate) struct Captured {
+    /// The kept bytes.
+    pub(crate) bytes: Vec<u8>,
+    /// Bytes read past the cap and discarded.
+    pub(crate) truncated_bytes: u64,
+}
+
+/// Drain `pipe` to its end, keeping at most `cap` content bytes. Without
+/// `keep_tail` that is the first `cap` bytes; with it, the first and last
+/// half of `cap` separated by a `[truncated N bytes]` marker. Everything is
+/// still read, so the writer never blocks on a full pipe (#146).
+pub(crate) fn capture(mut pipe: impl Read, cap: usize, keep_tail: bool) -> Captured {
+    let head_cap = if keep_tail { cap / 2 } else { cap };
+    let tail_cap = if keep_tail { cap - head_cap } else { 0 };
+    let mut head: Vec<u8> = Vec::with_capacity(head_cap.min(64 * 1024));
+    let mut tail: VecDeque<u8> = VecDeque::new();
+    let mut dropped: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            // The pipe broke: whatever was read so far is what there is.
+            Err(_) => break,
+        };
+        let mut chunk = &buf[..n];
+        if head.len() < head_cap {
+            let take = (head_cap - head.len()).min(chunk.len());
+            head.extend_from_slice(&chunk[..take]);
+            chunk = &chunk[take..];
+        }
+        if chunk.is_empty() {
+            continue;
+        }
+        if !keep_tail {
+            dropped = dropped.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+            continue;
+        }
+        if tail_cap == 0 {
+            dropped = dropped.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+            continue;
+        }
+        tail.extend(chunk);
+        let excess = tail.len().saturating_sub(tail_cap);
+        if excess > 0 {
+            tail.drain(..excess);
+            dropped = dropped.saturating_add(u64::try_from(excess).unwrap_or(u64::MAX));
+        }
+    }
+    let mut bytes = head;
+    if dropped > 0 && keep_tail {
+        bytes.extend_from_slice(format!("\n[truncated {dropped} bytes]\n").as_bytes());
+    }
+    if keep_tail {
+        bytes.extend(tail);
+    }
+    Captured { bytes, truncated_bytes: dropped }
+}
+
+/// The SHA-256 of `bytes`, hex-encoded, for the log.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(bytes).iter().fold(String::with_capacity(64), |mut hex, b| {
+        // Writing to a String cannot fail.
+        let _ = write!(hex, "{b:02x}");
+        hex
     })
+}
+
+/// The first `max` bytes of `bytes`, lossily decoded, for a bounded DEBUG log.
+fn preview(bytes: &[u8], max: usize) -> String {
+    let mut text = String::from_utf8_lossy(&bytes[..bytes.len().min(max)]).into_owned();
+    if bytes.len() > max {
+        text.push('…');
+    }
+    text
 }
 
 fn kill_container(container_name: &str, child: &mut std::process::Child) {
@@ -656,5 +872,74 @@ mod tests {
         let keys = env_key_names(&env);
         assert_eq!(keys, ["API_TOKEN", "MODEL_DIR"]);
         assert!(!format!("{keys:?}").contains("s3cr3t"));
+    }
+
+    // --- Bounded output capture (#146) -------------------------------------
+
+    /// Stdout keeps the first `cap` bytes; everything beyond is read and
+    /// discarded so the writer never blocks, and the overflow is reported
+    /// (#146).
+    /// Verifies: SRS-RES-003
+    #[test]
+    fn stdout_capture_keeps_the_head_and_counts_the_excess() {
+        let input: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let captured = capture(std::io::Cursor::new(input.clone()), 1024, false);
+        assert_eq!(captured.bytes, input[..1024]);
+        assert_eq!(captured.truncated_bytes, 200_000 - 1024);
+        // Within the cap nothing is dropped.
+        let captured = capture(std::io::Cursor::new(&input[..1024]), 1024, false);
+        assert_eq!(captured.bytes, input[..1024]);
+        assert_eq!(captured.truncated_bytes, 0);
+    }
+
+    /// Stderr over its cap keeps the first and the last half of the cap with a
+    /// `[truncated N bytes]` marker between them, so GNU time's report at the
+    /// end is kept (#146).
+    /// Verifies: SRS-RES-003
+    #[test]
+    fn stderr_capture_keeps_head_and_tail_with_a_marker() {
+        let mut input = Vec::new();
+        input.extend(b"START");
+        input.extend(std::iter::repeat_n(b'x', 10_000));
+        input.extend(b"END\nMaximum resident set size (kbytes): 4242\n");
+        let cap = 200;
+        let captured = capture(std::io::Cursor::new(input.clone()), cap, true);
+        let text = String::from_utf8(captured.bytes).unwrap();
+        assert!(text.starts_with("START"), "{text}");
+        assert!(text.ends_with("Maximum resident set size (kbytes): 4242\n"), "{text}");
+        let expected_dropped = input.len() - cap;
+        assert_eq!(captured.truncated_bytes, expected_dropped as u64);
+        assert!(text.contains(&format!("[truncated {expected_dropped} bytes]")), "{text}");
+        // Within the cap nothing is dropped or marked.
+        let small = b"a short diagnostic\n".to_vec();
+        let captured = capture(std::io::Cursor::new(small.clone()), cap, true);
+        assert_eq!(captured.bytes, small);
+        assert_eq!(captured.truncated_bytes, 0);
+    }
+
+    /// Output is identified in the log by size and SHA-256, not by its text
+    /// (#146).
+    /// Verifies: SRS-OPS-005
+    #[test]
+    fn output_digest_is_the_standard_sha256_hex() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let long = b"line of output\n".repeat(1000);
+        let shown = preview(&long, 32);
+        assert!(shown.ends_with('…'));
+        assert!(shown.len() <= 35, "bounded: {shown}");
+    }
+
+    /// The message of an overflowing stdout names the cap, so the operator
+    /// knows which limit to raise (#146).
+    /// Verifies: SRS-RES-003
+    #[test]
+    fn the_stdout_limit_error_names_the_cap() {
+        let err = OutputLimitExceeded { container: "sqt-1".into(), limit: 4096 };
+        let message = err.to_string();
+        assert!(message.contains("4096"), "{message}");
+        assert!(message.contains("stdout"), "{message}");
     }
 }

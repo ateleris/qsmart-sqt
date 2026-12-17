@@ -35,6 +35,12 @@ binary:
 workspace: ./sqt-workspace           # evidence and tool output dir (default: /tmp/sqt-dev-server)
 # keep_job_workspaces: false         # keep each job's subdirectory after it finished (default: removed)
 # max_finished_jobs: 1000            # finished jobs kept for GET /api/v1/jobs/{id}, at least 1; older ones answer 404
+# max_queued_jobs: 64                # accepted jobs that may wait for a slot, at least 1; a further submission is refused
+#                                    # (500 INTERNAL_ERROR — the contract defines no 429/503 for POST /api/v1/jobs)
+# max_timeout_secs: 86400            # largest timeout_secs a job may ask for (24 h); above it → 400 VALIDATION_ERROR
+# output_limits:                     # captured container output (the pipes are always drained, excess is discarded)
+#   max_stdout_bytes: 67108864       # 64 MiB; stdout above this fails the job with EXECUTION_ERROR, message names the cap
+#   max_stderr_bytes: 16777216       # 16 MiB; stderr above this keeps first + last half with a "[truncated N bytes]" marker
 
 # Which host directories a job's `input` path may come from (the input is a
 # client-supplied path, bind-mounted into the tool container read-only).

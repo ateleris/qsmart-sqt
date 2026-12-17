@@ -340,6 +340,43 @@ pub struct DockerBackendConfig {
     pub build: Option<BuildConfig>,
 }
 
+/// How much of a container run's output the Runner keeps in memory (the
+/// `output_limits:` section, #146).
+///
+/// The pipes are always drained to their end, so the child never blocks; the
+/// excess is discarded. Stdout over its cap fails the job with
+/// `EXECUTION_ERROR` and a message naming the cap; stderr over its cap is
+/// truncated to its first and last half with a `[truncated N bytes]` marker.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OutputLimitsConfig {
+    /// Most bytes of a container run's stdout kept. Default: 64 MiB
+    /// (67108864). A run that writes more fails the job with
+    /// `EXECUTION_ERROR`.
+    #[serde(default = "default_max_stdout_bytes")]
+    pub max_stdout_bytes: u64,
+    /// Most bytes of a container run's stderr kept: the first and the last
+    /// half of this, with a marker between them. Default: 16 MiB (16777216).
+    #[serde(default = "default_max_stderr_bytes")]
+    pub max_stderr_bytes: u64,
+}
+
+impl Default for OutputLimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_stdout_bytes: default_max_stdout_bytes(),
+            max_stderr_bytes: default_max_stderr_bytes(),
+        }
+    }
+}
+
+fn default_max_stdout_bytes() -> u64 {
+    64 * 1024 * 1024
+}
+
+fn default_max_stderr_bytes() -> u64 {
+    16 * 1024 * 1024
+}
+
 /// Top-level server configuration loaded from a YAML file.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
@@ -378,6 +415,22 @@ pub struct ServerConfig {
     /// job would vanish before its client could fetch the result.
     #[serde(default = "default_max_finished_jobs")]
     pub max_finished_jobs: usize,
+
+    /// How many accepted jobs may wait in the queue for the next execution
+    /// slot; a submission beyond that is refused (#146). Bounds the memory the
+    /// queue and the job store can take. Default: 64; at least 1.
+    #[serde(default = "default_max_queued_jobs")]
+    pub max_queued_jobs: usize,
+
+    /// Largest `timeout_secs` a job may ask for, in seconds; a submission above
+    /// it is refused with 400 `VALIDATION_ERROR` (#146). Default: 86400 (24 h).
+    #[serde(default = "default_max_timeout_secs")]
+    pub max_timeout_secs: u64,
+
+    /// How much of a container run's stdout and stderr is kept in memory
+    /// (#146); the pipes are always drained. Defaults: 64 MiB / 16 MiB.
+    #[serde(default)]
+    pub output_limits: OutputLimitsConfig,
 
     /// Docker backend settings (tools, build step, container limits).
     #[serde(default)]
@@ -421,6 +474,14 @@ pub struct TlsConfig {
 
 fn default_max_finished_jobs() -> usize {
     1000
+}
+
+fn default_max_queued_jobs() -> usize {
+    64
+}
+
+fn default_max_timeout_secs() -> u64 {
+    86_400
 }
 
 fn default_workspace() -> PathBuf {
@@ -473,6 +534,21 @@ impl ServerConfig {
             anyhow::bail!(
                 "max_finished_jobs must be at least 1: with 0 every job is dropped the moment \
                  it finishes, before its client can fetch the result"
+            );
+        }
+        if config.max_queued_jobs == 0 {
+            anyhow::bail!(
+                "max_queued_jobs must be at least 1: with 0 no job would be accepted at all"
+            );
+        }
+        if config.max_timeout_secs == 0 {
+            anyhow::bail!("max_timeout_secs must be at least 1: a job asks for at least 1 s");
+        }
+        if config.output_limits.max_stdout_bytes == 0 || config.output_limits.max_stderr_bytes == 0
+        {
+            anyhow::bail!(
+                "output_limits.max_stdout_bytes and output_limits.max_stderr_bytes must be at \
+                 least 1"
             );
         }
 
@@ -1073,5 +1149,51 @@ docker:
         .unwrap();
         assert!(tls.cert.is_absolute() && tls.cert.ends_with("certs/runner.pem"));
         assert_eq!(tls.key, PathBuf::from("/etc/sqt/key.pem"));
+    }
+
+    // --- Resource bounds (#146) ---------------------------------------------
+
+    /// The queue bound, the largest job timeout and the output capture caps
+    /// have documented defaults and are configurable (#146).
+    /// Verifies: SRS-RES-003
+    #[test]
+    fn resource_bounds_have_defaults_and_are_configurable() {
+        let config = load_yaml("binary:\n  path: /bin/app\n").unwrap();
+        assert_eq!(config.max_queued_jobs, 64);
+        assert_eq!(config.max_timeout_secs, 86_400);
+        assert_eq!(config.output_limits.max_stdout_bytes, 64 * 1024 * 1024);
+        assert_eq!(config.output_limits.max_stderr_bytes, 16 * 1024 * 1024);
+
+        let yaml = [
+            "binary:\n",
+            "  path: /bin/app\n",
+            "max_queued_jobs: 8\n",
+            "max_timeout_secs: 3600\n",
+            "output_limits:\n",
+            "  max_stdout_bytes: 1024\n",
+            "  max_stderr_bytes: 512\n",
+        ]
+        .concat();
+        let config = load_yaml(&yaml).unwrap();
+        assert_eq!(config.max_queued_jobs, 8);
+        assert_eq!(config.max_timeout_secs, 3600);
+        assert_eq!(config.output_limits.max_stdout_bytes, 1024);
+        assert_eq!(config.output_limits.max_stderr_bytes, 512);
+    }
+
+    /// Zero is refused for each bound: it would accept no job, abort every
+    /// job, or keep no output at all (#146).
+    /// Verifies: SRS-RES-003
+    #[test]
+    fn zero_resource_bounds_are_refused() {
+        for yaml in [
+            "binary:\n  path: /bin/app\nmax_queued_jobs: 0\n",
+            "binary:\n  path: /bin/app\nmax_timeout_secs: 0\n",
+            "binary:\n  path: /bin/app\noutput_limits:\n  max_stdout_bytes: 0\n",
+            "binary:\n  path: /bin/app\noutput_limits:\n  max_stderr_bytes: 0\n",
+        ] {
+            let err = load_yaml(yaml).expect_err("zero must be refused");
+            assert!(format!("{err:#}").contains("must be at least 1"), "{yaml}: {err:#}");
+        }
     }
 }

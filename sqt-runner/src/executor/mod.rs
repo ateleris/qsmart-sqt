@@ -100,7 +100,10 @@ pub fn job_error(error: &anyhow::Error) -> JobError {
         if cause.is::<TimedOut>() {
             return JobError::new(JobErrorCode::Timeout, message);
         }
-        if cause.is::<BuildFailed>() || cause.is::<BinaryNotRun>() {
+        if cause.is::<BuildFailed>()
+            || cause.is::<BinaryNotRun>()
+            || cause.is::<crate::docker::OutputLimitExceeded>()
+        {
             return JobError::new(JobErrorCode::ExecutionError, message);
         }
         if let Some(tool) = cause.downcast_ref::<ToolFailed>() {

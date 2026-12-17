@@ -41,7 +41,10 @@ const RUN_IMAGE: &str =
 
 /// The binary under test. A shell script, so it runs in any image regardless
 /// of the host's C library. With input `slow` it outlives its job timeout.
-const BINARY: &str = "#!/bin/sh\nread -r mode || true\nif [ \"$mode\" = slow ]; then sleep 30; fi\necho '[0.1, 0.9]'\n";
+const BINARY: &str = "#!/bin/sh\nread -r mode || true\n\
+if [ \"$mode\" = slow ]; then sleep 30; fi\n\
+if [ \"$mode\" = flood ]; then i=0; while [ \"$i\" -lt 300 ]; do printf '%1024s' ''; i=$((i+1)); done; fi\n\
+echo '[0.1, 0.9]'\n";
 
 const BASELINE_SDOC: &str = "[DOCUMENT]\nTITLE: E2E requirements\n\n\
 [REQUIREMENT]\nUID: REQ-E2E-PASS\nTITLE: Exits cleanly\nVERIFICATION_METHOD: Test\n\n\
@@ -97,6 +100,17 @@ fn start_runner_with(
     run_image: &str,
     valgrind_image: Option<&str>,
 ) -> (RunnerProcess, String) {
+    start_runner_with_extra(dir, run_image, valgrind_image, "")
+}
+
+/// As [`start_runner_with`], with `extra_config` appended to the top-level
+/// `sqt-runner.yaml` (e.g. `output_limits:`).
+fn start_runner_with_extra(
+    dir: &Path,
+    run_image: &str,
+    valgrind_image: Option<&str>,
+    extra_config: &str,
+) -> (RunnerProcess, String) {
     let binary = dir.join("bin/fake-ml.sh");
     write(&binary, BINARY);
     #[cfg(unix)]
@@ -124,6 +138,7 @@ fn start_runner_with(
              job_input:\n  allowed_dirs:\n    - {inputs}\n\
              docker:\n  tools:\n    run:\n      image: {run_image}\n\
              {valgrind_tool}\
+             {extra_config}\
              docs:\n  directory: {docs}\nhardware:\n  type: cpu\n  os: busybox\n\
              runner_hardware:\n  target_id: e2e\n  toolchain_versions: {{}}\n",
             binary = binary.display(),
@@ -367,6 +382,54 @@ async fn a_binary_that_never_ran_fails_the_job() {
     assert!(removed.success(), "cannot remove the tag {gone_image}");
     let status = run_one_job(&gone_client).await;
     assert_never_ran(&status, "docker run failed");
+}
+
+/// A binary that writes more stdout than the capture limit fails the job with
+/// `EXECUTION_ERROR` and a message naming the limit, and the Runner keeps
+/// serving the next job (#146).
+///
+/// Verifies: SRS-RES-003, SRS-INST-001
+#[tokio::test]
+#[ignore = "needs Docker; run with --ignored"]
+async fn oversized_output_fails_the_job_and_the_runner_stays_responsive() {
+    let (_tmp, dir) = workdir();
+    let (_runner, url) = start_runner_with_extra(
+        &dir,
+        RUN_IMAGE,
+        None,
+        "output_limits:\n  max_stdout_bytes: 65536\n  max_stderr_bytes: 65536\n",
+    );
+    let client = ApiClient::new(&url, None, ClientOptions::default()).unwrap();
+    let request = |input: String| JobRequest {
+        use_case: WorkloadType::Regression,
+        input: Some(serde_json::Value::from(input)),
+        repetitions: 1,
+        instrumentation: Instrumentation::None,
+        mode: MeasurementMode::Latency,
+        warmup_repetitions: None,
+        timeout_secs: Some(60),
+        tags: None,
+    };
+
+    let flood = dir.join("inputs/flood.txt");
+    write(&flood, "flood\n");
+    let id = client.submit_job(&request(flood.display().to_string())).await.expect("job accepted");
+    let status = client.wait_for_job(&id, Duration::from_mins(2)).await.expect("job ends");
+    assert_eq!(status.status, JobStatus::Failed, "{status:?}");
+    let error = status.error.as_ref().expect("a failed job says why");
+    assert_eq!(error.code, JobErrorCode::ExecutionError, "{error:?}");
+    assert!(error.message.contains("65536"), "message names the cap: {}", error.message);
+    assert!(error.message.contains("stdout"), "{}", error.message);
+
+    // The Runner still accepts and completes the next job.
+    let normal = dir.join("inputs/normal.txt");
+    write(&normal, "normal\n");
+    let id = client
+        .submit_job(&request(normal.display().to_string()))
+        .await
+        .expect("the Runner accepts another job");
+    let status = client.wait_for_job(&id, Duration::from_mins(2)).await.expect("job ends");
+    assert_eq!(status.status, JobStatus::Complete, "{status:?}");
 }
 
 /// A job naming an input file outside the Runner's allowed input directories

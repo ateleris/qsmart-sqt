@@ -73,7 +73,13 @@ no network (`--network none`), no capabilities and no way to gain privileges,
 run as the runner's own user and are bounded by `--memory` and `--pids-limit`;
 only the per-job workspace is mounted writable. A job's `input` must lie under
 `job_input.allowed_dirs` (default: the binary's directory) — anything else is
-refused at submission. See `ARCHITECTURE.md` §3.1 and `sqt-runner/METRICS.md`.
+refused at submission. The Runner is bounded against runaway input: captured
+container output is capped (`output_limits`, default 64 MiB stdout / 16 MiB
+stderr, excess drained and discarded; stdout over its cap fails the job),
+`max_queued_jobs` (default 64) bounds the waiting queue, `max_timeout_secs`
+(default 24 h) bounds a job's `timeout_secs`, and HTTP connections have header,
+handshake and idle timeouts. See `ARCHITECTURE.md` §3.1 and
+`sqt-runner/METRICS.md`.
 
 The reporter's exit code gates CI: `0` all-pass, `1` any failed,
 infrastructure-errored or not-supported spec, `2` interrupted.
