@@ -11,16 +11,28 @@
 //! ([`ML_SPACE_PROFILE`]), so the Orchestrator submits one job per type
 //! (SRS-FUNC-019).
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
-use sqt_types::WorkloadType;
+use sqt_types::{MeasurementMode, WorkloadType};
 
-use crate::constraint::{Constraint, Op};
+use crate::constraint::{Constraint, MetricKind, Op, metric_kind};
 use crate::metrics::Target;
 use crate::specs::{Measurement, TestSpec, UnreconcilableConstraint};
+
+/// Maximum size of one spec file: 1 MiB. The loader reads a spec only after
+/// checking the file's metadata against this budget, so an accidentally
+/// oversized file is refused before it is read whole.
+pub const MAX_SPEC_FILE_BYTES: u64 = 1_048_576;
+
+/// The contract's range for `repetitions` (`job-api.openapi.yaml`, 1..=10000).
+const REPETITIONS_MIN: u32 = 1;
+const REPETITIONS_MAX: u32 = 10_000;
+/// The contract's upper bound for `warmup_repetitions` (0..=10000).
+const WARMUP_REPETITIONS_MAX: u32 = 10_000;
 
 // ---------------------------------------------------------------------------
 // Raw deserialization types
@@ -33,6 +45,16 @@ enum RawValue {
     Number(f64),
     Bool(bool),
     String(String),
+}
+
+impl fmt::Display for RawValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Number(n) => write!(f, "{n}"),
+            Self::Bool(b) => write!(f, "{b}"),
+            Self::String(s) => write!(f, "\"{s}\""),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -224,12 +246,22 @@ fn canonical_unit(metric: &str) -> Option<&'static str> {
 
 /// Parse a YAML value (string, number or boolean) into the canonical unit of
 /// `metric`. A bare number is taken to be in the canonical unit already.
-fn parse_value(raw: &RawValue, metric: &str) -> Result<f64, ValueError> {
-    match raw {
-        RawValue::Number(n) => Ok(*n),
-        RawValue::String(s) => parse_unit_value(s.trim(), metric),
-        // `true`/`false` for boolean-like metrics (e.g. output.result_consistent).
-        RawValue::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
+///
+/// A boolean threshold is accepted only for a boolean metric; every current
+/// metric is numeric, so `true`/`false` is refused for all of them.
+fn parse_value(raw: &RawValue, metric: &str, kind: MetricKind) -> Result<f64, ValueError> {
+    match (raw, kind) {
+        (RawValue::Bool(b), MetricKind::Boolean) => Ok(if *b { 1.0 } else { 0.0 }),
+        (RawValue::Bool(_), _) => Err(ValueError::Malformed(anyhow::anyhow!(
+            "a boolean threshold is only accepted for boolean metrics; '{metric}' is {kind}"
+        ))),
+        (RawValue::Number(_) | RawValue::String(_), MetricKind::Boolean) => {
+            Err(ValueError::Malformed(anyhow::anyhow!(
+                "metric '{metric}' is a boolean; its threshold must be true or false"
+            )))
+        }
+        (RawValue::Number(n), _) => Ok(*n),
+        (RawValue::String(s), _) => parse_unit_value(s.trim(), metric),
     }
 }
 
@@ -273,22 +305,47 @@ fn parse_unit_value(s: &str, metric: &str) -> Result<f64, ValueError> {
 
 /// Split a string like `"100ms"` or `"512 KB"` into `("100", "ms")`.
 ///
-/// Trims whitespace between number and unit.
+/// Trims whitespace between number and unit. The numeric part may carry a
+/// decimal point and an exponent (`1e400 MB`).
 fn split_number_and_unit(s: &str) -> anyhow::Result<(&str, &str)> {
-    // Find where the numeric part (digits, dot, sign) ends.
-    let split_idx =
-        s.find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-' && c != '+').ok_or_else(
-            || anyhow::anyhow!("no unit suffix found in '{s}'; expected e.g. '100ms' or '512KB'"),
-        )?;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if !bytes[..i].iter().any(u8::is_ascii_digit) {
+        bail!("missing numeric part in value '{s}'");
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j].is_ascii_digit() {
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            i = j;
+        }
+    }
 
-    let num_part = s[..split_idx].trim();
-    let unit_part = s[split_idx..].trim();
+    let num_part = s[..i].trim();
+    let unit_part = s[i..].trim();
 
     if num_part.is_empty() {
         bail!("missing numeric part in value '{s}'");
     }
     if unit_part.is_empty() {
-        bail!("missing unit part in value '{s}'");
+        bail!("no unit suffix found in '{s}'; expected e.g. '100ms' or '512KB'");
     }
 
     Ok((num_part, unit_part))
@@ -298,68 +355,193 @@ fn split_number_and_unit(s: &str) -> anyhow::Result<(&str, &str)> {
 // Conversion: RawTestSpec → TestSpec
 // ---------------------------------------------------------------------------
 
+/// Margin added to a specification's timeout before checking it against
+/// `runner.job_safety_timeout_secs`: 10 % of the timeout, at least 1 s. The
+/// Runner's `timeout_secs` bounds only the binary's runs, so the margin leaves
+/// room for enforcing that timeout, building the binary and running the
+/// measurement tools before the Reporter's safety net cancels the job.
+fn safety_timeout_margin_secs(timeout_secs: u64) -> u64 {
+    (timeout_secs / 10).max(1)
+}
+
+/// Whether `value` is a whole number, as an integer metric's threshold must be.
+fn is_whole(value: f64) -> bool {
+    value.fract() == 0.0
+}
+
+/// The measurement mode a metric is reported in, and the fewest measured
+/// repetitions it needs; `None` for metrics measured in either mode.
+///
+/// From the contract (`job-api.openapi.yaml`, `JobMetrics`) and
+/// `sqt-runner/METRICS.md`: the latency percentiles are null in `throughput`
+/// mode and need at least 2 / 20 / 100 measured runs for p50 / p95 / p99;
+/// `time.throughput_fps` is populated in `throughput` mode only.
+fn measurement_requirement(metric: &str) -> Option<(MeasurementMode, u32)> {
+    Some(match metric {
+        "time.latency_p50_ms" => (MeasurementMode::Latency, 2),
+        "time.latency_p95_ms" => (MeasurementMode::Latency, 20),
+        "time.latency_p99_ms" => (MeasurementMode::Latency, 100),
+        "time.throughput_fps" => (MeasurementMode::Throughput, 1),
+        _ => return None,
+    })
+}
+
+fn mode_name(mode: &MeasurementMode) -> &'static str {
+    match mode {
+        MeasurementMode::Latency => "latency",
+        MeasurementMode::Throughput => "throughput",
+    }
+}
+
 /// Convert one specification file into the specifications it stands for: one
 /// when it declares a `use_case`, one per workload type of
 /// [`ML_SPACE_PROFILE`] when it declares none (SRS-FUNC-019). The expanded
 /// specifications share the requirement UID, constraints and input.
-fn convert_spec(raw: RawTestSpec, default_timeout_secs: u64) -> anyhow::Result<Vec<TestSpec>> {
-    let uid = &raw.requirement_uid;
-    let declared = match &raw.use_case {
-        UseCaseKey::Named(name) => Some(
-            parse_use_case(name).with_context(|| format!("invalid use_case in spec '{uid}'"))?,
-        ),
-        UseCaseKey::Null => bail!(
+///
+/// Every validation rule is checked and all violations are reported together.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear sequence of load-time validation rules, kept together so every error is reported at once"
+)]
+fn convert_spec(
+    raw: RawTestSpec,
+    default_timeout_secs: u64,
+    job_safety_timeout_secs: u64,
+) -> anyhow::Result<Vec<TestSpec>> {
+    let mut errors: Vec<String> = Vec::new();
+
+    let trimmed_uid = raw.requirement_uid.trim().to_string();
+    if trimmed_uid.is_empty() {
+        errors.push("requirement_uid in a spec must not be empty".to_string());
+    }
+    let uid = if trimmed_uid.is_empty() { "<empty requirement_uid>" } else { trimmed_uid.as_str() };
+
+    let mut declared = None;
+    match &raw.use_case {
+        UseCaseKey::Named(name) => match parse_use_case(name) {
+            Ok(workload) => declared = Some(workload),
+            Err(e) => errors.push(format!("invalid use_case in spec '{uid}': {e:#}")),
+        },
+        UseCaseKey::Null => errors.push(format!(
             "use_case in spec '{uid}' is empty; name a workload type, or omit the key to run \
              every workload type of the ML Space Profile"
-        ),
-        UseCaseKey::Absent => None,
-    };
+        )),
+        UseCaseKey::Absent => {}
+    }
     // Reference outputs fit one workload type; a specification run for all
     // of them would score every workload type against the same reference.
-    if declared.is_none() {
+    if matches!(raw.use_case, UseCaseKey::Absent) {
         let given = [
             ("reference_outputs", raw.reference_outputs.is_some()),
             ("precision_reference", raw.precision_reference.is_some()),
             ("precision_tolerance", raw.precision_tolerance.is_some()),
         ];
-        if let Some((key, _)) = given.iter().find(|(_, set)| *set) {
-            bail!(
-                "spec '{uid}' sets {key} but no use_case; reference outputs fit one workload \
-                 type, so declare the use_case they belong to"
-            );
+        for (key, set) in given {
+            if set {
+                errors.push(format!(
+                    "spec '{uid}' sets {key} but no use_case; reference outputs fit one workload \
+                     type, so declare the use_case they belong to"
+                ));
+            }
         }
     }
 
     let timeout_secs = raw.timeout_secs.unwrap_or(default_timeout_secs);
+    if timeout_secs == 0 {
+        if raw.timeout_secs.is_some() {
+            errors.push(format!("timeout_secs in spec '{uid}' must be at least 1, got 0"));
+        } else {
+            errors.push(format!(
+                "default timeout_secs ({default_timeout_secs}) for spec '{uid}' must be at least 1"
+            ));
+        }
+    } else {
+        let margin = safety_timeout_margin_secs(timeout_secs);
+        let required = timeout_secs.saturating_add(margin);
+        if required >= job_safety_timeout_secs {
+            errors.push(format!(
+                "spec '{uid}' timeout_secs ({timeout_secs}) plus a {margin} s margin (10 %, \
+                 at least 1 s) needs runner.job_safety_timeout_secs above {required}, but it is \
+                 {job_safety_timeout_secs}; lower timeout_secs in the spec or raise \
+                 runner.job_safety_timeout_secs"
+            ));
+        }
+    }
 
-    let target = Target {
-        binary: PathBuf::new(), // to be filled in by orchestrator
-        input: raw.input,
-        timeout: Duration::from_secs(timeout_secs),
-        ..Target::default()
-    };
+    let repetitions = raw.repetitions.unwrap_or(1);
+    if !(REPETITIONS_MIN..=REPETITIONS_MAX).contains(&repetitions) {
+        errors.push(format!(
+            "repetitions in spec '{uid}' must be between {REPETITIONS_MIN} and \
+             {REPETITIONS_MAX}, got {repetitions}"
+        ));
+    }
+    let warmup_repetitions = raw.warmup_repetitions.unwrap_or(0);
+    if warmup_repetitions > WARMUP_REPETITIONS_MAX {
+        errors.push(format!(
+            "warmup_repetitions in spec '{uid}' must be between 0 and \
+             {WARMUP_REPETITIONS_MAX}, got {warmup_repetitions}"
+        ));
+    }
+    let mode = raw.mode.clone().unwrap_or_default();
+
+    if raw.reference_outputs.as_ref().is_some_and(Vec::is_empty) {
+        errors.push(format!("reference_outputs in spec '{uid}' must not be empty"));
+    }
+    if raw.precision_reference.as_ref().is_some_and(Vec::is_empty) {
+        errors.push(format!("precision_reference in spec '{uid}' must not be empty"));
+    }
+    if let Some(tolerance) = raw.precision_tolerance {
+        if !tolerance.is_finite() {
+            errors.push(format!(
+                "precision_tolerance in spec '{uid}' must be a finite number, got {tolerance}"
+            ));
+        } else if tolerance < 0.0 {
+            errors.push(format!(
+                "precision_tolerance in spec '{uid}' must not be negative, got {tolerance}"
+            ));
+        }
+    }
+    if raw.precision_reference.is_some() && raw.precision_tolerance.is_none() {
+        errors.push(format!(
+            "spec '{uid}' sets precision_reference without precision_tolerance; an absolute \
+             tolerance is required to compare outputs with it"
+        ));
+    }
+    if raw.precision_tolerance.is_some() && raw.precision_reference.is_none() {
+        errors.push(format!(
+            "spec '{uid}' sets precision_tolerance without precision_reference; the tolerance \
+             has nothing to compare"
+        ));
+    }
 
     // A spec without constraints could only ever pass vacuously (SRS-FUNC-003,
     // SRS-REL-001).
     if raw.constraints.is_empty() {
-        bail!("spec '{uid}' has no constraints; at least one is required");
+        errors.push(format!("spec '{uid}' has no constraints; at least one is required"));
     }
 
     let mut constraints = Vec::with_capacity(raw.constraints.len());
     let mut unreconcilable = Vec::new();
-    for (i, rc) in raw.constraints.into_iter().enumerate() {
-        let op = parse_operator(&rc.operator)
-            .with_context(|| format!("constraint[{i}].operator in spec '{uid}'"))?;
+    for (i, rc) in raw.constraints.iter().enumerate() {
+        let op = match parse_operator(&rc.operator) {
+            Ok(op) => op,
+            Err(e) => {
+                errors.push(format!("constraint[{i}].operator in spec '{uid}': {e:#}"));
+                continue;
+            }
+        };
 
         let metric = &rc.metric;
-        if canonical_unit(metric).is_none() {
-            bail!("unknown metric '{metric}' in constraint[{i}] of spec '{uid}'");
-        }
+        let Some(kind) = metric_kind(metric) else {
+            errors.push(format!("unknown metric '{metric}' in constraint[{i}] of spec '{uid}'"));
+            continue;
+        };
 
-        let value = match parse_value(&rc.value, metric) {
+        let value = match parse_value(&rc.value, metric, kind) {
             Ok(v) => v,
             Err(ValueError::Malformed(e)) => {
-                return Err(e.context(format!("constraint[{i}].value in spec '{uid}'")));
+                errors.push(format!("constraint[{i}].value {} in spec '{uid}': {e:#}", rc.value));
+                continue;
             }
             Err(ValueError::Unreconcilable(reason)) => {
                 tracing::warn!("spec '{uid}' constraint[{i}]: {reason}");
@@ -372,25 +554,104 @@ fn convert_spec(raw: RawTestSpec, default_timeout_secs: u64) -> anyhow::Result<V
             }
         };
 
-        let constraint = Constraint::from_name(metric, op, value).ok_or_else(|| {
-            anyhow::anyhow!("unknown metric '{metric}' in constraint[{i}] of spec '{uid}'")
-        })?;
-        constraints.push(constraint);
+        if !value.is_finite() {
+            errors.push(format!(
+                "constraint[{i}].value {} in spec '{uid}': threshold must be a finite number",
+                rc.value
+            ));
+            continue;
+        }
+        if kind == MetricKind::Integer {
+            if !is_whole(value) {
+                errors.push(format!(
+                    "constraint[{i}].value {} in spec '{uid}': metric '{metric}' is an integer \
+                     count, so a fractional threshold would be truncated; use a whole number",
+                    rc.value
+                ));
+                continue;
+            }
+            if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value) {
+                errors.push(format!(
+                    "constraint[{i}].value {} in spec '{uid}': threshold for integer metric \
+                     '{metric}' is out of range",
+                    rc.value
+                ));
+                continue;
+            }
+        }
+
+        match Constraint::from_name(metric, op, value) {
+            Some(constraint) => constraints.push(constraint),
+            None => {
+                errors
+                    .push(format!("unknown metric '{metric}' in constraint[{i}] of spec '{uid}'"));
+            }
+        }
     }
 
-    let repetitions = raw.repetitions.unwrap_or(1);
-    if repetitions == 0 {
-        bail!("repetitions in spec '{uid}' must be at least 1");
+    let has_reference_outputs = raw.reference_outputs.as_ref().is_some_and(|v| !v.is_empty());
+    let has_precision_reference = raw.precision_reference.as_ref().is_some_and(|v| !v.is_empty());
+    for constraint in &constraints {
+        let name = constraint.metric_name();
+        if constraint.needs_reference_outputs() && !has_reference_outputs {
+            errors.push(format!(
+                "spec '{uid}' has a constraint on '{name}', which needs reference_outputs \
+                 (non-empty) to be evaluated"
+            ));
+        }
+        if constraint.needs_precision_reference() {
+            if !has_precision_reference {
+                errors.push(format!(
+                    "spec '{uid}' has a constraint on '{name}', which needs precision_reference \
+                     (non-empty) to be evaluated"
+                ));
+            }
+            if raw.precision_tolerance.is_none() {
+                errors.push(format!(
+                    "spec '{uid}' has a constraint on '{name}', which needs precision_tolerance \
+                     to be evaluated"
+                ));
+            }
+        }
+        if let Some((required_mode, min_repetitions)) = measurement_requirement(name) {
+            if mode != required_mode {
+                errors.push(format!(
+                    "spec '{uid}' has a constraint on '{name}', which is measured in {} mode \
+                     only, but mode is {}",
+                    mode_name(&required_mode),
+                    mode_name(&mode)
+                ));
+            } else if repetitions < min_repetitions {
+                errors.push(format!(
+                    "spec '{uid}' has a constraint on '{name}', which needs at least \
+                     {min_repetitions} repetitions in {} mode, but repetitions is {repetitions}",
+                    mode_name(&mode)
+                ));
+            }
+        }
     }
-    let measurement = Measurement {
-        repetitions,
-        warmup_repetitions: raw.warmup_repetitions.unwrap_or(0),
-        mode: raw.mode.unwrap_or_default(),
+
+    let instrumentation = match requested_instrumentation(raw.instrumentation.clone(), uid) {
+        Ok(requested) => requested,
+        Err(e) => {
+            errors.push(format!("{e:#}"));
+            Vec::new()
+        }
     };
 
-    let instrumentation = requested_instrumentation(raw.instrumentation, uid)?;
+    if !errors.is_empty() {
+        bail!("invalid specification:\n{}", errors.join("\n"));
+    }
+
+    let target = Target {
+        binary: PathBuf::new(), // to be filled in by orchestrator
+        input: raw.input,
+        timeout: Duration::from_secs(timeout_secs),
+        ..Target::default()
+    };
+    let measurement = Measurement { repetitions, warmup_repetitions, mode };
     let spec = TestSpec {
-        requirement_uid: raw.requirement_uid,
+        requirement_uid: trimmed_uid,
         workload_type: declared.clone().unwrap_or_default(),
         fan_out: declared.is_none(),
         target,
@@ -418,36 +679,69 @@ fn convert_spec(raw: RawTestSpec, default_timeout_secs: u64) -> anyhow::Result<V
 /// Load test specs from an explicit list of YAML files.
 ///
 /// For each file:
+/// - Check the file's metadata against [`MAX_SPEC_FILE_BYTES`] before reading
+///   it whole.
 /// - Read and deserialise as `RawTestSpec`.
-/// - Convert to [`TestSpec`], applying `default_timeout_secs` when the spec
-///   does not set its own `timeout_secs`.
+/// - Convert and validate to [`TestSpec`], applying `default_timeout_secs`
+///   when the spec does not set its own `timeout_secs`, and checking the
+///   timeout (plus a margin) against `job_safety_timeout_secs`.
 ///
-/// Returns the full list of specs, or an `Err` on the first parse failure
-/// (the error message includes the file path). A file without `use_case`
-/// contributes one spec per workload type (SRS-FUNC-019), so the list can be
-/// longer than `files`.
+/// All files are loaded and all errors are collected, so one run reports every
+/// invalid file and every validation error at once; the call returns an `Err`
+/// listing them all if any file failed. A file without `use_case` contributes
+/// one spec per workload type (SRS-FUNC-019), so the list can be longer than
+/// `files`.
 ///
 /// # Errors
 ///
-/// Returns an error if any file cannot be read, fails YAML deserialization,
-/// contains an unknown `use_case`, an unknown operator, an unknown metric
-/// name, or a value with an unrecognised unit suffix.
-pub fn load_specs(files: &[PathBuf], default_timeout_secs: u64) -> anyhow::Result<Vec<TestSpec>> {
+/// Returns an error listing every file that could not be read, exceeded the
+/// size budget, failed YAML deserialization, or failed a validation rule:
+/// unknown `use_case`, operator or metric, malformed or non-finite threshold,
+/// fractional threshold on an integer metric, boolean threshold on a numeric
+/// metric, out-of-range `timeout_secs`/`repetitions`/`warmup_repetitions`,
+/// timeout at or above `runner.job_safety_timeout_secs`, negative tolerance,
+/// missing reference data for an `ml.*` constraint, empty reference list,
+/// empty `requirement_uid`, or an infeasible percentile/mode combination.
+pub fn load_specs(
+    files: &[PathBuf],
+    default_timeout_secs: u64,
+    job_safety_timeout_secs: u64,
+) -> anyhow::Result<Vec<TestSpec>> {
     let mut specs = Vec::with_capacity(files.len());
+    let mut errors = Vec::new();
     for path in files {
-        let loaded = load_one_spec(path, default_timeout_secs)
-            .with_context(|| format!("failed to load spec file '{}'", path.display()))?;
-        specs.extend(loaded);
+        match load_one_spec(path, default_timeout_secs, job_safety_timeout_secs) {
+            Ok(loaded) => specs.extend(loaded),
+            Err(e) => {
+                errors.push(format!("failed to load spec file '{}': {e:#}", path.display()));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        bail!("failed to load {} spec file(s):\n{}", errors.len(), errors.join("\n"));
     }
     Ok(specs)
 }
 
-fn load_one_spec(path: &Path, default_timeout_secs: u64) -> anyhow::Result<Vec<TestSpec>> {
+fn load_one_spec(
+    path: &Path,
+    default_timeout_secs: u64,
+    job_safety_timeout_secs: u64,
+) -> anyhow::Result<Vec<TestSpec>> {
+    let metadata = std::fs::metadata(path)
+        .with_context(|| format!("reading metadata of '{}'", path.display()))?;
+    if metadata.len() > MAX_SPEC_FILE_BYTES {
+        bail!(
+            "spec file '{}' is {} bytes, over the {MAX_SPEC_FILE_BYTES} byte size budget",
+            path.display(),
+            metadata.len()
+        );
+    }
     let content =
         std::fs::read_to_string(path).with_context(|| format!("reading '{}'", path.display()))?;
     let raw: RawTestSpec = serde_saphyr::from_str(&content)
         .with_context(|| format!("parsing YAML in '{}'", path.display()))?;
-    convert_spec(raw, default_timeout_secs)
+    convert_spec(raw, default_timeout_secs, job_safety_timeout_secs)
 }
 
 // ---------------------------------------------------------------------------
@@ -462,8 +756,16 @@ mod tests {
 
     /// Deserialise a YAML string directly (without file I/O) and convert it.
     fn parse_yaml_all(yaml: &str) -> anyhow::Result<Vec<TestSpec>> {
+        parse_yaml_limits(yaml, 300, 14_400)
+    }
+
+    fn parse_yaml_limits(
+        yaml: &str,
+        default_timeout_secs: u64,
+        job_safety_timeout_secs: u64,
+    ) -> anyhow::Result<Vec<TestSpec>> {
         let raw: RawTestSpec = serde_saphyr::from_str(yaml).with_context(|| "parsing test YAML")?;
-        convert_spec(raw, 300)
+        convert_spec(raw, default_timeout_secs, job_safety_timeout_secs)
     }
 
     /// The first specification of a YAML string; for files that declare a `use_case`.
@@ -885,7 +1187,7 @@ constraints:
     value: 0
 ";
         let raw: RawTestSpec = serde_saphyr::from_str(yaml).unwrap();
-        let spec = convert_spec(raw, 600).unwrap().remove(0);
+        let spec = convert_spec(raw, 600, 14_400).unwrap().remove(0);
         assert_eq!(spec.target.timeout, Duration::from_mins(10));
     }
 
@@ -985,7 +1287,7 @@ constraints:
         )
         .unwrap();
 
-        let specs = load_specs(&[f.path().to_path_buf()], 300).unwrap();
+        let specs = load_specs(&[f.path().to_path_buf()], 300, 14_400).unwrap();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].requirement_uid, "REQ-FILE-001");
     }
@@ -993,7 +1295,7 @@ constraints:
     /// Verifies: SRS-FUNC-003
     #[test]
     fn load_specs_bad_file_returns_error() {
-        let result = load_specs(&[PathBuf::from("/nonexistent/path/spec.yaml")], 300);
+        let result = load_specs(&[PathBuf::from("/nonexistent/path/spec.yaml")], 300, 14_400);
         assert!(result.is_err());
         let msg = result.unwrap_err().to_string();
         assert!(msg.contains("nonexistent"), "error should mention the bad path: {msg}");
@@ -1098,7 +1400,7 @@ constraints:
         .iter()
         .map(|f| dir.join(f))
         .collect();
-        let specs = load_specs(&files, 300).unwrap();
+        let specs = load_specs(&files, 300, 14_400).unwrap();
         assert_eq!(specs.len(), 4);
         for spec in &specs {
             assert!(
@@ -1110,5 +1412,313 @@ constraints:
         }
         let size = specs.iter().find(|s| s.requirement_uid == "REQ-ML-L-004").unwrap();
         assert_eq!(size.constraints[0].expected(), 51_200.0);
+    }
+
+    /// A spec with one constraint plus arbitrary extra top-level lines.
+    fn spec_with_extra(metric: &str, op: &str, value: &str, extra: &str) -> String {
+        format!(
+            "requirement_uid: REQ-UNIT\nuse_case: regression\n{extra}constraints:\n  \
+             - metric: {metric}\n    operator: {op}\n    value: {value}\n"
+        )
+    }
+
+    /// Verifies: SRS-FUNC-003, SRS-FUNC-004
+    #[test]
+    fn non_finite_thresholds_are_rejected() {
+        for (metric, value) in [
+            ("time.avg_ms", "inf"),
+            ("time.avg_ms", "NaN"),
+            ("time.avg_ms", "1e400"),
+            ("memory.peak_rss_kb", "1e400 MB"),
+        ] {
+            let err = parse_yaml(&spec_with(metric, value)).expect_err(value);
+            let msg = format!("{err:#}");
+            assert!(msg.contains("REQ-UNIT"), "{value}: {msg}");
+            assert!(msg.contains("constraint[0].value"), "{value}: {msg}");
+            assert!(msg.contains(value), "{value}: {msg}");
+            assert!(msg.contains("finite"), "{value}: {msg}");
+        }
+    }
+
+    /// Verifies: SRS-FUNC-003, SRS-FUNC-004
+    #[test]
+    fn fractional_threshold_on_integer_metric_is_rejected() {
+        let err = parse_yaml(&spec_with("memory.asan_errors", "0.5")).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("REQ-UNIT"), "{msg}");
+        assert!(msg.contains("constraint[0].value"), "{msg}");
+        assert!(msg.contains("0.5"), "{msg}");
+        assert!(msg.contains("memory.asan_errors"), "{msg}");
+        assert!(msg.contains("integer"), "{msg}");
+        // A whole number (even written with a decimal point) is accepted.
+        let spec = parse_yaml(&spec_with("memory.asan_errors", "0")).unwrap();
+        assert_eq!(spec.constraints[0].expected(), 0.0);
+        let spec = parse_yaml(&spec_with("static.warnings", "5.0")).unwrap();
+        assert_eq!(spec.constraints[0].expected(), 5.0);
+    }
+
+    /// Verifies: SRS-FUNC-003, SRS-FUNC-004
+    #[test]
+    fn boolean_threshold_is_rejected_for_every_current_metric() {
+        for metric in ["return_code", "time.avg_ms", "ml.accuracy"] {
+            let yaml = spec_with_extra(metric, "eq", "true", "");
+            let err = parse_yaml(&yaml).expect_err(metric);
+            let msg = format!("{err:#}");
+            assert!(msg.contains("constraint[0].value"), "{metric}: {msg}");
+            assert!(msg.contains("boolean"), "{metric}: {msg}");
+            // `ml.accuracy` also reports its missing reference data; both are useful.
+            if metric == "return_code" {
+                assert!(msg.contains("boolean threshold"), "{metric}: {msg}");
+            }
+        }
+    }
+
+    /// Verifies: SRS-FUNC-002, SRS-IF-002
+    #[test]
+    fn timeout_zero_is_rejected() {
+        let yaml = spec_with_extra("return_code", "eq", "0", "timeout_secs: 0\n");
+        let err = parse_yaml(&yaml).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("timeout_secs"), "{msg}");
+        assert!(msg.contains("REQ-UNIT"), "{msg}");
+        assert!(msg.contains("at least 1"), "{msg}");
+    }
+
+    /// Verifies: SRS-FUNC-002, SRS-IF-002
+    #[test]
+    fn repetitions_and_warmup_are_bounded_by_the_contract() {
+        for (extra, field) in [
+            ("repetitions: 10001\n", "repetitions"),
+            ("warmup_repetitions: 10001\n", "warmup_repetitions"),
+        ] {
+            let yaml = spec_with_extra("return_code", "eq", "0", extra);
+            let err = parse_yaml(&yaml).expect_err(extra);
+            let msg = format!("{err:#}");
+            assert!(msg.contains(field), "{extra}: {msg}");
+            assert!(msg.contains("10000"), "{extra}: {msg}");
+        }
+        let ok = spec_with_extra(
+            "return_code",
+            "eq",
+            "0",
+            "repetitions: 10000\nwarmup_repetitions: 10000\n",
+        );
+        let spec = parse_yaml(&ok).expect("the contract bounds themselves are accepted");
+        assert_eq!(spec.measurement.repetitions, 10_000);
+        assert_eq!(spec.measurement.warmup_repetitions, 10_000);
+    }
+
+    /// Verifies: SRS-FUNC-002, SRS-FUNC-016
+    #[test]
+    fn negative_precision_tolerance_is_rejected() {
+        let yaml = spec_with_extra(
+            "return_code",
+            "eq",
+            "0",
+            "precision_reference: [1.0]\nprecision_tolerance: -0.1\n",
+        );
+        let err = parse_yaml(&yaml).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("precision_tolerance"), "{msg}");
+        assert!(msg.contains("negative"), "{msg}");
+        assert!(msg.contains("-0.1"), "{msg}");
+    }
+
+    /// Verifies: SRS-FUNC-003, SRS-FUNC-016, SRS-FUNC-017
+    #[test]
+    fn ml_constraints_require_their_reference_data() {
+        let accuracy = spec_with_extra("ml.accuracy", "gte", "0.9", "");
+        let msg = format!("{:#}", parse_yaml(&accuracy).unwrap_err());
+        assert!(msg.contains("ml.accuracy"), "{msg}");
+        assert!(msg.contains("reference_outputs"), "{msg}");
+
+        let tolerance = spec_with_extra("ml.output_within_tolerance", "eq", "1", "");
+        let msg = format!("{:#}", parse_yaml(&tolerance).unwrap_err());
+        assert!(msg.contains("precision_reference"), "{msg}");
+        assert!(msg.contains("precision_tolerance"), "{msg}");
+
+        let no_tolerance = spec_with_extra(
+            "ml.output_within_tolerance",
+            "eq",
+            "1",
+            "precision_reference: [1.0]\n",
+        );
+        let msg = format!("{:#}", parse_yaml(&no_tolerance).unwrap_err());
+        assert!(msg.contains("precision_tolerance"), "{msg}");
+
+        let ok_accuracy =
+            spec_with_extra("ml.accuracy", "gte", "0.9", "reference_outputs: [0, 1]\n");
+        parse_yaml(&ok_accuracy).expect("ml.accuracy with reference_outputs loads");
+        let ok_tolerance = spec_with_extra(
+            "ml.output_within_tolerance",
+            "eq",
+            "1",
+            "precision_reference: [1.0]\nprecision_tolerance: 0.01\n",
+        );
+        parse_yaml(&ok_tolerance).expect("ml.output_within_tolerance with references loads");
+    }
+
+    /// Verifies: SRS-FUNC-003, SRS-FUNC-016
+    #[test]
+    fn empty_reference_lists_are_rejected() {
+        let yaml = spec_with_extra("return_code", "eq", "0", "reference_outputs: []\n");
+        let msg = format!("{:#}", parse_yaml(&yaml).unwrap_err());
+        assert!(msg.contains("reference_outputs"), "{msg}");
+        assert!(msg.contains("empty"), "{msg}");
+
+        let yaml = spec_with_extra(
+            "return_code",
+            "eq",
+            "0",
+            "precision_reference: []\nprecision_tolerance: 0.1\n",
+        );
+        let msg = format!("{:#}", parse_yaml(&yaml).unwrap_err());
+        assert!(msg.contains("precision_reference"), "{msg}");
+        assert!(msg.contains("empty"), "{msg}");
+    }
+
+    /// Verifies: SRS-FUNC-003
+    #[test]
+    fn precision_reference_needs_a_tolerance() {
+        let yaml = spec_with_extra("return_code", "eq", "0", "precision_reference: [1.0]\n");
+        let msg = format!("{:#}", parse_yaml(&yaml).unwrap_err());
+        assert!(msg.contains("precision_reference"), "{msg}");
+        assert!(msg.contains("precision_tolerance"), "{msg}");
+    }
+
+    /// Verifies: SRS-FUNC-003
+    #[test]
+    fn requirement_uid_is_trimmed_and_must_not_be_blank() {
+        let blank = spec_with_extra("return_code", "eq", "0", "")
+            .replace("requirement_uid: REQ-UNIT", "requirement_uid: \"   \"");
+        let msg = format!("{:#}", parse_yaml(&blank).unwrap_err());
+        assert!(msg.contains("requirement_uid"), "{msg}");
+
+        let padded = spec_with_extra("return_code", "eq", "0", "")
+            .replace("requirement_uid: REQ-UNIT", "requirement_uid: \"  REQ-TRIM  \"");
+        let spec = parse_yaml(&padded).expect("padded requirement_uid loads");
+        assert_eq!(spec.requirement_uid, "REQ-TRIM");
+    }
+
+    /// Verifies: SRS-FUNC-003, SRS-IF-002
+    #[test]
+    fn infeasible_percentile_and_mode_combinations_are_rejected() {
+        for (metric, reps, ok) in [
+            ("time.latency_p50_ms", 1, false),
+            ("time.latency_p50_ms", 2, true),
+            ("time.latency_p95_ms", 19, false),
+            ("time.latency_p95_ms", 20, true),
+            ("time.latency_p99_ms", 99, false),
+            ("time.latency_p99_ms", 100, true),
+        ] {
+            let yaml = spec_with_extra(metric, "lte", "100", &format!("repetitions: {reps}\n"));
+            let result = parse_yaml(&yaml);
+            if ok {
+                result.unwrap_or_else(|e| panic!("{metric} with {reps} reps: {e:#}"));
+            } else {
+                let msg = format!("{:#}", result.unwrap_err());
+                assert!(msg.contains(metric), "{metric} {reps}: {msg}");
+                assert!(msg.contains("repetitions"), "{metric} {reps}: {msg}");
+            }
+        }
+
+        let throughput_percentile = spec_with_extra(
+            "time.latency_p99_ms",
+            "lte",
+            "100",
+            "mode: throughput\nrepetitions: 100\n",
+        );
+        let msg = format!("{:#}", parse_yaml(&throughput_percentile).unwrap_err());
+        assert!(msg.contains("latency mode only"), "{msg}");
+
+        let latency_fps = spec_with_extra("time.throughput_fps", "gte", "10", "");
+        let msg = format!("{:#}", parse_yaml(&latency_fps).unwrap_err());
+        assert!(msg.contains("throughput mode only"), "{msg}");
+
+        let throughput_fps =
+            spec_with_extra("time.throughput_fps", "gte", "10", "mode: throughput\n");
+        parse_yaml(&throughput_fps).expect("throughput_fps in throughput mode loads");
+    }
+
+    /// Verifies: SRS-FUNC-002, SRS-IF-002
+    #[test]
+    fn spec_timeout_must_stay_below_the_safety_timeout_with_a_margin() {
+        let yaml = spec_with_extra("return_code", "eq", "0", "timeout_secs: 21600\n");
+        let err = parse_yaml(&yaml).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("timeout_secs"), "{msg}");
+        assert!(msg.contains("21600"), "{msg}");
+        assert!(msg.contains("job_safety_timeout_secs"), "{msg}");
+        assert!(msg.contains("14400"), "{msg}");
+        assert!(msg.contains("raise"), "{msg}");
+
+        // 1000 s timeout has a 100 s margin: the exact boundary is refused.
+        let at_boundary = parse_yaml_limits(&yaml.replace("21600", "1000"), 300, 1100);
+        assert!(at_boundary.is_err(), "timeout + margin == safety must be refused");
+        parse_yaml_limits(&yaml.replace("21600", "1000"), 300, 1101)
+            .expect("timeout + margin < safety loads");
+    }
+
+    /// Verifies: SRS-FUNC-002, SRS-FUNC-003
+    #[test]
+    fn all_errors_in_one_spec_are_reported_together() {
+        let yaml = spec_with_extra(
+            "memory.asan_errors",
+            "lte",
+            "0.5",
+            "timeout_secs: 0\nrepetitions: 20000\n",
+        );
+        let msg = format!("{:#}", parse_yaml(&yaml).unwrap_err());
+        assert!(msg.contains("timeout_secs"), "{msg}");
+        assert!(msg.contains("repetitions"), "{msg}");
+        assert!(msg.contains("integer"), "{msg}");
+    }
+
+    /// Verifies: SRS-FUNC-002, SRS-FUNC-003
+    #[test]
+    fn all_bad_spec_files_are_reported_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.sqt.yaml");
+        let second = dir.path().join("second.sqt.yaml");
+        std::fs::write(&first, spec_with_extra("return_code", "eq", "0", "timeout_secs: 0\n"))
+            .unwrap();
+        std::fs::write(&second, spec_with_extra("return_code", "eq", "0", "repetitions: 20000\n"))
+            .unwrap();
+        let err = load_specs(&[first.clone(), second.clone()], 300, 14_400).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("first.sqt.yaml"), "{msg}");
+        assert!(msg.contains("second.sqt.yaml"), "{msg}");
+        assert!(msg.contains("timeout_secs"), "{msg}");
+        assert!(msg.contains("repetitions"), "{msg}");
+    }
+
+    /// Verifies: SRS-FUNC-002, SRS-FUNC-003
+    #[test]
+    fn oversized_spec_file_is_refused_before_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.sqt.yaml");
+        std::fs::write(&path, vec![b'#'; usize::try_from(MAX_SPEC_FILE_BYTES + 1).unwrap()])
+            .unwrap();
+        let err = load_specs(&[path], 300, 14_400).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("size budget"), "{msg}");
+        assert!(msg.contains("huge.sqt.yaml"), "{msg}");
+    }
+
+    /// Verifies: SRS-FUNC-013
+    #[test]
+    fn example_req_ml_l_003_threshold_can_actually_fail() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/specs/REQ-ML-L-003.sqt.yaml");
+        let specs = load_specs(&[path], 60, 14_400).unwrap();
+        let cpu = specs[0]
+            .constraints
+            .iter()
+            .find(|c| c.metric_name() == "cpu.avg_normalized_pct")
+            .expect("example constrains cpu.avg_normalized_pct");
+        assert!(
+            cpu.expected() <= 100.0,
+            "cpu.avg_normalized_pct is capped at 100, so a threshold above it can never fail"
+        );
     }
 }

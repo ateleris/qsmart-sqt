@@ -22,7 +22,7 @@ use axum::{
     routing::{get, post},
 };
 use sqt_reporter::{api, config, preflight};
-use sqt_types::{DocsResponse, JobAccepted, JobRequest, VersionResponse};
+use sqt_types::{DocsResponse, JobAccepted, JobRequest, StrictdocDocument, VersionResponse};
 
 const TOKEN: &str = "s3cret-token";
 
@@ -48,7 +48,13 @@ fn version() -> VersionResponse {
 /// Its version response echoes the `Authorization` header in the `os` field,
 /// so a payload log that does not redact the token would show it.
 async fn spawn_runner(hits: Arc<Hits>) -> String {
+    spawn_runner_with_docs(hits, DocsResponse { documents: vec![], attachments: vec![] }).await
+}
+
+/// Like [`spawn_runner`], but `GET /api/v1/docs` serves `docs`.
+async fn spawn_runner_with_docs(hits: Arc<Hits>, docs: DocsResponse) -> String {
     let submitted = hits.clone();
+    let served_docs = Arc::new(docs);
     let app = Router::new()
         .route(
             "/api/v1/version",
@@ -63,7 +69,10 @@ async fn spawn_runner(hits: Arc<Hits>) -> String {
         )
         .route(
             "/api/v1/docs",
-            get(|| async { Json(DocsResponse { documents: vec![], attachments: vec![] }) }),
+            get(move || {
+                let served = served_docs.clone();
+                async move { Json((*served).clone()) }
+            }),
         )
         .route(
             "/api/v1/jobs",
@@ -137,6 +146,48 @@ async fn preflight_checks_reachability_auth_and_requirements_without_submitting(
     // Version and requirement discovery were both fetched, no job submitted.
     assert_eq!(hits.total.load(Ordering::SeqCst), 2);
     assert_eq!(hits.submitted.load(Ordering::SeqCst), 0);
+}
+
+/// A `DocsResponse` whose one document declares `uid` as a testable requirement.
+fn docs_with_testable(uid: &str) -> DocsResponse {
+    DocsResponse {
+        documents: vec![StrictdocDocument {
+            filename: "requirements.sdoc".to_string(),
+            title: None,
+            content: format!(
+                "[DOCUMENT]\nTITLE: Test\n\n[REQUIREMENT]\nUID: {uid}\nTITLE: Requirement\nSTATUS: Active\nVERIFICATION: Test\n"
+            ),
+        }],
+        attachments: vec![],
+    }
+}
+
+/// Verifies: SRS-OPS-007, SRS-FUNC-013
+#[tokio::test]
+async fn preflight_fails_when_a_testable_requirement_is_uncovered() {
+    let hits = Arc::new(Hits::default());
+    let url = spawn_runner_with_docs(hits.clone(), docs_with_testable("REQ-PF-OTHER")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_for(&url, dir.path());
+
+    let result = preflight::preflight(&cfg, &client(&url, Some(TOKEN))).await;
+
+    assert!(result.is_err(), "an uncovered testable requirement must fail pre-flight");
+    assert_eq!(hits.submitted.load(Ordering::SeqCst), 0, "no job is submitted");
+}
+
+/// Verifies: SRS-OPS-007, SRS-FUNC-013
+#[tokio::test]
+async fn preflight_passes_when_every_testable_requirement_is_covered() {
+    let hits = Arc::new(Hits::default());
+    let url = spawn_runner_with_docs(hits.clone(), docs_with_testable("REQ-PF-001")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_for(&url, dir.path());
+
+    preflight::preflight(&cfg, &client(&url, Some(TOKEN)))
+        .await
+        .expect("a covered testable requirement passes pre-flight");
+    assert_eq!(hits.submitted.load(Ordering::SeqCst), 0, "no job is submitted");
 }
 
 /// Verifies: SRS-OPS-007, SRS-IF-006

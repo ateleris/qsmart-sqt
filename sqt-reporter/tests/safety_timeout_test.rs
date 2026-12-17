@@ -140,15 +140,19 @@ async fn run(url: &str, spec_yaml: &str) -> specs::SpecResult {
     std::fs::write(
         &cfg_path,
         format!(
-            "project:\n  name: Safety\n  version: \"1.0\"\ntest_specs:\n  files:\n    - \"{}\"\nrunner:\n  url: \"{url}\"\n  retry_max: 0\n  retry_backoff_initial_secs: 0\n  poll_interval_initial_secs: 1\n  poll_interval_max_secs: 1\n  job_safety_timeout_secs: 1\nreport:\n  output_dir: \"{}\"\n",
+            "project:\n  name: Safety\n  version: \"1.0\"\ntest_specs:\n  files:\n    - \"{}\"\nrunner:\n  url: \"{url}\"\n  retry_max: 0\n  retry_backoff_initial_secs: 0\n  poll_interval_initial_secs: 1\n  poll_interval_max_secs: 1\n  job_timeout_secs: 1\n  job_safety_timeout_secs: 3\nreport:\n  output_dir: \"{}\"\n",
             spec.display(),
             dir.path().join("out").display()
         ),
     )
     .unwrap();
     let cfg = config::load_config(&cfg_path).unwrap();
-    let loaded =
-        specs::loader::load_specs(&cfg.test_specs.files, cfg.runner.job_timeout_secs).unwrap();
+    let loaded = specs::loader::load_specs(
+        &cfg.test_specs.files,
+        cfg.runner.job_timeout_secs,
+        cfg.runner.job_safety_timeout_secs,
+    )
+    .unwrap();
     let client = api::ApiClient::new(&cfg.runner.url, None, (&cfg.runner).into()).unwrap();
     let mut store =
         evidence::EvidenceStore::new(evidence::RunDir::create(dir.path()).unwrap()).unwrap();

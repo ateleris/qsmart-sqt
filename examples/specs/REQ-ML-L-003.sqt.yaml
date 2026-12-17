@@ -1,14 +1,17 @@
-# REQ-ML-L-003 — CPU utilisation stays within a 4-core budget, and the
-# workload completes successfully. Demonstrates multiple constraints on one
-# requirement (both must pass for the requirement to PASS).
+# REQ-ML-L-003 — CPU utilisation stays below 80 % of the available CPU
+# capacity, and the workload completes successfully. cpu.avg_normalized_pct is
+# normalised to 0–100 (100 = every CPU busy) and capped at 100, so a threshold
+# above 100 can never fail (and a 4-core budget is not expressible in it).
+# Demonstrates multiple constraints on one requirement (both must pass for the
+# requirement to PASS).
 
 requirement_uid: REQ-ML-L-003
 use_case: image_classification
 
 constraints:
-  - metric: cpu.avg_normalized_pct   # bare number (no unit); 400 ≈ 4 fully-used cores
+  - metric: cpu.avg_normalized_pct   # bare number (no unit); % of all CPUs, 0–100
     operator: lte
-    value: 400
+    value: 80
   - metric: return_code
     operator: eq
     value: 0

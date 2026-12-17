@@ -9,7 +9,11 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 /// The whole configuration of a qualification run (SRS-FUNC-001).
+///
+/// Unknown keys are refused at every level: a misspelt key is a load error
+/// naming the key, never silently ignored.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SqtConfig {
     /// Project identity, stamped into the report.
     pub project: ProjectConfig,
@@ -22,18 +26,21 @@ pub struct SqtConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
     pub name: String,
     pub version: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TestSpecsConfig {
     pub files: Vec<PathBuf>,
 }
 
 /// The `runner:` block: how to reach the Runner and how to pace the jobs.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunnerConfig {
     /// Base URL of the Runner; `http://` only to a Runner on the local host,
     /// `https://` otherwise (SRS-IF-010).
@@ -187,6 +194,7 @@ impl RunnerConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReportConfig {
     pub output_dir: PathBuf,
 }
@@ -455,28 +463,31 @@ report:
         assert!(cfg.runner.token_env.is_none());
     }
 
-    /// Verifies: SRS-FUNC-001
+    /// Verifies: SRS-FUNC-002
     #[test]
-    fn extra_fields_ignored() {
-        let cfg = load(
-            r#"
-project:
-  name: "Test"
-  version: "1.0.0"
-  extra_field: "ignored"
-test_specs:
-  files:
-    - "./specs/example.yaml"
-runner:
-  url: "https://example.com"
-  unknown_future_field: true
-report:
-  output_dir: "./reports"
-unknown_top_level: 42
-"#,
-        )
-        .unwrap();
-        assert_eq!(cfg.project.name, "Test");
+    fn unknown_config_fields_are_rejected_at_every_level() {
+        let cases = [
+            (
+                MINIMAL_YAML.replace("project:", "project:\n  extra_field: \"ignored\""),
+                "extra_field",
+            ),
+            (
+                MINIMAL_YAML.replace("test_specs:", "test_specs:\n  extra_field: true"),
+                "extra_field",
+            ),
+            (
+                MINIMAL_YAML.replace("runner:", "runner:\n  unknown_future_field: true"),
+                "unknown_future_field",
+            ),
+            (MINIMAL_YAML.replace("report:", "report:\n  extra_field: 1"), "extra_field"),
+            (format!("{MINIMAL_YAML}\nunknown_top_level: 42\n"), "unknown_top_level"),
+        ];
+        for (yaml, key) in cases {
+            let err = load(&yaml).expect_err(key);
+            let msg = format!("{err:#}");
+            assert!(msg.contains(key), "{key}: {msg}");
+            assert!(msg.contains("unknown field"), "{key}: {msg}");
+        }
     }
 
     /// Verifies: SRS-RES-001

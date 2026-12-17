@@ -345,8 +345,9 @@ Two separate configuration files exist: one for the **SQT Reporter** and one for
 #### SQT Reporter Configuration: `sqt-reporter.yaml`
 
 The schema is deliberately minimal: the four sections below are the complete set
-of keys the Reporter reads. Unknown keys are ignored (serde default), so forward
-config additions do not break older binaries.
+of keys the Reporter reads. Unknown keys are refused at every level
+(`deny_unknown_fields`), so a misspelt key is a load error naming it instead of
+being silently ignored.
 
 ```yaml
 # Project identity — stamped into report provenance (SRS-DATA-003)
@@ -902,6 +903,22 @@ A spec with zero constraints at evaluation time is recorded as FAIL — vacuous
 passes are rejected (SRS-REL-001). The ADD enforces this at both ends (C-ORC-02,
 LLR-006): a spec file with an empty `constraints` list is also rejected when it
 is loaded.
+
+Constraints are validated when the spec is loaded, and all errors over all listed
+files are reported at once: thresholds must be finite (no `inf`, `NaN` or
+unit-conversion overflow); an integer-count metric refuses a fractional
+threshold instead of truncating it; boolean thresholds are accepted only for
+boolean metrics (none today); `timeout_secs`,
+`repetitions` and `warmup_repetitions` are bounded by the contract; a spec
+timeout plus a 10 % margin (at least 1 s) must stay below
+`runner.job_safety_timeout_secs`; `precision_tolerance` must be finite and not
+negative; `ml.*` constraints need their reference data and tolerance, and
+reference lists must not be empty; `requirement_uid` must not be blank (it is
+trimmed); and the latency percentiles need latency mode with at least 2 / 20 /
+100 measured repetitions for p50 / p95 / p99 while `time.throughput_fps` needs
+throughput mode. A spec file's metadata is checked against a 1 MiB size budget
+before it is read whole. `eq` and `ne` compare with a 1e-9 relative tolerance
+and a 1e-12 absolute floor near zero; the ordering operators compare exactly.
 
 #### 4.5.3 Core Metric Catalogue
 
@@ -1529,7 +1546,10 @@ SQT counts a job's time in the Runner's queue apart from its execution: it waits
 has started, up to `runner.job_safety_timeout_secs` (default 14400, 4 h). That is a safety
 net for a Runner that stops progressing, not a run bound: the Runner bounds every phase
 itself (the binary's runs by `timeout_secs`, build by `compile_timeout_secs`, each tool by
-its own timeout) and ends an overlong job `timed_out` (#115). When either bound is reached,
+its own timeout) and ends an overlong job `timed_out` (#115). At load a spec's
+`timeout_secs` plus a 10 % margin (at least 1 s) is refused if it reaches
+`runner.job_safety_timeout_secs`, so the safety net never cancels a job the
+Runner was still allowed to finish (#152). When either bound is reached,
 the Reporter cancels the job on the Runner and records it as INFRA_ERROR (`SAFETY_TIMEOUT`
 for the run bound, `QUEUE_TIMEOUT` for the queue), so no job is left queued or running
 there (SRS-OPS-008).
@@ -1859,7 +1879,7 @@ The SQT Reporter is what the SRS calls the **Orchestrator**.
    - Credential redaction from all output at all verbosity levels (SRS-OPS-005)
 
 3. **Pre-flight Validation Mode (SRS-OPS-007)**
-   - `--preflight` flag: validate config, fetch docs, verify reachability and auth
+   - `--preflight` flag: validate config, fetch docs, verify reachability and auth, validate spec files, report unit-reconciliation warnings, and run the requirement-coverage gate
    - Exits without submitting any job; reports outcome in same channels as a full run
    - The ADD (LLR-017) includes contract-version negotiation; pre-flight now applies the same check as a full run
 

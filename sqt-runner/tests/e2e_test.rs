@@ -306,8 +306,12 @@ async fn run_session(
         ),
     );
     let cfg = config::load_config(&config_path).unwrap();
-    let loaded =
-        specs::loader::load_specs(&cfg.test_specs.files, cfg.runner.job_timeout_secs).unwrap();
+    let loaded = specs::loader::load_specs(
+        &cfg.test_specs.files,
+        cfg.runner.job_timeout_secs,
+        cfg.runner.job_safety_timeout_secs,
+    )
+    .unwrap();
     let client = ApiClient::new(&cfg.runner.url, None, (&cfg.runner).into()).unwrap();
     let mut store =
         evidence::EvidenceStore::new(evidence::RunDir::create(&cfg.report.output_dir).unwrap())
