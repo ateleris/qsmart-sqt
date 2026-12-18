@@ -15,13 +15,7 @@ use axum::{
     response::{IntoResponse as _, Json as AJson},
     routing::{get, post},
 };
-use sqt_reporter::{
-    api, config,
-    constraint::{Constraint, Op},
-    evidence,
-    metrics::Target,
-    orchestrator, outputs, specs,
-};
+use sqt_reporter::{api, config, evidence, orchestrator, outputs, specs};
 use sqt_types::{
     JobAccepted, JobMetrics, JobRequest, JobStatus, JobStatusResponse, MeasurementMode,
     VersionResponse, WorkloadType,
@@ -1068,25 +1062,25 @@ async fn an_accuracy_constraint_without_reference_labels_fails_with_a_reason() {
     let no_docs = sqt_types::DocsResponse { documents: vec![], attachments: vec![] };
     let url = spawn_mock_runner_job("2.1", Arc::new(AtomicUsize::new(0)), Some(no_docs), job).await;
     let dir = tempfile::tempdir().unwrap();
-    let spec_path = dir.path().join("unused.spec.yaml");
+    // The spec is loaded from YAML: the loader accepts an accuracy constraint
+    // without reference labels, and the run records it as failing (SRS-FUNC-017).
+    let spec_path = dir.path().join("accuracy.spec.yaml");
     std::fs::write(
         &spec_path,
         "requirement_uid: REQ-ACCURACY-REF\nuse_case: classification\nconstraints:\n  \
-         - metric: return_code\n    operator: eq\n    value: 0\n",
+         - metric: return_code\n    operator: eq\n    value: 0\n  \
+         - metric: ml.accuracy\n    operator: gte\n    value: 0.9\n",
     )
     .unwrap();
     let cfg = make_test_config(&url, &spec_path, &dir.path().join("out"));
-    let spec = specs::TestSpec {
-        requirement_uid: "REQ-ACCURACY-REF".into(),
-        workload_type: WorkloadType::Classification,
-        target: Target::default(),
-        constraints: vec![
-            Constraint::return_code(Op::Eq, 0),
-            Constraint::ml_accuracy(Op::Gte, 0.9),
-        ],
-        reference_outputs: None,
-        ..specs::TestSpec::default()
-    };
+    let spec = specs::loader::load_specs(
+        &cfg.test_specs.files,
+        cfg.runner.job_timeout_secs,
+        cfg.runner.job_safety_timeout_secs,
+    )
+    .unwrap()
+    .remove(0);
+    assert!(spec.reference_outputs.is_none());
     let client = api::ApiClient::new(&cfg.runner.url, None, (&cfg.runner).into()).unwrap();
     let out = dir.path().join("out");
     let mut ev_store =
