@@ -22,6 +22,7 @@ pub mod cli;
 pub mod config;
 pub mod console;
 pub mod constraint;
+pub mod coverage;
 pub mod evidence;
 pub mod metrics;
 pub mod orchestrator;

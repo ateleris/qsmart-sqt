@@ -1204,6 +1204,8 @@ pub fn blocked_workloads(workloads: &[Workload], reason: &str) -> Vec<WorkloadRe
                 outcomes: workload_unevaluated_outcomes(workload, &message),
                 evidence: Vec::new(),
                 message: Some(message),
+                outcome_kind: crate::report::OutcomeKind::InfraError,
+                executed_by_run: false,
             }
         })
         .collect()
@@ -1253,6 +1255,7 @@ pub fn blocked_run(
             interrupted,
             requirement_set,
             discovery,
+            api_profile: config.api_profile_loaded.as_ref().map(|loaded| loaded.profile.clone()),
         },
         build_provenance(version.unwrap_or(&unknown), config),
     )
@@ -1715,6 +1718,10 @@ async fn session(
                 interrupted: false,
                 requirement_set: baseline_req_set,
                 discovery: Some(discovery),
+                api_profile: config
+                    .api_profile_loaded
+                    .as_ref()
+                    .map(|loaded| loaded.profile.clone()),
             },
             provenance,
         ));
@@ -2128,6 +2135,7 @@ async fn session(
             requirement_set: baseline_req_set,
             discovery: Some(discovery),
             workloads: workload_results,
+            api_profile: config.api_profile_loaded.as_ref().map(|loaded| loaded.profile.clone()),
         },
         provenance,
     ))
@@ -2210,12 +2218,15 @@ fn evaluate_workload(
             outcomes: workload_unevaluated_outcomes(workload, message),
             evidence: Vec::new(),
             message: Some(message.to_string()),
+            outcome_kind: crate::report::OutcomeKind::InfraError,
+            executed_by_run: false,
         };
     };
     let response = match response_result {
         Err(e) => {
             let failure = Failure::of_request(e);
             let message = format!("the workload's job failed: {failure}");
+            let cancelled = cancelled_job(e).is_some();
             return WorkloadResult {
                 workload: workload.clone(),
                 loaded: false,
@@ -2224,6 +2235,12 @@ fn evaluate_workload(
                 outcomes: workload_unevaluated_outcomes(workload, &message),
                 evidence: Vec::new(),
                 message: Some(message),
+                outcome_kind: if cancelled {
+                    crate::report::OutcomeKind::Cancelled
+                } else {
+                    crate::report::OutcomeKind::InfraError
+                },
+                executed_by_run: !cancelled,
             };
         }
         Ok(response) => response,
@@ -2324,6 +2341,20 @@ fn evaluate_workload(
         message = Some(format!("{failed_constraints} constraint(s) failed"));
     }
 
+    let outcome_kind = if response.status == JobStatus::Cancelled {
+        crate::report::OutcomeKind::Cancelled
+    } else if response.status == JobStatus::Failed {
+        crate::report::OutcomeKind::InfraError
+    } else if outcomes.iter().any(|o| !o.passed && !o.is_not_supported()) {
+        crate::report::OutcomeKind::Fail
+    } else if outcomes.iter().any(ConstraintOutcome::is_not_supported) {
+        crate::report::OutcomeKind::NotSupported
+    } else if loaded && executed && valid && !outcomes.is_empty() {
+        crate::report::OutcomeKind::Pass
+    } else {
+        crate::report::OutcomeKind::Fail
+    };
+    let executed_by_run = !matches!(response.status, JobStatus::Cancelled);
     WorkloadResult {
         workload: workload.clone(),
         loaded,
@@ -2332,6 +2363,8 @@ fn evaluate_workload(
         outcomes,
         evidence: Vec::new(),
         message,
+        outcome_kind,
+        executed_by_run,
     }
 }
 

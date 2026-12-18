@@ -281,6 +281,7 @@ fn passing_run(uid: &str) -> RunResult {
         requirement_set: None,
         discovery: None,
         workloads: Vec::new(),
+        api_profile: None,
     }
 }
 

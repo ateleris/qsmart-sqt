@@ -30,7 +30,9 @@ use crate::report::{OutcomeKind, Report, RunProvenance, SpecReport};
 /// settings. The two representations are rendered from the same facts.
 /// 3.1 adds the optional `provenance.api_profile` record (SRS-FUNC-021) in
 /// step with the report schema.
-pub const SCHEMA_VERSION: &str = "3.1";
+/// 3.2 adds the optional `api_coverage` section (SRS-FUNC-023) in step with
+/// the report schema.
+pub const SCHEMA_VERSION: &str = "3.2";
 
 /// Note carried by a matrix built without a Runner-declared requirement
 /// baseline (#158): the project's specifications are listed as
@@ -141,6 +143,11 @@ pub struct TraceabilityMatrix {
     pub summary: TraceSummary,
     /// One row per requirement or project-declared result UID.
     pub entries: Vec<TraceEntry>,
+    /// API-profile coverage (SRS-FUNC-023), in step with the report's
+    /// `api_coverage` section. Omitted from the JSON when no API profile is
+    /// configured. Schema 3.2.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_coverage: Option<crate::coverage::ApiCoverage>,
 }
 
 /// Counts of the matrix rows.
@@ -191,50 +198,24 @@ pub struct TraceFact {
 /// stopped stays visible; `None` without results. A requirement passes only if every
 /// workload type it was run for passed (SRS-FUNC-019).
 pub fn combined_outcome(results: &[&crate::specs::SpecResult]) -> Option<&'static str> {
-    use crate::specs::OutcomeKind;
     if results.is_empty() {
-        None
-    } else if results.iter().any(|r| r.outcome == OutcomeKind::Fail) {
-        Some("FAIL")
-    } else if results.iter().any(|r| r.outcome == OutcomeKind::InfraError) {
-        Some("INFRA_ERROR")
-    } else if results.iter().any(|r| r.outcome == OutcomeKind::NotSupported) {
-        Some("NOT_SUPPORTED")
-    } else if results.iter().any(|r| r.outcome == OutcomeKind::Cancelled) {
-        Some("CANCELLED")
-    } else {
-        Some("PASS")
+        return None;
     }
+    let kinds: Vec<OutcomeKind> =
+        results.iter().map(|r| crate::coverage::spec_outcome(r)).collect();
+    crate::coverage::aggregate_outcome(&kinds).map(|k| crate::coverage::outcome_name(&k))
 }
 
 /// Combined outcome of the report entries of one requirement, in the same
 /// ranking as [`combined_outcome`].
 fn combined_report_outcome(results: &[&SpecReport]) -> Option<String> {
-    if results.is_empty() {
-        None
-    } else if results.iter().any(|r| r.outcome_kind == OutcomeKind::Fail) {
-        Some("FAIL".to_owned())
-    } else if results.iter().any(|r| r.outcome_kind == OutcomeKind::InfraError) {
-        Some("INFRA_ERROR".to_owned())
-    } else if results.iter().any(|r| r.outcome_kind == OutcomeKind::NotSupported) {
-        Some("NOT_SUPPORTED".to_owned())
-    } else if results.iter().any(|r| r.outcome_kind == OutcomeKind::Cancelled) {
-        Some("CANCELLED".to_owned())
-    } else {
-        Some("PASS".to_owned())
-    }
+    let kinds: Vec<OutcomeKind> = results.iter().map(|r| r.outcome_kind.clone()).collect();
+    crate::coverage::aggregate_outcome(&kinds).map(|k| crate::coverage::outcome_name(&k).to_owned())
 }
 
 /// Wire name of an outcome kind.
 fn outcome_name(kind: &OutcomeKind) -> String {
-    match kind {
-        OutcomeKind::Pass => "PASS",
-        OutcomeKind::Fail => "FAIL",
-        OutcomeKind::NotSupported => "NOT_SUPPORTED",
-        OutcomeKind::InfraError => "INFRA_ERROR",
-        OutcomeKind::Cancelled => "CANCELLED",
-    }
-    .to_owned()
+    crate::coverage::outcome_name(kind).to_owned()
 }
 
 /// Wire name of a measurement mode.
@@ -388,6 +369,7 @@ pub fn build(report: &Report, req_set: &RequirementSet) -> TraceabilityMatrix {
             cancelled: count_outcome("CANCELLED"),
         },
         entries,
+        api_coverage: report.api_coverage.clone(),
     }
 }
 
@@ -569,6 +551,81 @@ impl TraceabilityMatrix {
                 push(&format!("{cbase}.message"), &format!("{cprefix} message"), c.message.clone());
             }
         }
+
+        if let Some(cov) = &self.api_coverage {
+            push(
+                "api_coverage.elements_total",
+                "API coverage elements total",
+                cov.elements_total.to_string(),
+            );
+            push("api_coverage.exercised", "API coverage exercised", cov.exercised.to_string());
+            push(
+                "api_coverage.not_exercised",
+                "API coverage not exercised",
+                cov.not_exercised.to_string(),
+            );
+            for (i, element) in cov.elements.iter().enumerate() {
+                let base = format!("api_coverage.elements[{i}]");
+                let prefix = format!("API coverage element {} ({})", i + 1, element.id);
+                push(&format!("{base}.id"), &format!("{prefix} id"), element.id.clone());
+                if let Some(description) = &element.description {
+                    push(
+                        &format!("{base}.description"),
+                        &format!("{prefix} description"),
+                        description.clone(),
+                    );
+                }
+                push(
+                    &format!("{base}.exercised"),
+                    &format!("{prefix} exercised"),
+                    element.exercised.to_string(),
+                );
+                if let Some(outcome) = &element.outcome {
+                    push(
+                        &format!("{base}.outcome"),
+                        &format!("{prefix} outcome"),
+                        outcome_name(outcome),
+                    );
+                }
+                for (j, item) in element.exercised_by.iter().enumerate() {
+                    let ibase = format!("{base}.exercised_by[{j}]");
+                    let iprefix = format!("{prefix} exercised by {}", j + 1);
+                    push(
+                        &format!("{ibase}.kind"),
+                        &format!("{iprefix} kind"),
+                        item.kind.name().to_owned(),
+                    );
+                    push(&format!("{ibase}.id"), &format!("{iprefix} id"), item.id.clone());
+                    push(
+                        &format!("{ibase}.outcome"),
+                        &format!("{iprefix} outcome"),
+                        outcome_name(&item.outcome),
+                    );
+                }
+                if let Some(reason) = element.not_exercised_reason {
+                    push(
+                        &format!("{base}.not_exercised_reason"),
+                        &format!("{prefix} not exercised reason"),
+                        reason.name().to_owned(),
+                    );
+                }
+                for (j, item) in element.declared_by.iter().enumerate() {
+                    let ibase = format!("{base}.declared_by[{j}]");
+                    let iprefix = format!("{prefix} declared by {}", j + 1);
+                    push(
+                        &format!("{ibase}.kind"),
+                        &format!("{iprefix} kind"),
+                        item.kind.name().to_owned(),
+                    );
+                    push(&format!("{ibase}.id"), &format!("{iprefix} id"), item.id.clone());
+                    push(
+                        &format!("{ibase}.outcome"),
+                        &format!("{iprefix} outcome"),
+                        outcome_name(&item.outcome),
+                    );
+                }
+            }
+        }
         facts
     }
 }
@@ -645,6 +702,7 @@ mod tests {
             requirement_set: None,
             discovery: None,
             workloads: Vec::new(),
+            api_profile: None,
         }
     }
 
@@ -1038,6 +1096,61 @@ mod tests {
         assert!(content.starts_with("TRACEABILITY MATRIX\n"), "must start with header");
         assert!(content.contains("Generated: 2026-06-05T12:00:00Z"), "must contain timestamp");
         assert!(content.contains("Total:"), "must contain summary line");
+    }
+
+    /// Verifies: SRS-FUNC-023, SRS-DATA-002
+    #[test]
+    fn api_coverage_facts_are_carried_by_json_and_text() {
+        let profile = crate::api_profile::parse_api_profile(
+            "name: P\nversion: '1'\nelements:\n  - id: a\n    description: A\n  - id: b\n  - id: c\n",
+        )
+        .unwrap();
+        let req_set = empty_req_set();
+        let mut run_result = empty_run_result();
+        let mut passing = make_spec("REQ-COV");
+        passing.exercises = vec!["a".to_string()];
+        run_result.results.push(SpecResult::new(passing, vec![passing_outcome()]));
+        let mut cancelled = make_spec("REQ-CANCEL");
+        cancelled.exercises = vec!["b".to_string()];
+        run_result.results.push(SpecResult::cancelled(cancelled, "stopped".into(), HashMap::new()));
+        run_result.api_profile = Some(profile);
+        let report = report_from(&run_result);
+        let matrix = build(&report, &req_set);
+        assert_eq!(matrix.api_coverage.as_ref().unwrap().elements.len(), 3);
+
+        let dir = tempfile::tempdir().unwrap();
+        let json_path = dir.path().join("traceability.json");
+        let text_path = dir.path().join("traceability.txt");
+        write_json(&matrix, &json_path).unwrap();
+        write_text(&matrix, &text_path).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        let text = std::fs::read_to_string(&text_path).unwrap();
+        let facts: Vec<TraceFact> =
+            matrix.facts().into_iter().filter(|f| f.path.starts_with("api_coverage.")).collect();
+        assert!(facts.len() >= 10, "coverage facts are present: {facts:?}");
+        for fact in facts {
+            let json_value = value_at(&json, &fact.path)
+                .unwrap_or_else(|| panic!("JSON has no field {} (fact {})", fact.path, fact.label));
+            let rendered = match json_value {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            assert_eq!(rendered, fact.value, "JSON field {} differs from the fact", fact.path);
+            assert!(
+                text.contains(&format!("{}: {}", fact.label, fact.value)),
+                "text lacks fact {} = {}:\n{text}",
+                fact.label,
+                fact.value
+            );
+        }
+        assert_eq!(json["api_coverage"]["exercised"], 1);
+        assert_eq!(json["api_coverage"]["not_exercised"], 2);
+        assert_eq!(
+            json["api_coverage"]["elements"][1]["not_exercised_reason"],
+            "declared_not_executed"
+        );
+        assert_eq!(json["api_coverage"]["elements"][2]["not_exercised_reason"], "not_declared");
     }
 
     /// Verifies: SRS-FUNC-019
