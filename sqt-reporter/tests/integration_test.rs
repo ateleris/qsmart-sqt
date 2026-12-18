@@ -1743,3 +1743,282 @@ report:
         format!("API profile: Example ML Inference API 1.0.0 ({profile_id}, 4 element(s))");
     assert!(terminal.contains(&expected), "{terminal}");
 }
+
+// ---------------------------------------------------------------------------
+// End-to-end accuracy metrics per workload type (#151)
+// ---------------------------------------------------------------------------
+
+/// Encode a grayscale 8-bit PNG mask, base64-encoded, for a segmentation test.
+fn png_mask(width: u32, height: u32, pixels: &[u8]) -> String {
+    use base64::Engine as _;
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(pixels).unwrap();
+    }
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Run one specification against a mock Runner returning `job` and return the
+/// written `report.json`.
+async fn run_single_job_and_read_report(
+    spec_yaml: &str,
+    job: JobStatusResponse,
+) -> serde_json::Value {
+    let no_docs = sqt_types::DocsResponse { documents: vec![], attachments: vec![] };
+    let url = spawn_mock_runner_job("3.0", Arc::new(AtomicUsize::new(0)), Some(no_docs), job).await;
+    let dir = tempfile::tempdir().unwrap();
+    let spec_path = dir.path().join("accuracy.spec.yaml");
+    std::fs::write(&spec_path, spec_yaml).unwrap();
+    let out = dir.path().join("out");
+    let (_, written) = run_and_write(&url, &spec_path, &out, None).await;
+    serde_json::from_slice(&std::fs::read(&written.report_json).unwrap()).unwrap()
+}
+
+/// The outcome of `metric` in the first result of a report.
+fn metric_outcome<'a>(report: &'a serde_json::Value, metric: &str) -> &'a serde_json::Value {
+    report["results"][0]["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|outcome| outcome["metric"] == metric)
+        .unwrap_or_else(|| panic!("no outcome for {metric}: {report}"))
+}
+
+/// A classification build with `{label, confidence}` outputs passes every
+/// classification metric end to end, for `classification` and
+/// `image_classification`.
+/// Verifies: SRS-FUNC-017
+#[tokio::test]
+async fn accuracy_metrics_pass_end_to_end_for_classification_workloads() {
+    for (use_case, workload) in [
+        ("classification", WorkloadType::Classification),
+        ("image_classification", WorkloadType::ImageClassification),
+    ] {
+        let mut job = completed_job();
+        job.use_case = workload;
+        job.output = Some(sqt_types::JobOutput {
+            output_type: sqt_types::OutputType::ClassificationLabels,
+            result_consistent: true,
+            outputs: Some(vec![
+                serde_json::json!({"label": "cat", "confidence": 0.95}),
+                serde_json::json!({"label": "dog", "confidence": 0.9}),
+            ]),
+            outputs_checksum: None,
+        });
+        let spec = format!(
+            r"
+requirement_uid: REQ-ACC-CLS
+use_case: {use_case}
+reference_outputs:
+  - {{label: cat, confidence: 1.0}}
+  - {{label: dog, confidence: 1.0}}
+constraints:
+  - metric: return_code
+    operator: eq
+    value: 0
+  - metric: ml.accuracy
+    operator: gte
+    value: 1.0
+  - metric: ml.f1_score
+    operator: gte
+    value: 1.0
+  - metric: ml.precision
+    operator: gte
+    value: 1.0
+  - metric: ml.recall
+    operator: gte
+    value: 1.0
+"
+        );
+        let report = run_single_job_and_read_report(&spec, job).await;
+        assert_eq!(report["results"][0]["outcome_kind"], "PASS", "{use_case}: {report}");
+        for metric in ["ml.accuracy", "ml.f1_score", "ml.precision", "ml.recall"] {
+            assert_eq!(metric_outcome(&report, metric)["passed"], true, "{use_case}: {metric}");
+        }
+    }
+}
+
+/// Object detection: mAP at `IoU` 0.5 and mean `IoU` end to end.
+/// Verifies: SRS-FUNC-017
+#[tokio::test]
+async fn accuracy_metrics_pass_end_to_end_for_object_detection() {
+    let mut job = completed_job();
+    job.use_case = WorkloadType::ObjectDetection;
+    job.output = Some(sqt_types::JobOutput {
+        output_type: sqt_types::OutputType::BoundingBoxes,
+        result_consistent: true,
+        outputs: Some(vec![serde_json::json!([
+            {"label": "car", "confidence": 0.9, "x": 0.0, "y": 0.0, "w": 10.0, "h": 10.0}
+        ])]),
+        outputs_checksum: None,
+    });
+    let spec = r"
+requirement_uid: REQ-ACC-DET
+use_case: object_detection
+reference_outputs: [[{label: car, x: 0, y: 0, w: 10, h: 10}]]
+constraints:
+  - metric: return_code
+    operator: eq
+    value: 0
+  - metric: ml.map
+    operator: gte
+    value: 1.0
+  - metric: ml.iou
+    operator: gte
+    value: 1.0
+";
+    let report = run_single_job_and_read_report(spec, job).await;
+    assert_eq!(report["results"][0]["outcome_kind"], "PASS", "{report}");
+    assert_eq!(metric_outcome(&report, "ml.map")["passed"], true);
+    assert_eq!(metric_outcome(&report, "ml.iou")["passed"], true);
+}
+
+/// Regression: MSE, MAE and R² end to end.
+/// Verifies: SRS-FUNC-017
+#[tokio::test]
+async fn accuracy_metrics_pass_end_to_end_for_regression() {
+    let mut job = completed_job();
+    job.use_case = WorkloadType::Regression;
+    job.output = Some(sqt_types::JobOutput {
+        output_type: sqt_types::OutputType::RegressionValues,
+        result_consistent: true,
+        outputs: Some(vec![serde_json::json!(1.5), serde_json::json!(2.5), serde_json::json!(2.5)]),
+        outputs_checksum: None,
+    });
+    let spec = r"
+requirement_uid: REQ-ACC-REG
+use_case: regression
+reference_outputs: [1.0, 2.0, 3.0]
+constraints:
+  - metric: return_code
+    operator: eq
+    value: 0
+  - metric: ml.mse
+    operator: lte
+    value: 0.25
+  - metric: ml.mae
+    operator: lte
+    value: 0.5
+  - metric: ml.r2
+    operator: gte
+    value: 0.625
+";
+    let report = run_single_job_and_read_report(spec, job).await;
+    assert_eq!(report["results"][0]["outcome_kind"], "PASS", "{report}");
+    for metric in ["ml.mse", "ml.mae", "ml.r2"] {
+        assert_eq!(metric_outcome(&report, metric)["passed"], true, "{metric}");
+    }
+}
+
+/// Time-series forecasting: MSE, MAE and MAPE from arrays of arrays end to
+/// end.
+/// Verifies: SRS-FUNC-017
+#[tokio::test]
+async fn accuracy_metrics_pass_end_to_end_for_time_series_forecasting() {
+    let mut job = completed_job();
+    job.use_case = WorkloadType::TimeSeriesForecasting;
+    job.output = Some(sqt_types::JobOutput {
+        output_type: sqt_types::OutputType::TimeseriesPredictions,
+        result_consistent: true,
+        outputs: Some(vec![serde_json::json!([2.0, 4.0])]),
+        outputs_checksum: None,
+    });
+    let spec = r"
+requirement_uid: REQ-ACC-TS
+use_case: time_series_forecasting
+reference_outputs: [[1.0, 3.0]]
+constraints:
+  - metric: return_code
+    operator: eq
+    value: 0
+  - metric: ml.mse
+    operator: lte
+    value: 1.0
+  - metric: ml.mae
+    operator: lte
+    value: 1.0
+  - metric: ml.mape
+    operator: lte
+    value: 0.667
+";
+    let report = run_single_job_and_read_report(spec, job).await;
+    assert_eq!(report["results"][0]["outcome_kind"], "PASS", "{report}");
+    for metric in ["ml.mse", "ml.mae", "ml.mape"] {
+        assert_eq!(metric_outcome(&report, metric)["passed"], true, "{metric}");
+    }
+}
+
+/// Pixel segmentation: mean mask `IoU` end to end.
+/// Verifies: SRS-FUNC-017
+#[tokio::test]
+async fn accuracy_metrics_pass_end_to_end_for_pixel_segmentation() {
+    let mask = png_mask(2, 2, &[255, 0, 0, 0]);
+    let mut job = completed_job();
+    job.use_case = WorkloadType::PixelSegmentation;
+    job.output = Some(sqt_types::JobOutput {
+        output_type: sqt_types::OutputType::SegmentationMasks,
+        result_consistent: true,
+        outputs: Some(vec![serde_json::json!(mask)]),
+        outputs_checksum: None,
+    });
+    let spec = format!(
+        r#"
+requirement_uid: REQ-ACC-SEG
+use_case: pixel_segmentation
+reference_outputs: ["{mask}"]
+constraints:
+  - metric: return_code
+    operator: eq
+    value: 0
+  - metric: ml.iou
+    operator: gte
+    value: 1.0
+"#
+    );
+    let report = run_single_job_and_read_report(&spec, job).await;
+    assert_eq!(report["results"][0]["outcome_kind"], "PASS", "{report}");
+    assert_eq!(metric_outcome(&report, "ml.iou")["passed"], true);
+}
+
+/// An output entry that does not match the contract's per-entry shape fails
+/// the `ml.*` constraint with a message naming the entry and the expected
+/// shape, not a silent pass (SRS-REL-002).
+/// Verifies: SRS-FUNC-017, SRS-REL-002
+#[tokio::test]
+async fn unparseable_output_shape_fails_the_ml_constraint_with_a_clear_message() {
+    let mut job = completed_job();
+    job.use_case = WorkloadType::Classification;
+    job.output = Some(sqt_types::JobOutput {
+        output_type: sqt_types::OutputType::ClassificationLabels,
+        result_consistent: true,
+        // A bare class index is not a classification_labels entry.
+        outputs: Some(vec![serde_json::json!(0)]),
+        outputs_checksum: None,
+    });
+    let spec = r"
+requirement_uid: REQ-ACC-BAD-SHAPE
+use_case: classification
+reference_outputs:
+  - {label: cat, confidence: 1.0}
+constraints:
+  - metric: return_code
+    operator: eq
+    value: 0
+  - metric: ml.accuracy
+    operator: gte
+    value: 0.9
+";
+    let report = run_single_job_and_read_report(spec, job).await;
+    assert_eq!(report["results"][0]["outcome_kind"], "FAIL", "{report}");
+    let outcome = metric_outcome(&report, "ml.accuracy");
+    assert_eq!(outcome["passed"], false);
+    let message = outcome["message"].as_str().unwrap();
+    assert!(message.contains("ml.accuracy"), "{message}");
+    assert!(message.contains("output[0]"), "{message}");
+    assert!(message.contains("label"), "{message}");
+    assert!(message.ends_with("FAIL"), "{message}");
+}

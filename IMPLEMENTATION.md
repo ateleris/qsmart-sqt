@@ -90,7 +90,9 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   #103), `exercises: [...]` (API-profile element ids, validated against the
   configured `api_profile`; an unknown id or `exercises` without a profile is
   refused with the spec file, UID and id, SRS-FUNC-021), `constraints`, and
-  `precision_reference`/`precision_tolerance` + `reference_outputs`. Load-time
+  `precision_reference`/`precision_tolerance` + `reference_outputs` (one entry
+  per input item in the per-entry shape of the workload's output type,
+  `confidence` optional in references; validated at load time, #151). Load-time
   validation refuses non-finite thresholds (including unit-conversion overflow),
   fractional thresholds on integer-count metrics, booleans for numeric metrics,
   a numeric threshold or an ordering operator on the boolean metric
@@ -103,9 +105,12 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   trimmed), and infeasible percentile/mode combinations (p50/p95/p99 need 2/20/
   100 latency-mode repetitions; `throughput_fps` needs throughput mode).
   An accuracy constraint (`ml.accuracy`, `ml.f1_score`, `ml.precision`,
-  `ml.recall`) without `reference_outputs` is not refused: the loader warns and
-  the run records the constraint as failing with an explanatory message
-  (SRS-FUNC-017).
+  `ml.recall`, `ml.mse`, `ml.mae`, `ml.r2`, `ml.mape`, `ml.map`, `ml.iou`)
+  without `reference_outputs` is not refused: the loader warns and the run
+  records the constraint as failing with an explanatory message (SRS-FUNC-017).
+  A metric that does not apply to the declared `use_case` (or a
+  workload-specific `ml.*` metric in a fan-out spec without `use_case`) is
+  refused at load time (#151).
   Unit-suffixed
   constraint values (`100ms`, `2MB`, `512 KB`) are normalised at load time
   (partial SRS-FUNC-004 — see gaps). A spec without `use_case` is expanded into
@@ -268,17 +273,29 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   performs (configuration and specifications, version check, discovery,
   coverage check) and
   ends with `next: end of pre-flight — no job was submitted`.
-- **Accuracy/precision** (`accuracy/`): client-side accuracy metrics and
-  element-wise precision comparison against spec-declared references (SRS-FUNC-016,
-  SRS-FUNC-017), fed by the output the runner now returns. Classification
-  reports accuracy plus **macro-averaged** precision, recall and F1 from a
-  per-class confusion matrix over the union of true and predicted labels;
-  unparseable outputs, all-`null` probabilities and missing predictions count as
-  wrong and stay in the denominator, an unparseable reference makes the `ml.*`
-  metrics unavailable, and empty inputs yield no metric (never 1.0). Precision
-  compare recurses into nested arrays to any depth (shape mismatch is outside
-  tolerance). Regression metrics are computed in one pass without a copy and
-  become unavailable on an unparseable or missing value instead of skipping it.
+- **Accuracy/precision** (`accuracy/`): client-side `ml.*` metrics and
+  element-wise precision comparison against spec-declared references
+  (SRS-FUNC-016, SRS-FUNC-017), keyed on the contract's `output.type`
+  (`OutputType`, #151) and parsing every per-entry shape contract 3.0 documents:
+  `classification_labels` `{label, confidence}`, `bounding_boxes` arrays of
+  `{label, confidence, x, y, w, h}`, `segmentation_masks` base64 PNG,
+  `regression_values` numbers and `timeseries_predictions` arrays of numbers
+  (arrays of arrays). Classification reports accuracy plus **macro-averaged**
+  precision, recall and F1 from a per-class confusion matrix over the union of
+  true and predicted labels; a missing prediction counts as wrong and stays in
+  the denominator. Object detection reports `ml.map` (mAP at IoU 0.5 over the
+  reference labels, greedy best-IoU matching, all-point interpolated
+  precision-recall envelope) and `ml.iou` (mean best same-label IoU per
+  reference box). Regression reports MSE, MAE and R² (constant reference: 1.0
+  when perfect, else 0.0); time-series reports MSE, MAE and MAPE as a fraction
+  (unavailable when a reference value is 0); pixel segmentation reports
+  `ml.iou` as the mean mask IoU over non-background pixel labels (the ADD lists
+  no metric for pixel segmentation — decision #151, `png` decodes the masks).
+  An unparseable output or reference, an empty output, a length/shape mismatch
+  or an extra prediction fails the output type's `ml.*` constraints with a
+  message naming the entry and expected shape (SRS-REL-002), never a silent
+  pass. Precision compare recurses into nested arrays to any depth (shape
+  mismatch is outside tolerance).
 - **Baseline** (`baseline/`): parses the requirement documents the Runner
   declares (`GET /api/v1/docs`), drops requirements with `STATUS: Deleted`
   (withdrawn ones need no specification and are not in the matrix), classifies
@@ -698,9 +715,12 @@ cite SRS-RES-003.
 - Runner responses are validated against the contract's closed objects, required
   fields, enumerations, numeric bounds and timestamp formats (SRS-IF-007);
   string patterns beyond `format` are not checked.
-- Client-side `ml.*` metrics cover classification and regression only;
-  `object_detection` (mAP, IoU) and `pixel_segmentation` metrics are still
-  placeholders and leave their constraints unavailable.
+- Client-side `ml.*` metrics cover all five contract output types
+  (classification / image classification, object detection, pixel segmentation,
+  regression, time-series forecasting), #151. The approved ADD lists no metric
+  for `pixel_segmentation`; `ml.iou` is defined there as the mean mask IoU
+  (decision recorded on #151). Object detection `ml.map` is fixed at IoU 0.5
+  with all-point interpolation; there is no separate IoU@75 metric.
 
 **Contract / behaviour:**
 - Implicit exit-code gate (#144, end-to-end review 2026-12-17): fixed — a

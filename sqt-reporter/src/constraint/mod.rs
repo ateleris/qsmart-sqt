@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use sqt_types::WorkloadType;
+
 pub use evaluator::ConstraintOutcome;
 pub(crate) mod evaluator;
 
@@ -239,6 +241,42 @@ pub const METRICS: &[MetricInfo] = &[
         description: "Macro-averaged precision as a fraction 0 to 1, computed client-side from the job output; needs reference_outputs.",
     },
     MetricInfo {
+        name: "ml.mse",
+        kind: MetricKind::Real,
+        unit: "",
+        description: "Mean squared error, computed client-side from the job output; needs reference_outputs (regression and time_series_forecasting).",
+    },
+    MetricInfo {
+        name: "ml.mae",
+        kind: MetricKind::Real,
+        unit: "",
+        description: "Mean absolute error, computed client-side from the job output; needs reference_outputs (regression and time_series_forecasting).",
+    },
+    MetricInfo {
+        name: "ml.r2",
+        kind: MetricKind::Real,
+        unit: "",
+        description: "Coefficient of determination R², computed client-side from the job output; needs reference_outputs (regression).",
+    },
+    MetricInfo {
+        name: "ml.mape",
+        kind: MetricKind::Real,
+        unit: "",
+        description: "Mean absolute percentage error as a fraction (0.05 = 5 %), computed client-side from the job output; needs reference_outputs (time_series_forecasting).",
+    },
+    MetricInfo {
+        name: "ml.map",
+        kind: MetricKind::Real,
+        unit: "",
+        description: "Mean average precision at IoU 0.5 with all-point precision-recall interpolation, computed client-side from the job output; needs reference_outputs (object_detection).",
+    },
+    MetricInfo {
+        name: "ml.iou",
+        kind: MetricKind::Real,
+        unit: "",
+        description: "Mean intersection-over-union, computed client-side from the job output; needs reference_outputs (object_detection boxes: mean best-IoU per reference box; pixel_segmentation masks: mean per-mask class IoU).",
+    },
+    MetricInfo {
         name: "ml.output_within_tolerance",
         kind: MetricKind::Real,
         unit: "",
@@ -456,6 +494,48 @@ pub enum Constraint {
         /// Threshold as a fraction (0 to 1).
         value: f64,
     },
+    /// Mean squared error, computed client-side from the job output (SRS-FUNC-017). Wire name: `ml.mse`.
+    MlMse {
+        /// Comparison operator.
+        op: Op,
+        /// Threshold in squared units of the prediction.
+        value: f64,
+    },
+    /// Mean absolute error, computed client-side from the job output (SRS-FUNC-017). Wire name: `ml.mae`.
+    MlMae {
+        /// Comparison operator.
+        op: Op,
+        /// Threshold in the prediction's units.
+        value: f64,
+    },
+    /// Coefficient of determination R², computed client-side from the job output (SRS-FUNC-017). Wire name: `ml.r2`.
+    MlR2 {
+        /// Comparison operator.
+        op: Op,
+        /// Threshold as a fraction (1 is a perfect fit).
+        value: f64,
+    },
+    /// Mean absolute percentage error as a fraction (0.05 = 5 %) (SRS-FUNC-017). Wire name: `ml.mape`.
+    MlMape {
+        /// Comparison operator.
+        op: Op,
+        /// Threshold as a fraction (0.05 = 5 %).
+        value: f64,
+    },
+    /// Mean average precision at `IoU` 0.5, computed client-side from the job output (SRS-FUNC-017). Wire name: `ml.map`.
+    MlMap {
+        /// Comparison operator.
+        op: Op,
+        /// Threshold as a fraction (0 to 1).
+        value: f64,
+    },
+    /// Mean intersection-over-union, computed client-side from the job output (SRS-FUNC-017). Wire name: `ml.iou`.
+    MlIou {
+        /// Comparison operator.
+        op: Op,
+        /// Threshold as a fraction (0 to 1).
+        value: f64,
+    },
     /// Numerical precision comparison within tolerance (SRS-FUNC-016).
     MlOutputWithinTolerance {
         /// Comparison operator.
@@ -581,6 +661,30 @@ impl Constraint {
     pub fn ml_precision(op: Op, value: f64) -> Self {
         Self::MlPrecision { op, value }
     }
+    /// A [`Constraint::MlMse`].
+    pub fn ml_mse(op: Op, value: f64) -> Self {
+        Self::MlMse { op, value }
+    }
+    /// A [`Constraint::MlMae`].
+    pub fn ml_mae(op: Op, value: f64) -> Self {
+        Self::MlMae { op, value }
+    }
+    /// A [`Constraint::MlR2`].
+    pub fn ml_r2(op: Op, value: f64) -> Self {
+        Self::MlR2 { op, value }
+    }
+    /// A [`Constraint::MlMape`].
+    pub fn ml_mape(op: Op, value: f64) -> Self {
+        Self::MlMape { op, value }
+    }
+    /// A [`Constraint::MlMap`].
+    pub fn ml_map(op: Op, value: f64) -> Self {
+        Self::MlMap { op, value }
+    }
+    /// A [`Constraint::MlIou`].
+    pub fn ml_iou(op: Op, value: f64) -> Self {
+        Self::MlIou { op, value }
+    }
     /// A [`Constraint::MlOutputWithinTolerance`].
     pub fn ml_output_within_tolerance(op: Op, value: f64) -> Self {
         Self::MlOutputWithinTolerance { op, value }
@@ -632,6 +736,12 @@ impl Constraint {
             "ml.f1_score" => Self::MlF1Score { op, value },
             "ml.recall" => Self::MlRecall { op, value },
             "ml.precision" => Self::MlPrecision { op, value },
+            "ml.mse" => Self::MlMse { op, value },
+            "ml.mae" => Self::MlMae { op, value },
+            "ml.r2" => Self::MlR2 { op, value },
+            "ml.mape" => Self::MlMape { op, value },
+            "ml.map" => Self::MlMap { op, value },
+            "ml.iou" => Self::MlIou { op, value },
             "ml.output_within_tolerance" => Self::MlOutputWithinTolerance { op, value },
             "output.result_consistent" if matches!(op, Op::Eq | Op::Ne) => {
                 Self::OutputResultConsistent { op, value: value > 0.0 }
@@ -672,6 +782,12 @@ impl Constraint {
             Self::MlF1Score { .. } => "ml.f1_score",
             Self::MlRecall { .. } => "ml.recall",
             Self::MlPrecision { .. } => "ml.precision",
+            Self::MlMse { .. } => "ml.mse",
+            Self::MlMae { .. } => "ml.mae",
+            Self::MlR2 { .. } => "ml.r2",
+            Self::MlMape { .. } => "ml.mape",
+            Self::MlMap { .. } => "ml.map",
+            Self::MlIou { .. } => "ml.iou",
             Self::MlOutputWithinTolerance { .. } => "ml.output_within_tolerance",
             Self::OutputResultConsistent { .. } => "output.result_consistent",
         }
@@ -679,8 +795,9 @@ impl Constraint {
 
     /// `true` for the client-side accuracy metrics that are computed from
     /// `reference_outputs` (SRS-FUNC-017): `ml.accuracy`, `ml.f1_score`,
-    /// `ml.recall` and `ml.precision`. Without reference outputs they can
-    /// never be evaluated.
+    /// `ml.recall`, `ml.precision`, `ml.mse`, `ml.mae`, `ml.r2`, `ml.mape`,
+    /// `ml.map` and `ml.iou`. Without reference outputs they can never be
+    /// evaluated.
     pub fn needs_reference_outputs(&self) -> bool {
         matches!(
             self,
@@ -688,7 +805,45 @@ impl Constraint {
                 | Self::MlF1Score { .. }
                 | Self::MlRecall { .. }
                 | Self::MlPrecision { .. }
+                | Self::MlMse { .. }
+                | Self::MlMae { .. }
+                | Self::MlR2 { .. }
+                | Self::MlMape { .. }
+                | Self::MlMap { .. }
+                | Self::MlIou { .. }
         )
+    }
+
+    /// The workload types this constraint applies to, or `None` when it
+    /// applies to every workload type. A workload-specific metric on another
+    /// workload type is refused when the specification is loaded (#151).
+    pub fn applicable_workloads(&self) -> Option<&'static [WorkloadType]> {
+        const CLASSIFICATION: &[WorkloadType] =
+            &[WorkloadType::Classification, WorkloadType::ImageClassification];
+        const REGRESSION_AND_TIMESERIES: &[WorkloadType] =
+            &[WorkloadType::Regression, WorkloadType::TimeSeriesForecasting];
+        const OBJECT_DETECTION: &[WorkloadType] = &[WorkloadType::ObjectDetection];
+        const DETECTION_AND_SEGMENTATION: &[WorkloadType] =
+            &[WorkloadType::ObjectDetection, WorkloadType::PixelSegmentation];
+        const REGRESSION: &[WorkloadType] = &[WorkloadType::Regression];
+        const TIMESERIES: &[WorkloadType] = &[WorkloadType::TimeSeriesForecasting];
+        match self {
+            Self::MlAccuracy { .. }
+            | Self::MlF1Score { .. }
+            | Self::MlRecall { .. }
+            | Self::MlPrecision { .. } => Some(CLASSIFICATION),
+            Self::MlMse { .. } | Self::MlMae { .. } => Some(REGRESSION_AND_TIMESERIES),
+            Self::MlR2 { .. } => Some(REGRESSION),
+            Self::MlMape { .. } => Some(TIMESERIES),
+            Self::MlMap { .. } => Some(OBJECT_DETECTION),
+            Self::MlIou { .. } => Some(DETECTION_AND_SEGMENTATION),
+            _ => None,
+        }
+    }
+
+    /// Whether this constraint applies to `workload`.
+    pub fn applies_to_workload(&self, workload: &WorkloadType) -> bool {
+        self.applicable_workloads().is_none_or(|workloads| workloads.contains(workload))
     }
 
     /// `true` for `ml.output_within_tolerance`, which needs both
@@ -717,6 +872,12 @@ impl Constraint {
                 | Self::MlF1Score { .. }
                 | Self::MlRecall { .. }
                 | Self::MlPrecision { .. }
+                | Self::MlMse { .. }
+                | Self::MlMae { .. }
+                | Self::MlR2 { .. }
+                | Self::MlMape { .. }
+                | Self::MlMap { .. }
+                | Self::MlIou { .. }
                 | Self::MlOutputWithinTolerance { .. }
         )
     }
@@ -771,6 +932,12 @@ impl Constraint {
             | Self::MlF1Score { op, .. }
             | Self::MlRecall { op, .. }
             | Self::MlPrecision { op, .. }
+            | Self::MlMse { op, .. }
+            | Self::MlMae { op, .. }
+            | Self::MlR2 { op, .. }
+            | Self::MlMape { op, .. }
+            | Self::MlMap { op, .. }
+            | Self::MlIou { op, .. }
             | Self::MlOutputWithinTolerance { op, .. }
             | Self::OutputResultConsistent { op, .. } => *op,
         }
@@ -809,6 +976,12 @@ impl Constraint {
             | Self::MlF1Score { value, .. }
             | Self::MlRecall { value, .. }
             | Self::MlPrecision { value, .. }
+            | Self::MlMse { value, .. }
+            | Self::MlMae { value, .. }
+            | Self::MlR2 { value, .. }
+            | Self::MlMape { value, .. }
+            | Self::MlMap { value, .. }
+            | Self::MlIou { value, .. }
             | Self::MlOutputWithinTolerance { value, .. } => *value,
             Self::OutputResultConsistent { value, .. } => {
                 if *value {
@@ -918,6 +1091,12 @@ mod tests {
         assert_eq!(Constraint::ml_f1_score(Op::Gte, 0.9).unit(), "");
         assert_eq!(Constraint::ml_recall(Op::Gte, 0.9).unit(), "");
         assert_eq!(Constraint::ml_precision(Op::Gte, 0.9).unit(), "");
+        assert_eq!(Constraint::ml_mse(Op::Lte, 1.0).unit(), "");
+        assert_eq!(Constraint::ml_mae(Op::Lte, 1.0).unit(), "");
+        assert_eq!(Constraint::ml_r2(Op::Gte, 0.9).unit(), "");
+        assert_eq!(Constraint::ml_mape(Op::Lte, 0.05).unit(), "");
+        assert_eq!(Constraint::ml_map(Op::Gte, 0.9).unit(), "");
+        assert_eq!(Constraint::ml_iou(Op::Gte, 0.9).unit(), "");
     }
 
     /// Verifies: SRS-FUNC-017
@@ -925,10 +1104,66 @@ mod tests {
     fn ml_constraints_are_not_server_side() {
         // T-054: ml.* metrics are computed client-side — the orchestrator must not
         // look them up in JobMetrics or it will always get "metric unavailable".
-        assert!(!Constraint::ml_accuracy(Op::Gte, 0.9).is_server_side());
-        assert!(!Constraint::ml_f1_score(Op::Gte, 0.9).is_server_side());
-        assert!(!Constraint::ml_recall(Op::Gte, 0.9).is_server_side());
-        assert!(!Constraint::ml_precision(Op::Gte, 0.9).is_server_side());
+        for c in [
+            Constraint::ml_accuracy(Op::Gte, 0.9),
+            Constraint::ml_f1_score(Op::Gte, 0.9),
+            Constraint::ml_recall(Op::Gte, 0.9),
+            Constraint::ml_precision(Op::Gte, 0.9),
+            Constraint::ml_mse(Op::Lte, 1.0),
+            Constraint::ml_mae(Op::Lte, 1.0),
+            Constraint::ml_r2(Op::Gte, 0.9),
+            Constraint::ml_mape(Op::Lte, 0.05),
+            Constraint::ml_map(Op::Gte, 0.9),
+            Constraint::ml_iou(Op::Gte, 0.9),
+        ] {
+            assert!(!c.is_server_side(), "{} must be client-side", c.metric_name());
+        }
+    }
+
+    /// Verifies: SRS-FUNC-017
+    #[test]
+    fn ml_metrics_declare_the_workload_types_they_apply_to() {
+        let classification = [WorkloadType::Classification, WorkloadType::ImageClassification];
+        for c in [
+            Constraint::ml_accuracy(Op::Gte, 0.9),
+            Constraint::ml_f1_score(Op::Gte, 0.9),
+            Constraint::ml_recall(Op::Gte, 0.9),
+            Constraint::ml_precision(Op::Gte, 0.9),
+        ] {
+            assert_eq!(c.applicable_workloads(), Some(classification.as_slice()));
+        }
+        for c in [Constraint::ml_mse(Op::Lte, 1.0), Constraint::ml_mae(Op::Lte, 1.0)] {
+            assert!(c.applies_to_workload(&WorkloadType::Regression));
+            assert!(c.applies_to_workload(&WorkloadType::TimeSeriesForecasting));
+            assert!(!c.applies_to_workload(&WorkloadType::Classification));
+        }
+        assert!(Constraint::ml_r2(Op::Gte, 0.9).applies_to_workload(&WorkloadType::Regression));
+        assert!(
+            !Constraint::ml_r2(Op::Gte, 0.9)
+                .applies_to_workload(&WorkloadType::TimeSeriesForecasting)
+        );
+        assert!(
+            Constraint::ml_mape(Op::Lte, 0.05)
+                .applies_to_workload(&WorkloadType::TimeSeriesForecasting)
+        );
+        assert!(!Constraint::ml_mape(Op::Lte, 0.05).applies_to_workload(&WorkloadType::Regression));
+        assert!(
+            Constraint::ml_map(Op::Gte, 0.5).applies_to_workload(&WorkloadType::ObjectDetection)
+        );
+        assert!(
+            !Constraint::ml_map(Op::Gte, 0.5).applies_to_workload(&WorkloadType::PixelSegmentation)
+        );
+        assert!(
+            Constraint::ml_iou(Op::Gte, 0.5).applies_to_workload(&WorkloadType::ObjectDetection)
+        );
+        assert!(
+            Constraint::ml_iou(Op::Gte, 0.5).applies_to_workload(&WorkloadType::PixelSegmentation)
+        );
+        assert!(
+            !Constraint::ml_iou(Op::Gte, 0.5).applies_to_workload(&WorkloadType::Classification)
+        );
+        assert_eq!(Constraint::return_code(Op::Eq, 0).applicable_workloads(), None);
+        assert!(Constraint::return_code(Op::Eq, 0).applies_to_workload(&WorkloadType::Regression));
     }
 
     /// Verifies: SRS-FUNC-005
@@ -989,6 +1224,12 @@ mod tests {
             ("ml.f1_score", 0.9),
             ("ml.recall", 0.88),
             ("ml.precision", 0.92),
+            ("ml.mse", 1.0),
+            ("ml.mae", 0.5),
+            ("ml.r2", 0.99),
+            ("ml.mape", 0.05),
+            ("ml.map", 0.8),
+            ("ml.iou", 0.75),
         ];
         for &(name, value) in cases {
             let c = Constraint::from_name(name, Op::Lte, value)
@@ -1072,6 +1313,12 @@ mod tests {
             Constraint::ml_f1_score(Op::Gte, 0.9),
             Constraint::ml_recall(Op::Gte, 0.9),
             Constraint::ml_precision(Op::Gte, 0.9),
+            Constraint::ml_mse(Op::Lte, 1.0),
+            Constraint::ml_mae(Op::Lte, 1.0),
+            Constraint::ml_r2(Op::Gte, 0.9),
+            Constraint::ml_mape(Op::Lte, 0.05),
+            Constraint::ml_map(Op::Gte, 0.8),
+            Constraint::ml_iou(Op::Gte, 0.75),
             Constraint::ml_output_within_tolerance(Op::Eq, 1.0),
             Constraint::output_result_consistent(Op::Eq, true),
         ] {
@@ -1090,6 +1337,12 @@ mod tests {
         assert!(Constraint::ml_f1_score(Op::Gte, 0.9).needs_reference_outputs());
         assert!(Constraint::ml_recall(Op::Gte, 0.9).needs_reference_outputs());
         assert!(Constraint::ml_precision(Op::Gte, 0.9).needs_reference_outputs());
+        assert!(Constraint::ml_mse(Op::Lte, 1.0).needs_reference_outputs());
+        assert!(Constraint::ml_mae(Op::Lte, 1.0).needs_reference_outputs());
+        assert!(Constraint::ml_r2(Op::Gte, 0.9).needs_reference_outputs());
+        assert!(Constraint::ml_mape(Op::Lte, 0.05).needs_reference_outputs());
+        assert!(Constraint::ml_map(Op::Gte, 0.8).needs_reference_outputs());
+        assert!(Constraint::ml_iou(Op::Gte, 0.75).needs_reference_outputs());
         assert!(!Constraint::ml_output_within_tolerance(Op::Eq, 1.0).needs_reference_outputs());
         assert!(Constraint::ml_output_within_tolerance(Op::Eq, 1.0).needs_precision_reference());
         assert!(!Constraint::ml_accuracy(Op::Gte, 0.9).needs_precision_reference());

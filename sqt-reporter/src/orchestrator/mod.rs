@@ -15,7 +15,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    accuracy::{AccuracyMetrics, compute as accuracy_compute},
+    accuracy::{AccuracyMetrics, MetricComputation, compute as accuracy_compute},
     api::{ApiClient, client::strip_url_credentials},
     baseline,
     config::SqtConfig,
@@ -1832,19 +1832,16 @@ async fn session(
                 None => "null".to_string(),
             };
 
-            // Compute client-side ml.* accuracy metrics (T-054).
-            let computed_accuracy: AccuracyMetrics = if let Some(ref out) = response.output {
-                if let Some(ref outputs) = out.outputs {
-                    if let Some(ref refs) = spec.reference_outputs {
-                        accuracy_compute::compute(outputs, refs, &spec.workload_type)
-                    } else {
-                        AccuracyMetrics::new()
+            // Compute client-side ml.* accuracy metrics, keyed on the
+            // contract's output.type (#151).
+            let computed_accuracy: MetricComputation = match response.output.as_ref() {
+                Some(out) => match (out.outputs.as_ref(), spec.reference_outputs.as_ref()) {
+                    (Some(outputs), Some(refs)) => {
+                        accuracy_compute::compute(outputs, refs, out.output_type)
                     }
-                } else {
-                    AccuracyMetrics::new()
-                }
-            } else {
-                AccuracyMetrics::new()
+                    _ => MetricComputation::default(),
+                },
+                None => MetricComputation::default(),
             };
 
             // Precision comparison (SRS-FUNC-016).
@@ -1885,28 +1882,29 @@ async fn session(
                     );
                     if !constraint.is_server_side() {
                         // Look up from client-side accuracy metrics (T-054).
-                        let maybe_computed =
-                            computed_accuracy.get(name).or_else(|| precision_results.get(name));
-                        return match maybe_computed {
-                            Some(&val) => {
-                                let mut outcome = evaluate(val, constraint);
-                                if let Some((id, _)) = job_ids.get(&key) {
-                                    outcome.evidence.insert("job_id".into(), id.clone());
-                                }
-                                outcome.evidence.insert(
-                                    "result_consistent".into(),
-                                    result_consistent_str.clone(),
-                                );
-                                outcome
+                        let maybe_computed = computed_accuracy
+                            .metrics
+                            .get(name)
+                            .or_else(|| precision_results.get(name));
+                        return if let Some(&val) = maybe_computed {
+                            let mut outcome = evaluate(val, constraint);
+                            if let Some((id, _)) = job_ids.get(&key) {
+                                outcome.evidence.insert("job_id".into(), id.clone());
                             }
-                            None => failing_outcome(
-                                name,
-                                &unavailable(client_side_metric_unavailable_reason(
+                            outcome
+                                .evidence
+                                .insert("result_consistent".into(), result_consistent_str.clone());
+                            outcome
+                        } else {
+                            let reason = match computed_accuracy.errors.get(name) {
+                                Some(reason) if timed_out.is_none() => reason.clone(),
+                                _ => unavailable(client_side_metric_unavailable_reason(
                                     response.output.is_some(),
                                     spec.reference_outputs.is_some(),
                                     spec.precision_reference.is_some(),
                                 )),
-                            ),
+                            };
+                            failing_outcome(name, &reason)
                         };
                     }
                     // `output.result_consistent` is the Runner's own
