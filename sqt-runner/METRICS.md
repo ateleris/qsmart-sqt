@@ -5,7 +5,8 @@ reference Runner (`sqt-runner`, Docker backend) measures it: the tool, the
 instrumentation, the point of measurement, and when the field is `null`
 (draft SRS-FUNC-025, #74). The contract fixes each metric's name and unit;
 this page fixes the method. Other Runners, e.g. on target hardware, document
-their own.
+their own. To add a metric collector to the reference Runner, see
+[`EXTENDING.md`](EXTENDING.md).
 
 ## General rules
 
