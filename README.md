@@ -60,7 +60,7 @@ Run a qualification (the runner needs Docker):
 # 1. Start the reference runner against a config describing the binary + images
 cargo run -p sqt-runner -- -c examples/sqt-runner.example.yaml
 
-# 2. (optional) Validate config, connectivity, auth, and specs without running jobs
+# 2. (optional) Validate config, connectivity, auth, specs and requirement coverage without running jobs
 cargo run -p sqt-reporter -- preflight -c examples/sqt-reporter.example.yaml
 
 # 3. Run the session; writes report.json, report.pdf, traceability.*, qdp.zip and

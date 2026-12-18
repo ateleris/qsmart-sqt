@@ -40,6 +40,67 @@ impl fmt::Display for Op {
     }
 }
 
+/// How the value of a metric is typed, and therefore what thresholds its
+/// constraints accept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricKind {
+    /// An integer count or exit code: a threshold must be a whole number, never
+    /// a fraction that would be silently truncated.
+    Integer,
+    /// A continuous value (time, size, percentage, score).
+    Real,
+    /// A true/false value (`true` or `false`, never a number). No metric is
+    /// boolean today; `output.result_consistent` arrives in #153.
+    Boolean,
+}
+
+impl fmt::Display for MetricKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Integer => write!(f, "an integer count"),
+            Self::Real => write!(f, "a real number"),
+            Self::Boolean => write!(f, "a boolean"),
+        }
+    }
+}
+
+/// The kind of the metric with wire name `name`, or `None` for an unknown
+/// metric. This is the single place that decides whether a metric takes an
+/// integer, real or boolean threshold: a boolean metric such as
+/// `output.result_consistent` (#153) is added here and in
+/// [`Constraint::from_name`].
+pub fn metric_kind(name: &str) -> Option<MetricKind> {
+    Some(match name {
+        "return_code"
+        | "memory.heap_allocations"
+        | "memory.asan_errors"
+        | "static.warnings"
+        | "static.critical_issues"
+        | "static.major_issues" => MetricKind::Integer,
+        "time.avg_ms"
+        | "time.latency_p50_ms"
+        | "time.latency_p95_ms"
+        | "time.latency_p99_ms"
+        | "time.throughput_fps"
+        | "memory.peak_rss_kb"
+        | "memory.avg_rss_kb"
+        | "memory.leaks_bytes"
+        | "memory.stack_kb"
+        | "cpu.avg_normalized_pct"
+        | "coverage.line_pct"
+        | "coverage.branch_pct"
+        | "coverage.function_pct"
+        | "binary.size_kb"
+        | "harness.docker_overhead_ms"
+        | "ml.accuracy"
+        | "ml.f1_score"
+        | "ml.recall"
+        | "ml.precision"
+        | "ml.output_within_tolerance" => MetricKind::Real,
+        _ => return None,
+    })
+}
+
 /// A type-safe constraint on a specific metric.
 ///
 /// Each variant encodes the metric identity together with the comparison
@@ -430,6 +491,26 @@ impl Constraint {
         }
     }
 
+    /// `true` for the client-side accuracy metrics that are computed from
+    /// `reference_outputs` (SRS-FUNC-017): `ml.accuracy`, `ml.f1_score`,
+    /// `ml.recall` and `ml.precision`. Without reference outputs they can
+    /// never be evaluated.
+    pub fn needs_reference_outputs(&self) -> bool {
+        matches!(
+            self,
+            Self::MlAccuracy { .. }
+                | Self::MlF1Score { .. }
+                | Self::MlRecall { .. }
+                | Self::MlPrecision { .. }
+        )
+    }
+
+    /// `true` for `ml.output_within_tolerance`, which needs both
+    /// `precision_reference` and `precision_tolerance` (SRS-FUNC-016).
+    pub fn needs_precision_reference(&self) -> bool {
+        matches!(self, Self::MlOutputWithinTolerance { .. })
+    }
+
     /// Returns `false` for metrics computed client-side (T-054).
     ///
     /// Client-side metrics (`ml.*`) are derived from `output.all_outputs` after the
@@ -715,10 +796,65 @@ mod tests {
         }
     }
 
-    /// Verifies: SRS-FUNC-005
+    /// Verifies: SRS-FUNC-005, SRS-FUNC-004
     #[test]
     fn from_name_unknown_returns_none() {
         assert!(Constraint::from_name("no.such.metric", Op::Eq, 0.0).is_none());
+        assert!(metric_kind("no.such.metric").is_none());
+    }
+
+    /// Verifies: SRS-FUNC-004
+    #[test]
+    fn every_known_metric_has_a_kind() {
+        assert_eq!(metric_kind("return_code"), Some(MetricKind::Integer));
+        assert_eq!(metric_kind("memory.asan_errors"), Some(MetricKind::Integer));
+        assert_eq!(metric_kind("time.avg_ms"), Some(MetricKind::Real));
+        assert_eq!(metric_kind("ml.accuracy"), Some(MetricKind::Real));
+        for constraint in [
+            Constraint::return_code(Op::Eq, 0),
+            Constraint::execution_time(Op::Lte, 1.0),
+            Constraint::time_latency_p50_ms(Op::Lte, 1.0),
+            Constraint::time_latency_p95_ms(Op::Lte, 1.0),
+            Constraint::time_latency_p99_ms(Op::Lte, 1.0),
+            Constraint::time_throughput_fps(Op::Gte, 1.0),
+            Constraint::memory_peak_rss(Op::Lte, 1.0),
+            Constraint::memory_avg_rss(Op::Lte, 1.0),
+            Constraint::memory_leaks(Op::Lte, 1.0),
+            Constraint::memory_stack_kb(Op::Lte, 1.0),
+            Constraint::memory_heap_allocations(Op::Lte, 1),
+            Constraint::cpu_avg_normalized_pct(Op::Lte, 1.0),
+            Constraint::coverage_line_pct(Op::Gte, 1.0),
+            Constraint::coverage_branch_pct(Op::Gte, 1.0),
+            Constraint::coverage_function_pct(Op::Gte, 1.0),
+            Constraint::static_warnings(Op::Lte, 1),
+            Constraint::static_critical_issues(Op::Eq, 0),
+            Constraint::static_major_issues(Op::Lte, 1),
+            Constraint::binary_size_kb(Op::Lte, 1.0),
+            Constraint::harness_docker_overhead_ms(Op::Lte, 1.0),
+            Constraint::ml_accuracy(Op::Gte, 0.9),
+            Constraint::ml_f1_score(Op::Gte, 0.9),
+            Constraint::ml_recall(Op::Gte, 0.9),
+            Constraint::ml_precision(Op::Gte, 0.9),
+            Constraint::ml_output_within_tolerance(Op::Eq, 1.0),
+        ] {
+            assert!(
+                metric_kind(constraint.metric_name()).is_some(),
+                "{} has no MetricKind",
+                constraint.metric_name()
+            );
+        }
+    }
+
+    /// Verifies: SRS-FUNC-016, SRS-FUNC-017
+    #[test]
+    fn ml_reference_requirements_are_identified() {
+        assert!(Constraint::ml_accuracy(Op::Gte, 0.9).needs_reference_outputs());
+        assert!(Constraint::ml_f1_score(Op::Gte, 0.9).needs_reference_outputs());
+        assert!(Constraint::ml_recall(Op::Gte, 0.9).needs_reference_outputs());
+        assert!(Constraint::ml_precision(Op::Gte, 0.9).needs_reference_outputs());
+        assert!(!Constraint::ml_output_within_tolerance(Op::Eq, 1.0).needs_reference_outputs());
+        assert!(Constraint::ml_output_within_tolerance(Op::Eq, 1.0).needs_precision_reference());
+        assert!(!Constraint::ml_accuracy(Op::Gte, 0.9).needs_precision_reference());
     }
 
     // --- Cross-module contract (AD-013) --------------------------------------

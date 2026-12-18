@@ -42,8 +42,11 @@ async fn main() -> Result<()> {
             let cfg = config::load_config(&config)?;
             cfg.print_summary();
 
-            let specs =
-                specs::loader::load_specs(&cfg.test_specs.files, cfg.runner.job_timeout_secs)?;
+            let specs = specs::loader::load_specs(
+                &cfg.test_specs.files,
+                cfg.runner.job_timeout_secs,
+                cfg.runner.job_safety_timeout_secs,
+            )?;
             if specs.is_empty() {
                 tracing::warn!("No specs defined - nothing to run");
                 return Ok(());

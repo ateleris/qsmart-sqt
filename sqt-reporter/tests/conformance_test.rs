@@ -233,7 +233,12 @@ fn config_with_jobs(
 }
 
 fn load(cfg: &config::SqtConfig) -> Vec<specs::TestSpec> {
-    specs::loader::load_specs(&cfg.test_specs.files, cfg.runner.job_timeout_secs).unwrap()
+    specs::loader::load_specs(
+        &cfg.test_specs.files,
+        cfg.runner.job_timeout_secs,
+        cfg.runner.job_safety_timeout_secs,
+    )
+    .unwrap()
 }
 
 /// Verifies: SRS-OPS-007, SRS-IF-008

@@ -56,22 +56,39 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   `runner.ca_cert`: a PEM CA certificate trusted, in addition to the public
   roots, for an `https://` Runner whose certificate comes from a private CA;
   parsed as an X.509 certificate at load, and refused with an `http://` URL.
-  Unknown keys ignored.
+  Unknown keys are refused at every level (`deny_unknown_fields`), naming the
+  key instead of silently ignoring it.
 - **Spec loading** (`specs/loader.rs`): refuses unknown keys, so a misspelt
   `use_case` is an error rather than a fan-out; reads only the files in
-  `test_specs.files` — no directory scan (SRS-MAINT-002). Parses `use_case`,
-  `input`, optional `repetitions`/`warmup_repetitions`/`mode`/`timeout_secs`
-  (sent with the job, SRS-IF-002; specs that differ in them run as separate
-  jobs), `instrumentation: [...]` (one tooling job per requested instrumentation,
+  `test_specs.files` — no directory scan (SRS-MAINT-002). A file's metadata is
+  checked against the 64 MiB spec-file size budget before it is read whole; all
+  listed files are loaded and every file's every validation error is reported
+  at once. Parses `use_case`, `input`, optional
+  `repetitions`/`warmup_repetitions`/`mode`/`timeout_secs` (sent with the job,
+  SRS-IF-002; specs that differ in them run as separate jobs),
+  `instrumentation: [...]` (one tooling job per requested instrumentation,
   #103), `constraints`, and
-  `precision_reference`/`precision_tolerance` + `reference_outputs`. Unit-suffixed
+  `precision_reference`/`precision_tolerance` + `reference_outputs`. Load-time
+  validation refuses non-finite thresholds (including unit-conversion overflow),
+  fractional thresholds on integer-count metrics, booleans for any current
+  (numeric) metric, out-of-range `timeout_secs`/`repetitions`/
+  `warmup_repetitions` (contract bounds), a spec timeout whose 10 % margin (at
+  least 1 s) reaches `runner.job_safety_timeout_secs`, negative or non-finite
+  `precision_tolerance`, `precision_reference` without `precision_tolerance`
+  (and vice versa), an `ml.*` constraint without its reference data or
+  tolerance, empty reference lists, a blank `requirement_uid` (whitespace is
+  trimmed), and infeasible percentile/mode combinations (p50/p95/p99 need 2/20/
+  100 latency-mode repetitions; `throughput_fps` needs throughput mode).
+  Unit-suffixed
   constraint values (`100ms`, `2MB`, `512 KB`) are normalised at load time
   (partial SRS-FUNC-004 — see gaps). A spec without `use_case` is expanded into
   one spec per workload type of the ML Space Profile, so one job runs per type
   (SRS-FUNC-019).
 - **Constraint evaluation** (`constraint/`): typed `Constraint`/`Op`/`Value`;
-  closed metric vocabulary via `Constraint::from_name`. Missing metric → failing
-  outcome (SRS-REL-002); zero-constraint spec → FAIL (SRS-REL-001).
+  closed metric vocabulary via `Constraint::from_name`. `eq`/`ne` compare with a
+  relative tolerance of 1e-9 and an absolute floor of 1e-12 near zero; the other
+  operators compare exactly. Missing metric → failing outcome (SRS-REL-002);
+  zero-constraint spec → FAIL (SRS-REL-001).
 - **API client** (`api/client.rs`): `submit_job`, `get_job_status`,
   `wait_for_job`, `cancel_job`, `get_version`, `get_docs`; polling cadence from the
   `poll_interval_*` config (SRS-PERF-003); bounded transient-error retry
@@ -109,7 +126,11 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   a second signal stops waiting and cancels the jobs still in flight on the Runner,
   which are reported as CANCELLED, counted apart from infrastructure errors (#119);
   the partial run is persisted and the exit status is 2
-  (SRS-OPS-008). A run that stops before evaluation (incompatible contract
+  (SRS-OPS-008). Pre-flight also validates spec files, reports
+  unit-reconciliation warnings and runs the same requirement-coverage gate
+  against the discovered requirement set, so it fails exactly when a run would
+  be blocked before submitting a job (SRS-OPS-007). A run that stops before
+  evaluation (incompatible contract
   version, failed discovery) still writes its report and prints the summary
   with every specification BLOCKED (SRS-OPS-003); its provenance names the
   Runner when `/version` answered, and if a termination signal had arrived it
@@ -350,8 +371,8 @@ and the Runner-declared concurrency bound, SRS-FUNC-014/015 and the closed
 instrumentation set, LLR-DER-004 and instrumentation refusal).
 
 **SQT-SW-1 requirements without a test yet** (the fulfilment matrix lists them on
-in every CI run): FUNC-011, FUNC-012, FUNC-013, FUNC-014, FUNC-021, FUNC-022,
-FUNC-023, HF-002. Among them:
+in every CI run): FUNC-011, FUNC-012, FUNC-014, FUNC-021, FUNC-022, FUNC-023,
+HF-002. Among them:
 - API-profile qualification (SRS-FUNC-021 to SRS-FUNC-023): declared API profile,
   generic workload set, coverage report; target design in `ARCHITECTURE.md` §4.7.
 - Triggering verification activities through the Runner API (SRS-FUNC-014/015):

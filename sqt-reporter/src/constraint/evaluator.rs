@@ -47,10 +47,37 @@ impl ConstraintOutcome {
     }
 }
 
+/// Relative tolerance for `eq` and `ne`: two values whose magnitudes are
+/// `M` are equal when they differ by at most `1e-9 * M`.
+const EQ_RELATIVE_TOLERANCE: f64 = 1e-9;
+
+/// Absolute floor for `eq` and `ne` near zero, where the relative tolerance
+/// would shrink to nothing.
+const EQ_ABSOLUTE_TOLERANCE: f64 = 1e-12;
+
+/// Whether two measured/threshold values are equal for `eq`/`ne`.
+///
+/// `eq`/`ne` use a relative tolerance of `1e-9` of the larger magnitude with a
+/// small absolute floor (`1e-12`) for values near zero, instead of an exact
+/// comparison or an absolute `f64::EPSILON` check: those are meaningless for
+/// values like `1500 ms`, where the representable precision is far smaller
+/// than the number. NaN is never equal to anything.
+fn approximately_equal(a: f64, b: f64) -> bool {
+    if a.is_nan() || b.is_nan() {
+        return false;
+    }
+    let difference = (a - b).abs();
+    difference <= EQ_ABSOLUTE_TOLERANCE.max(EQ_RELATIVE_TOLERANCE * a.abs().max(b.abs()))
+}
+
 /// Evaluate a constraint against an actual metric value.
 ///
 /// The metric name and unit are derived from the constraint variant itself,
 /// so the caller only needs to supply the raw `f64` from the API response.
+///
+/// `eq`/`ne` compare with [`approximately_equal`] (a `1e-9` relative tolerance
+/// with a `1e-12` absolute floor); `lte`, `gte`, `lt` and `gt` compare
+/// exactly.
 pub fn evaluate(actual: f64, constraint: &Constraint) -> ConstraintOutcome {
     let expected = constraint.expected();
     let op = constraint.op();
@@ -61,8 +88,8 @@ pub fn evaluate(actual: f64, constraint: &Constraint) -> ConstraintOutcome {
         Op::Gte => actual >= expected,
         Op::Lt => actual < expected,
         Op::Gt => actual > expected,
-        Op::Eq => (actual - expected).abs() < f64::EPSILON,
-        Op::Ne => (actual - expected).abs() >= f64::EPSILON,
+        Op::Eq => approximately_equal(actual, expected),
+        Op::Ne => !actual.is_nan() && !approximately_equal(actual, expected),
     };
 
     let status = if passed { "PASS" } else { "FAIL" };
@@ -190,6 +217,32 @@ mod tests {
     fn ne_fail_when_equal() {
         let outcome = evaluate(0.0, &Constraint::return_code(Op::Ne, 0));
         assert!(!outcome.passed);
+    }
+
+    /// Verifies: SRS-FUNC-004
+    #[test]
+    fn eq_uses_a_relative_tolerance() {
+        // 1e-9 of 1500 ms is 1.5e-6 ms: a rounding difference passes, a real
+        // difference does not.
+        assert!(evaluate(1_500.000_000_5, &Constraint::execution_time(Op::Eq, 1500.0)).passed);
+        assert!(!evaluate(1500.01, &Constraint::execution_time(Op::Eq, 1500.0)).passed);
+        assert!(evaluate(1500.01, &Constraint::execution_time(Op::Ne, 1500.0)).passed);
+        assert!(!evaluate(1_500.000_000_5, &Constraint::execution_time(Op::Ne, 1500.0)).passed);
+    }
+
+    /// Verifies: SRS-FUNC-004
+    #[test]
+    fn eq_uses_an_absolute_floor_near_zero() {
+        assert!(evaluate(1e-13, &Constraint::ml_accuracy(Op::Eq, 0.0)).passed);
+        assert!(!evaluate(1e-9, &Constraint::ml_accuracy(Op::Eq, 0.0)).passed);
+        assert!(evaluate(1e-9, &Constraint::ml_accuracy(Op::Ne, 0.0)).passed);
+    }
+
+    /// Verifies: SRS-FUNC-004
+    #[test]
+    fn eq_and_ne_never_pass_on_nan() {
+        assert!(!evaluate(f64::NAN, &Constraint::execution_time(Op::Eq, 1.0)).passed);
+        assert!(!evaluate(f64::NAN, &Constraint::execution_time(Op::Ne, 1.0)).passed);
     }
 
     /// Verifies: SRS-FUNC-004

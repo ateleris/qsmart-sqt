@@ -131,8 +131,12 @@ async fn a_second_signal_cancels_the_running_job_and_reports_it_cancelled() {
     )
     .unwrap();
     let cfg = config::load_config(&cfg_path).unwrap();
-    let loaded =
-        specs::loader::load_specs(&cfg.test_specs.files, cfg.runner.job_timeout_secs).unwrap();
+    let loaded = specs::loader::load_specs(
+        &cfg.test_specs.files,
+        cfg.runner.job_timeout_secs,
+        cfg.runner.job_safety_timeout_secs,
+    )
+    .unwrap();
     let client = api::ApiClient::new(&cfg.runner.url, None, (&cfg.runner).into()).unwrap();
     let mut store =
         evidence::EvidenceStore::new(evidence::RunDir::create(dir.path()).unwrap()).unwrap();
@@ -373,8 +377,12 @@ async fn a_tooling_job_cancelled_on_a_second_signal_is_reported_cancelled() {
     )
     .unwrap();
     let cfg = config::load_config(&cfg_path).unwrap();
-    let loaded =
-        specs::loader::load_specs(&cfg.test_specs.files, cfg.runner.job_timeout_secs).unwrap();
+    let loaded = specs::loader::load_specs(
+        &cfg.test_specs.files,
+        cfg.runner.job_timeout_secs,
+        cfg.runner.job_safety_timeout_secs,
+    )
+    .unwrap();
     let client = api::ApiClient::new(&cfg.runner.url, None, (&cfg.runner).into()).unwrap();
     let mut store =
         evidence::EvidenceStore::new(evidence::RunDir::create(dir.path()).unwrap()).unwrap();
@@ -443,8 +451,12 @@ async fn a_tooling_job_skipped_by_a_shutdown_is_reported_as_interrupted() {
     )
     .unwrap();
     let cfg = config::load_config(&cfg_path).unwrap();
-    let loaded =
-        specs::loader::load_specs(&cfg.test_specs.files, cfg.runner.job_timeout_secs).unwrap();
+    let loaded = specs::loader::load_specs(
+        &cfg.test_specs.files,
+        cfg.runner.job_timeout_secs,
+        cfg.runner.job_safety_timeout_secs,
+    )
+    .unwrap();
     let client = api::ApiClient::new(&cfg.runner.url, None, (&cfg.runner).into()).unwrap();
     let mut store =
         evidence::EvidenceStore::new(evidence::RunDir::create(dir.path()).unwrap()).unwrap();
