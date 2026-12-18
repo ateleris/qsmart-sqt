@@ -203,8 +203,7 @@ async fn a_token_echoed_by_the_runner_is_in_no_output_file() {
             .await
             .unwrap();
     orchestrator::persist_runner_responses(&client, &mut store);
-    let (rep, written) =
-        outputs::write_run_outputs(&mut result, provenance, &mut store, None).unwrap();
+    let (rep, written) = outputs::write_run_outputs(&mut result, provenance, &mut store, None);
 
     let terminal = report::render_terminal(&rep, &written.run_dir);
     assert!(!terminal.contains(TOKEN), "token leaked into the terminal summary:\n{terminal}");

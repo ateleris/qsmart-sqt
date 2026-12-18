@@ -373,8 +373,7 @@ async fn a_run_that_stops_before_evaluation_still_reports_every_spec() {
         .expect_err("an incompatible contract version stops the run");
     let reason = format!("{err:#}");
     let (mut result, provenance) = orchestrator::blocked_run(&specs, &cfg, &reason, None, false);
-    let (rep, written) =
-        outputs::write_run_outputs(&mut result, provenance, &mut store, None).unwrap();
+    let (rep, written) = outputs::write_run_outputs(&mut result, provenance, &mut store, None);
     let text = report::render_terminal(&rep, &written.run_dir);
 
     assert_eq!(m.submitted.load(Ordering::SeqCst), 0);

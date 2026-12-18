@@ -179,7 +179,7 @@ async fn a_second_signal_cancels_the_running_job_and_reports_it_cancelled() {
         "an interrupted run exits 2 (SRS-OPS-008), not 1"
     );
     let json = serde_json::to_value(&report).unwrap();
-    assert_eq!(json["schema_version"], "2.0");
+    assert_eq!(json["schema_version"], "2.1");
     assert_eq!(json["results"][0]["outcome_kind"], "CANCELLED");
     assert_eq!(json["summary"]["cancelled"], 1);
     assert_eq!(json["summary"]["infra_errors"], 0);

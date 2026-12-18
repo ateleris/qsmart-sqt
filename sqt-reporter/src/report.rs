@@ -30,7 +30,12 @@ use sqt_types::WorkloadType;
 /// effective, configured and Runner-declared concurrency bounds (SRS-PERF-002,
 /// #126), which a consumer with a closed enum or a fixed summary shape would
 /// break on.
-pub const SCHEMA_VERSION: &str = "2.0";
+/// 2.1 adds `summary.output_errors`: the writes that failed, when a run could
+/// not save all its evidence or outputs (#157).
+///
+/// The per-specification evidence files (`evidence/outcomes/*.json`) carry the
+/// same version in their own `schema_version` field (#157).
+pub const SCHEMA_VERSION: &str = "2.1";
 
 // ---------------------------------------------------------------------------
 // Provenance
@@ -178,6 +183,13 @@ pub struct Summary {
     /// Requirements with no failure and no infrastructure error, but at least
     /// one specification whose job was cancelled (#119).
     pub requirements_cancelled: usize,
+    /// Writes that failed during the run, each naming its file (#157):
+    /// evidence, manifest, report, PDF, traceability, QDP or the `-o` copy.
+    /// Non-empty means the run could not save all its evidence and outputs,
+    /// so it fails the gate — a PASS verdict is never reported with evidence
+    /// missing. Omitted from the JSON when empty. Schema 2.1.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub output_errors: Vec<String>,
 }
 
 impl Summary {
@@ -195,11 +207,16 @@ impl Summary {
     /// a Runner-side cancellation (operator, another client, the Runner's
     /// queue timeout) and leaves requirements unverified, so it must fail the
     /// gate (#154).
+    ///
+    /// A failed output write ([`Self::output_errors`]) is always an
+    /// infrastructure failure (#157): missing evidence or a missing report
+    /// must never be reported as a PASS, whatever the specs' outcomes.
     pub fn is_gate_failure(&self, interrupted: bool) -> bool {
         self.failed > 0
             || self.infra_errors > 0
             || self.not_supported > 0
             || (self.cancelled > 0 && !interrupted)
+            || !self.output_errors.is_empty()
     }
 }
 
@@ -356,10 +373,22 @@ impl Report {
                 requirements_infra_errors: req_infra,
                 requirements_not_supported: req_unsupported,
                 requirements_cancelled: req_cancelled,
+                output_errors: Vec::new(),
             },
             results,
         }
     }
+}
+
+/// Per-specification evidence file (`evidence/outcomes/*.json`): the
+/// [`SpecReport`] with its own `schema_version` first (SRS-DATA-001, #157).
+#[derive(Serialize)]
+pub struct OutcomeEvidence<'a> {
+    /// Report schema version, [`SCHEMA_VERSION`].
+    pub schema_version: &'static str,
+    /// The specification's report entry.
+    #[serde(flatten)]
+    pub report: &'a SpecReport,
 }
 
 /// The report kind of an evaluated outcome.
@@ -562,8 +591,11 @@ fn spec_label(spec: &SpecReport) -> String {
 }
 
 /// Print the end-of-run summary to stdout (SRS-OPS-003).
+///
+/// A closed stdout (`EPIPE`, e.g. `| head`) is ignored so the process still
+/// exits with its normal 0/1/2 code (#157).
 pub fn print_terminal(report: &Report, run_dir: &Path) {
-    print!("{}", render_terminal(report, run_dir));
+    crate::console::text(format_args!("{}", render_terminal(report, run_dir)));
 }
 
 /// The end-of-run summary (SRS-OPS-003): every specification with its state
@@ -647,6 +679,16 @@ pub fn render_terminal(report: &Report, run_dir: &Path) -> String {
         None => {}
     }
     render_counts(&mut out, report);
+    if !report.summary.output_errors.is_empty() {
+        let _ = writeln!(
+            out,
+            "OUTPUT FAILURE — the run is an infrastructure failure ({} write(s) failed):",
+            report.summary.output_errors.len()
+        );
+        for error in &report.summary.output_errors {
+            let _ = writeln!(out, "  {error}");
+        }
+    }
     match report.run_id.as_deref() {
         Some(run) => {
             let _ = writeln!(out, "Run {run} — report and evidence in {}", run_dir.display());
@@ -707,54 +749,89 @@ fn render_counts(out: &mut String, report: &Report) {
 /// traceability files and the whole `evidence/` tree, under their paths
 /// relative to the run directory.
 ///
+/// Files are streamed entry by entry into the archive (never read whole into
+/// memory), entries allow ZIP64 (`large_file`) for files over 4 GiB, and any
+/// entry that cannot be read fails the archive instead of being left out
+/// (#157). The archive is written atomically: a failure leaves no partial
+/// `qdp.zip`.
+///
 /// # Errors
 ///
-/// Returns an error if the archive cannot be created or any included file
-/// cannot be read.
+/// Returns an error naming the archive or the entry if the directory cannot
+/// be walked, an entry cannot be read or the archive cannot be written.
 pub fn write_qdp(run_dir: &Path) -> anyhow::Result<std::path::PathBuf> {
-    use std::io::Write as _;
-
-    use anyhow::Context as _;
-    use zip::write::SimpleFileOptions;
-
     let qdp_path = run_dir.join("qdp.zip");
-    let mut files: Vec<std::path::PathBuf> = walkdir::WalkDir::new(run_dir)
-        .min_depth(1)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_file() && e.path() != qdp_path)
-        .map(walkdir::DirEntry::into_path)
-        .collect();
-    files.sort();
-
-    let file = std::fs::File::create(&qdp_path)
-        .with_context(|| format!("cannot create QDP archive: {}", qdp_path.display()))?;
-    let mut zip = zip::ZipWriter::new(file);
-    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    for path in files {
-        let rel = path.strip_prefix(run_dir)?;
-        let data =
-            std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
-        zip.start_file(rel.to_string_lossy(), options)?;
-        zip.write_all(&data)?;
-    }
-    zip.finish()?;
-    tracing::info!("QDP archive written to {}", qdp_path.display());
+    let files = collect_qdp_files(run_dir, &qdp_path)?;
+    write_qdp_archive(run_dir, &qdp_path, &files)?;
     Ok(qdp_path)
 }
 
-/// Serialize the report as pretty-printed JSON to `path`.
+/// Every file of `run_dir` to bundle, sorted, excluding `qdp_path` itself.
+/// A walk error is returned, not skipped (#157).
+fn collect_qdp_files(run_dir: &Path, qdp_path: &Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    use anyhow::Context as _;
+
+    let mut files = Vec::new();
+    for entry in walkdir::WalkDir::new(run_dir).min_depth(1) {
+        let entry =
+            entry.with_context(|| format!("cannot walk run directory {}", run_dir.display()))?;
+        if entry.file_type().is_file() && entry.path() != qdp_path {
+            files.push(entry.into_path());
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Stream `files` (relative to `run_dir`) into `qdp_path` atomically.
+fn write_qdp_archive(
+    run_dir: &Path,
+    qdp_path: &Path,
+    files: &[std::path::PathBuf],
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use zip::write::SimpleFileOptions;
+
+    crate::atomic::write_with(qdp_path, |file| {
+        let mut zip = zip::ZipWriter::new(file);
+        let options = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .large_file(true);
+        for path in files {
+            let rel = path.strip_prefix(run_dir).map_err(|e| {
+                std::io::Error::other(format!("cannot archive {}: {e}", path.display()))
+            })?;
+            let mut input = std::fs::File::open(path).map_err(|e| {
+                std::io::Error::new(e.kind(), format!("cannot read {}: {e}", path.display()))
+            })?;
+            zip.start_file(rel.to_string_lossy(), options).map_err(|e| {
+                std::io::Error::other(format!("cannot add {} to QDP: {e}", rel.display()))
+            })?;
+            std::io::copy(&mut input, &mut zip).map_err(|e| {
+                std::io::Error::new(e.kind(), format!("cannot read {}: {e}", path.display()))
+            })?;
+        }
+        zip.finish()
+            .map_err(|e| std::io::Error::other(format!("cannot finish QDP archive: {e}")))?;
+        Ok(())
+    })
+    .with_context(|| format!("cannot write QDP archive {}", qdp_path.display()))?;
+    tracing::info!("QDP archive written to {}", qdp_path.display());
+    Ok(())
+}
+
+/// Serialize the report as pretty-printed JSON to `path` atomically.
 ///
 /// # Errors
 ///
-/// Returns an error if the file cannot be created or serialization fails.
+/// Returns an error naming `path` if serialization fails or the file cannot
+/// be written.
 pub fn write_json(report: &Report, path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let file = std::fs::File::create(path)?;
-    serde_json::to_writer_pretty(file, report)?;
-    Ok(())
+    use anyhow::Context as _;
+
+    let json = serde_json::to_vec_pretty(report).context("cannot serialise report to JSON")?;
+    crate::atomic::write(path, &json)
+        .with_context(|| format!("cannot write report JSON: {}", path.display()))
 }
 
 // ---------------------------------------------------------------------------
@@ -780,16 +857,52 @@ impl PdfLine {
     }
 }
 
-/// Truncate a line so it does not run off the page (no word wrapping yet).
-fn clip(s: &str) -> String {
-    const MAX: usize = 110;
-    if s.chars().count() <= MAX {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(MAX - 1).collect();
-        out.push('…');
-        out
+/// Printable width of an A4 page with 15 mm margins, in millimetres.
+const PAGE_TEXT_WIDTH_MM: f32 = 180.0;
+
+/// The most characters of Helvetica at `size` pt that fit the page width.
+///
+/// Helvetica's average glyph advance is well under 0.6 em, so 0.6 em per
+/// character is a safe upper bound and nothing runs off the page.
+fn max_chars_for(size: f32) -> usize {
+    let char_mm = size * 0.6 * 25.4 / 72.0;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the page width and font size are small positive constants"
+    )]
+    let max = (PAGE_TEXT_WIDTH_MM / char_mm).floor().max(1.0) as usize;
+    max
+}
+
+/// Word-wrap `text` to lines of at most `max` characters (#157). Words break
+/// at whitespace; a single word longer than `max` is split at `max`. Nothing
+/// is clipped: every character (except the whitespace at a break) survives.
+fn wrap_text(text: &str, max: usize) -> Vec<String> {
+    let max = max.max(1);
+    if text.chars().count() <= max {
+        return vec![text.to_string()];
     }
+    let mut lines = Vec::new();
+    let mut rest = text;
+    while rest.chars().count() > max {
+        let split_at = rest.char_indices().nth(max).map_or(rest.len(), |(i, _)| i);
+        let head = &rest[..split_at];
+        match head.rfind(char::is_whitespace) {
+            Some(at) if at > 0 => {
+                lines.push(rest[..at].to_string());
+                rest = rest[at..].trim_start();
+            }
+            _ => {
+                lines.push(head.to_string());
+                rest = &rest[split_at..];
+            }
+        }
+    }
+    if !rest.is_empty() {
+        lines.push(rest.to_string());
+    }
+    lines
 }
 
 /// Flatten a [`Report`] into a top-to-bottom sequence of text lines.
@@ -883,21 +996,24 @@ pub fn write_pdf(report: &Report, path: &Path) -> Result<()> {
 
     for line in report_lines(report) {
         let line_height = line.size * 0.5; // ~mm per pt, generous leading
-        if y - line_height < BOTTOM {
-            pages.push(PdfPage::new(Mm(PAGE_W), Mm(PAGE_H), std::mem::take(&mut ops)));
-            y = TOP;
+        for wrapped in wrap_text(&line.text, max_chars_for(line.size)) {
+            if y - line_height < BOTTOM {
+                pages.push(PdfPage::new(Mm(PAGE_W), Mm(PAGE_H), std::mem::take(&mut ops)));
+                y = TOP;
+            }
+            if !wrapped.is_empty() {
+                let font =
+                    if line.bold { BuiltinFont::HelveticaBold } else { BuiltinFont::Helvetica };
+                ops.extend([
+                    Op::StartTextSection,
+                    Op::SetTextCursor { pos: Point::new(Mm(LEFT), Mm(y)) },
+                    Op::SetFont { font: PdfFontHandle::Builtin(font), size: Pt(line.size) },
+                    Op::ShowText { items: vec![TextItem::Text(wrapped)] },
+                    Op::EndTextSection,
+                ]);
+            }
+            y -= line_height;
         }
-        if !line.text.is_empty() {
-            let font = if line.bold { BuiltinFont::HelveticaBold } else { BuiltinFont::Helvetica };
-            ops.extend([
-                Op::StartTextSection,
-                Op::SetTextCursor { pos: Point::new(Mm(LEFT), Mm(y)) },
-                Op::SetFont { font: PdfFontHandle::Builtin(font), size: Pt(line.size) },
-                Op::ShowText { items: vec![TextItem::Text(clip(&line.text))] },
-                Op::EndTextSection,
-            ]);
-        }
-        y -= line_height;
     }
     pages.push(PdfPage::new(Mm(PAGE_W), Mm(PAGE_H), ops));
 
@@ -908,7 +1024,7 @@ pub fn write_pdf(report: &Report, path: &Path) -> Result<()> {
     for w in &warnings {
         tracing::debug!("PDF writer: {w:?}");
     }
-    std::fs::write(path, bytes)
+    crate::atomic::write(path, &bytes)
         .with_context(|| format!("cannot write PDF report: {}", path.display()))?;
     tracing::info!("PDF report written to {}", path.display());
     Ok(())
@@ -1223,7 +1339,10 @@ mod tests {
         let report = Report::from_run_result(&run_result, make_provenance());
         let json = serde_json::to_string(&report).expect("serialize");
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
-        assert_eq!(parsed["schema_version"], "2.0", "schema_version must be present and correct");
+        assert_eq!(
+            parsed["schema_version"], SCHEMA_VERSION,
+            "schema_version must be present and correct"
+        );
     }
 
     /// Verifies: SRS-DATA-001
@@ -1291,7 +1410,7 @@ mod tests {
         assert!(!s.is_gate_failure(true), "an interrupted run exits 2 (SRS-OPS-008), not 1");
 
         let json = serde_json::to_value(&report).expect("serialize");
-        assert_eq!(json["schema_version"], "2.0");
+        assert_eq!(json["schema_version"], SCHEMA_VERSION);
         assert_eq!(json["results"][0]["outcome_kind"], "CANCELLED");
         assert_eq!(json["results"][0]["outcomes"][0]["outcome_kind"], "CANCELLED");
         assert_eq!(json["summary"]["cancelled"], 1);
@@ -1384,6 +1503,29 @@ mod tests {
         );
     }
 
+    /// Verifies: SRS-FUNC-008
+    #[test]
+    fn write_qdp_fails_on_an_entry_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path();
+        let entry = run.join("evidence/runner/0001-get_version.json");
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        std::fs::write(&entry, b"{}").unwrap();
+        let qdp_path = run.join("qdp.zip");
+        let files = collect_qdp_files(run, &qdp_path).unwrap();
+        assert_eq!(files.as_slice(), std::slice::from_ref(&entry));
+
+        // Replace the file with a directory: opening succeeds, reading fails.
+        std::fs::remove_file(&entry).unwrap();
+        std::fs::create_dir(&entry).unwrap();
+        let err = write_qdp_archive(run, &qdp_path, &files)
+            .expect_err("an unreadable entry must fail the archive");
+
+        let message = format!("{err:#}");
+        assert!(message.contains("0001-get_version.json"), "{message}");
+        assert!(!qdp_path.exists(), "a failed archive must leave no partial qdp.zip");
+    }
+
     /// Verifies: SRS-FUNC-009
     #[test]
     fn write_pdf_produces_a_valid_pdf_file() {
@@ -1401,6 +1543,78 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         assert!(bytes.len() > 200, "PDF should be non-trivial; got {} bytes", bytes.len());
         assert!(bytes.starts_with(b"%PDF-"), "file must start with the PDF magic header");
+    }
+
+    /// Verifies: SRS-FUNC-009
+    #[test]
+    fn pdf_wraps_long_lines_instead_of_clipping_them() {
+        let max = max_chars_for(10.0);
+        let long_token = "x".repeat(max * 2 + 5);
+        let text = format!("start {} {long_token} end", "word ".repeat(80));
+        let lines = wrap_text(&text, max);
+
+        assert!(lines.len() > 2, "a long line must wrap over several lines");
+        for line in &lines {
+            assert!(
+                line.chars().count() <= max,
+                "wrapped line of {} chars overflows the {max}-char width: {line}",
+                line.chars().count()
+            );
+        }
+        let stripped = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        assert_eq!(
+            stripped(&text),
+            stripped(&lines.join("")),
+            "wrapping must not clip any character"
+        );
+
+        // The PDF writer accepts a report whose message needs wrapping.
+        let mut sr = passing_spec_result("REQ-LONG", "build/app");
+        sr.outcomes[0].message = text;
+        let report = Report::from_run_result(&make_run_result(vec![sr]), make_provenance());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.pdf");
+        write_pdf(&report, &path).expect("write_pdf must wrap instead of failing");
+        assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF-"));
+    }
+
+    /// Verifies: SRS-OPS-001, SRS-FUNC-008
+    #[test]
+    fn output_errors_fail_the_gate_and_are_shown_in_the_terminal() {
+        let result = make_run_result(vec![passing_spec_result("REQ-001", "build/app")]);
+        let mut report = Report::from_run_result(&result, make_provenance());
+        assert!(!report.summary.is_gate_failure(false));
+        assert_eq!(exit_code(false, &report.summary), 0);
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(
+            json["summary"].get("output_errors").is_none(),
+            "an empty output_errors list is omitted from the JSON"
+        );
+
+        report.summary.output_errors = vec!["cannot write report.pdf: disk full".into()];
+        assert!(report.summary.is_gate_failure(false), "a write failure fails the gate");
+        assert_eq!(exit_code(false, &report.summary), 1);
+        assert_eq!(exit_code(true, &report.summary), 2, "an interrupted run still exits 2");
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["summary"]["output_errors"][0], "cannot write report.pdf: disk full");
+        let text = render_terminal(&report, Path::new("/run"));
+        assert!(text.contains("OUTPUT FAILURE"), "{text}");
+        assert!(text.contains("cannot write report.pdf"), "{text}");
+    }
+
+    /// Verifies: SRS-DATA-001
+    #[test]
+    fn outcome_evidence_carries_the_schema_version_first() {
+        let sr = spec_report(&passing_spec_result("REQ-001", "build/app"), None);
+        let evidence = OutcomeEvidence { schema_version: SCHEMA_VERSION, report: &sr };
+        let json = serde_json::to_string(&evidence).expect("serialize");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
+        assert_eq!(parsed["schema_version"], SCHEMA_VERSION);
+        assert_eq!(parsed["requirement_uid"], "REQ-001");
+        assert!(
+            json.starts_with("{\"schema_version\""),
+            "schema_version must be the first field: {json}"
+        );
     }
 
     /// Verifies: SRS-REL-004
@@ -1654,7 +1868,7 @@ mod tests {
         );
 
         let json = serde_json::to_value(&report).unwrap();
-        assert_eq!(json["schema_version"], "2.0");
+        assert_eq!(json["schema_version"], SCHEMA_VERSION);
         assert_eq!(json["summary"]["requirements_total"], 1);
         assert_eq!(json["summary"]["requirements_failed"], 1);
     }

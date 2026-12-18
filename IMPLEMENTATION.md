@@ -155,6 +155,9 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   skipped (primary or tooling) is reported BLOCKED, not as an infrastructure error (#118);
   a submission in flight during that signal is cancelled on the Runner as soon as the
   Runner accepts it and reported CANCELLED (#154);
+  groups specs into jobs in the order their first specification appears in the
+  spec list, so job order, evidence numbering and report rows are deterministic
+  for the same inputs (#157);
   a second signal stops waiting and cancels the jobs still in flight on the Runner
   (the cancel and its polls bounded by the 30 s settle window), which are reported as
   CANCELLED, counted apart from infrastructure errors — and a failed cancel is still
@@ -203,19 +206,31 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   (#156), with the file extension picked from the response Content-Type, in
   arrival order without the O(R²) manifest recount (stored with the bearer
   token replaced by `[REDACTED]`, the manifest SHA-256 computed over the stored
-  bytes) — and per-spec outcomes as evidence with a SHA-256 manifest;
-  `Report` (schema 2.0) with run id, manifest, per-spec evidence ids and
+  bytes) — and per-spec outcomes as evidence (each with `schema_version`) with a
+  SHA-256 manifest; every evidence and output file is written atomically
+  (temporary file in the same directory, `fsync`, rename, #157), colliding
+  sanitised evidence names get a numeric suffix so the manifest has no
+  duplicate ids, and a run directory ends with a `COMPLETE` marker (run id +
+  manifest SHA-256) written last and only when every output was written;
+  `Report` (schema 2.1) with run id, manifest, per-spec evidence ids and
   workload type, specification and requirement counts (cancelled and
   not-supported counted apart), and
-  provenance (SRS-DATA-001/003); JSON + PDF (`printpdf`) + terminal outputs;
-  `target.result_consistent` is taken from the primary job response and
+  provenance (SRS-DATA-001/003); a failed evidence or output write is an
+  infrastructure failure collected in `summary.output_errors`, which fails the
+  gate (exit 1, or 2 if interrupted) while the remaining outputs are still
+  written (#157); JSON + PDF (`printpdf`, long lines word-wrapped) + terminal
+  outputs; `target.result_consistent` is taken from the primary job response and
   combined over the requirement's jobs (all true → true, any false → false,
   otherwise null), so a tooling or unavailable-metric outcome cannot hide it
-  (SRS-REL-004);
-  dual-audience traceability matrix; `qdp.zip` of the run directory.
+  (SRS-REL-004); dual-audience traceability matrix; `qdp.zip` of the run directory
+  (streamed entries, ZIP64, unreadable entry fails the archive).
 - **CLI** (`cli.rs`, `main.rs`, `signals.rs`): `sqt run` and `sqt preflight` (also
   `run --preflight`); exit codes 0/1/2 via `report::exit_code`, stated in
-  `sqt run --help` (SRS-HF-001). The signal handler lives in `signals.rs`, takes
+  `sqt run --help` (SRS-HF-001); the `-o` target is validated at startup before
+  any job is submitted (parent exists, writable, not a directory; the copy is
+  done last) and terminal output goes through a locked-stdout writer that
+  ignores `EPIPE`, so a closed stdout never turns 0/1/2 into a panic's 101
+  (#157). The signal handler lives in `signals.rs`, takes
   its termination signals from one channel for the whole run, and its exit
   action is injectable so the handlers are tested without real signals. `-v` and `-vv` raise the log level on top of `RUST_LOG`, `-q` logs only
   warnings (SRS-OPS-002). The end-of-run summary lists every specification,
@@ -521,6 +536,16 @@ defining one would be a contract change. `sqt-runner` tests cite SRS-RES-003.
   failure keeps the Runner's error code and cancels the job, replies are
   checked against the requested job id, duration settings are bounded, and the
   signal handler is lossless and bounded. No known deviation remains there.
+- Report output integrity (#157, end-to-end review 2026-12-17): fixed — every
+  evidence and output write is atomic, a failed write is an infrastructure
+  failure in `summary.output_errors` (exit 1, or 2 if interrupted) naming the
+  file, and whatever can still be written is written; `COMPLETE` is written
+  last and only on success; `-o` is validated before any job and copied last;
+  `write_qdp` streams entries with ZIP64 and fails on an unreadable entry;
+  sanitised evidence names are unique; closed stdout no longer panics; PDF
+  lines word-wrap; job grouping, evidence numbering and report rows follow the
+  spec list instead of `HashMap` order; per-outcome evidence carries
+  `schema_version` (report schema 2.1). No known deviation remains there.
 - Reporter memory and evidence volume (#156, end-to-end review 2026-12-17):
   fixed — Runner response bodies are streamed up to `runner.max_response_bytes`
   (default 256 MiB) and an over-limit body is an infrastructure error naming

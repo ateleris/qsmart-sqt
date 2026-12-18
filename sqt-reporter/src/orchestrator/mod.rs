@@ -45,6 +45,25 @@ fn group_key(spec: &TestSpec) -> GroupKey {
     )
 }
 
+/// Group `specs` into jobs, in the order each group's first specification
+/// appears in the list (#157). The map is only used for lookup, never
+/// iterated, so the job submission order, evidence numbering and report rows
+/// are deterministic for the same inputs.
+fn grouped_specs(specs: &[TestSpec]) -> Vec<(GroupKey, Vec<&TestSpec>)> {
+    let mut index: HashMap<GroupKey, usize> = HashMap::new();
+    let mut groups: Vec<(GroupKey, Vec<&TestSpec>)> = Vec::new();
+    for spec in specs {
+        let key = group_key(spec);
+        if let Some(&at) = index.get(&key) {
+            groups[at].1.push(spec);
+        } else {
+            index.insert(key.clone(), groups.len());
+            groups.push((key, vec![spec]));
+        }
+    }
+    groups
+}
+
 /// Build a `JobRequest` for a group of specs that share the same
 /// (`workload_type`, `input`, measurement). It carries every parameter the
 /// contract defines for running the job (SRS-IF-002).
@@ -145,7 +164,13 @@ pub fn persist_runner_responses(
                     latest.insert(job_id, id);
                 }
             }
-            Err(e) => tracing::warn!(error = %e, "Failed to persist Runner response {name}"),
+            Err(e) => {
+                // A missing Runner response is lost evidence: the run fails
+                // the gate, it is not a warning (#157, SRS-FUNC-008).
+                let message = format!("cannot persist Runner response {name}: {e:#}");
+                tracing::error!(error = %e, "{message}");
+                store.record_failure(message);
+            }
         }
     }
     latest
@@ -1157,12 +1182,12 @@ async fn session(
     tracing::info!(count = specs.len(), "Specs loaded");
 
     // -----------------------------------------------------------------------
-    // Group specs by (workload_type, input).
+    // Group specs by (workload_type, input, measurement), in the order their
+    // first specification appears in the spec list (#157): the job order,
+    // evidence numbering and report rows of two runs with the same inputs are
+    // identical, instead of following HashMap iteration order.
     // -----------------------------------------------------------------------
-    let mut groups: HashMap<GroupKey, Vec<&TestSpec>> = HashMap::new();
-    for spec in specs {
-        groups.entry(group_key(spec)).or_default().push(spec);
-    }
+    let groups = grouped_specs(specs);
 
     // -----------------------------------------------------------------------
     // Submit + poll all jobs concurrently, bounded by max_concurrent_jobs.
@@ -1190,6 +1215,7 @@ async fn session(
             (key.clone(), request, timeout_secs, tooling)
         })
         .collect();
+    tracing::debug!(groups = group_items.len(), "jobs in specification order");
 
     tracing::info!(
         "Submitting {} job(s) to {} (max {} concurrent; configured {}, Runner declares {})",
@@ -1637,6 +1663,27 @@ mod tests {
             target: make_target(input, timeout_secs),
             constraints: vec![],
             ..Default::default()
+        }
+    }
+
+    /// Verifies: SRS-FUNC-007, SRS-REL-004
+    #[test]
+    fn grouping_keeps_the_order_of_first_occurrence() {
+        let a = make_spec(WorkloadType::Regression, Some("a.bin"), 30);
+        let b = make_spec(WorkloadType::Classification, Some("b.bin"), 30);
+        let a2 = make_spec(WorkloadType::Regression, Some("a.bin"), 60);
+        let c = make_spec(WorkloadType::ObjectDetection, None, 30);
+        let specs = [a, b, a2, c];
+
+        for _ in 0..8 {
+            let groups = super::grouped_specs(&specs);
+            let inputs: Vec<Option<String>> = groups.iter().map(|(key, _)| key.1.clone()).collect();
+            assert_eq!(
+                inputs,
+                [Some("a.bin".to_owned()), Some("b.bin".to_owned()), None,],
+                "groups must follow the spec list, not HashMap order"
+            );
+            assert_eq!(groups[0].1.len(), 2, "both a.bin specs share one job");
         }
     }
 

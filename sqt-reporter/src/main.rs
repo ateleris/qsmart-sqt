@@ -8,7 +8,8 @@ use anyhow::Result;
 use clap::Parser;
 use sqt_reporter::cli::{Cli, Commands, SchemaKind};
 use sqt_reporter::{
-    api, config, evidence, orchestrator, outputs, preflight, report, schema, signals, specs,
+    api, config, console, evidence, orchestrator, outputs, preflight, report, schema, signals,
+    specs,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -28,7 +29,7 @@ async fn main() -> Result<()> {
                 SchemaKind::Config => schema::config_schema_json(),
                 SchemaKind::Spec => schema::spec_schema_json(),
             };
-            print!("{json}");
+            console::text(format_args!("{json}"));
         }
 
         Commands::Preflight { config } => {
@@ -42,7 +43,7 @@ async fn main() -> Result<()> {
                     tracing::info!("Pre-flight OK");
                 }
                 Err(e) => {
-                    eprintln!("Pre-flight FAILED: {e}");
+                    console::error(format_args!("Pre-flight FAILED: {e}"));
                     std::process::exit(1);
                 }
             }
@@ -50,6 +51,11 @@ async fn main() -> Result<()> {
 
         Commands::Run { config, output, preflight: do_preflight } => {
             let cfg = config::load_config(&config)?;
+            // Refuse a bad `-o` target at startup, before any job is
+            // submitted (#157).
+            if let Some(path) = output.as_deref() {
+                outputs::validate_report_copy(path)?;
+            }
             cfg.print_summary();
 
             let specs = specs::loader::load_specs(
@@ -76,7 +82,7 @@ async fn main() -> Result<()> {
                         return Ok(());
                     }
                     Err(e) => {
-                        eprintln!("Pre-flight FAILED: {e}");
+                        console::error(format_args!("Pre-flight FAILED: {e}"));
                         std::process::exit(1);
                     }
                 }
@@ -113,11 +119,11 @@ async fn main() -> Result<()> {
                 provenance,
                 &mut ev_store,
                 output.as_deref(),
-            )?;
+            );
             report::print_terminal(&rep, &written.run_dir);
             let code = report::exit_code(result.interrupted, &rep.summary);
             if let Some(reason) = &stopped {
-                println!("Run stopped before evaluation: {reason}");
+                console::line(format_args!("Run stopped before evaluation: {reason}"));
                 // A run a termination signal stopped exits like any interrupted
                 // run (SRS-OPS-008).
                 std::process::exit(code);
@@ -129,8 +135,9 @@ async fn main() -> Result<()> {
             tracing::info!("QDP bundle: {}", written.qdp.display());
 
             // Exit code 2 for interrupted, 1 for any failed, infra-errored,
-            // not-supported or un-signalled-cancelled spec (SRS-OPS-001/006),
-            // 0 only when everything passed.
+            // not-supported or un-signalled-cancelled spec, or an evidence or
+            // output write failure (#157), and 0 only when everything passed
+            // and every output was written (SRS-OPS-001/006).
             if code != 0 {
                 std::process::exit(code);
             }

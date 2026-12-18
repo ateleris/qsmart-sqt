@@ -319,7 +319,7 @@ async fn run_session(
     let (mut result, provenance) =
         orchestrator::run(&loaded, &client, &cfg, CancellationToken::new(), &mut store).await?;
     orchestrator::persist_runner_responses(&client, &mut store);
-    outputs::write_run_outputs(&mut result, provenance, &mut store, None)
+    Ok(outputs::write_run_outputs(&mut result, provenance, &mut store, None))
 }
 
 fn spec(dir: &Path, name: &str, uid: &str, extra: &str, return_code: i32) -> PathBuf {

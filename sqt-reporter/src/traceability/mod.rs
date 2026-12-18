@@ -187,11 +187,10 @@ pub fn build(
 /// Returns an error if the parent directory cannot be created or the file
 /// cannot be written.
 pub fn write_json(matrix: &TraceabilityMatrix, path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    use anyhow::Context as _;
     let json = serde_json::to_string_pretty(matrix)?;
-    std::fs::write(path, json)?;
+    crate::atomic::write(path, json.as_bytes())
+        .with_context(|| format!("cannot write traceability matrix {}", path.display()))?;
     Ok(())
 }
 
@@ -202,11 +201,9 @@ pub fn write_json(matrix: &TraceabilityMatrix, path: &Path) -> Result<()> {
 /// Returns an error if the parent directory cannot be created or the file
 /// cannot be written.
 pub fn write_text(matrix: &TraceabilityMatrix, path: &Path) -> Result<()> {
+    use anyhow::Context as _;
     use std::fmt::Write as _;
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let mut out = String::new();
     out.push_str("TRACEABILITY MATRIX\n");
     writeln!(out, "Generated: {}", matrix.generated_at)?;
@@ -235,7 +232,8 @@ pub fn write_text(matrix: &TraceabilityMatrix, path: &Path) -> Result<()> {
         };
         writeln!(out, "[{status:12}] {} \u{2014} {}", entry.uid, entry.title)?;
     }
-    std::fs::write(path, out)?;
+    crate::atomic::write(path, out.as_bytes())
+        .with_context(|| format!("cannot write traceability matrix {}", path.display()))?;
     Ok(())
 }
 
