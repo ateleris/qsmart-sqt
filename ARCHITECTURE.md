@@ -929,13 +929,44 @@ constraints:
     operator: eq
     value: 0
 
-# Optional: numerical output precision comparison (SRS-FUNC-016)
-# Compares raw inference outputs against reference values within tolerance.
-# Distinct from accuracy metric computation (SRS-FUNC-017).
-precision_reference:
-  file: datasets/reference_output.bin
-  tolerance: 1e-4
+  - metric: ml.accuracy                # client-side, needs reference_outputs
+    operator: gte
+    value: 0.9
+
+# Optional: reference outputs for the client-side ml.* accuracy metrics
+# (SRS-FUNC-017). One entry per input item, in the same per-entry shape as the
+# output type of the use_case (`image_classification` -> classification_labels
+# `{label, confidence}`; confidence is ignored and may be omitted in references).
+reference_outputs:
+  - {label: "spacecraft", confidence: 1.0}
+  - {label: "solar_panel", confidence: 1.0}
+
+# Optional: numerical output precision comparison (SRS-FUNC-016).
+# Compares raw inference outputs element-wise against the reference values
+# within the absolute tolerance. Distinct from accuracy metric computation
+# (SRS-FUNC-017).
+precision_reference: [0.983, 0.971]
+precision_tolerance: 1e-4
 ```
+
+`reference_outputs` holds the expected per-entry output shape of the declared
+`use_case`'s output type (contract 3.0, `JobOutput`), one entry per input item:
+
+| Output type | Workload type(s) | `reference_outputs` entry | `ml.*` metrics |
+|---|---|---|---|
+| `classification_labels` | `classification`, `image_classification` | `{label: string, confidence: number}` | `ml.accuracy`, `ml.precision`, `ml.recall`, `ml.f1_score` |
+| `bounding_boxes` | `object_detection` | array of `{label, confidence, x, y, w, h}` | `ml.map`, `ml.iou` |
+| `segmentation_masks` | `pixel_segmentation` | base64-encoded PNG mask string | `ml.iou` |
+| `regression_values` | `regression` | number | `ml.mse`, `ml.mae`, `ml.r2` |
+| `timeseries_predictions` | `time_series_forecasting` | array of numbers | `ml.mse`, `ml.mae`, `ml.mape` |
+
+In a reference entry `confidence` is ignored and may be omitted (`{label: ...}`
+for classification, a box without `confidence` for detection). A reference list
+must not be empty, requires a declared `use_case`, and is validated against the
+output type's per-entry shape at load time. `precision_reference` is a list of
+JSON values compared element-wise (nested arrays to any depth) with
+`output.outputs` within `precision_tolerance`; it is independent of the output
+type and of `reference_outputs`.
 
 The `value` field accepts `<number><unit>` strings. The evaluator reconciles
 compatible units (ms↔s, KB↔MB↔bytes, etc.) before comparison (SRS-FUNC-004).
@@ -966,8 +997,12 @@ boolean metrics (none today); `timeout_secs`,
 `repetitions` and `warmup_repetitions` are bounded by the contract; a spec
 timeout plus a 10 % margin (at least 1 s) must stay below
 `runner.job_safety_timeout_secs`; `precision_tolerance` must be finite and not
-negative; `ml.*` constraints need their reference data and tolerance, and
-reference lists must not be empty; `requirement_uid` must not be blank (it is
+negative; `ml.*` constraints need their reference data and tolerance (an
+accuracy constraint without `reference_outputs` is a warning and fails at run
+time), reference lists must not be empty and `reference_outputs` must match the
+output type's per-entry shape; a metric that does not apply to the declared
+`use_case` is refused (a workload-specific metric in a fan-out spec must declare
+`use_case`); `requirement_uid` must not be blank (it is
 trimmed); and the latency percentiles need latency mode with at least 2 / 20 /
 100 measured repetitions for p50 / p95 / p99 while `time.throughput_fps` needs
 throughput mode. A spec file's metadata is checked against a 64 MiB size budget
@@ -1012,6 +1047,24 @@ they stay in the contract for Runners that can (#61).
 | Metric key | Unit | Description |
 |------------|------|-------------|
 | `return_code` | int | Process exit code (0 = success) |
+
+**ML Accuracy Metrics** (computed client-side by the Reporter from
+`output.outputs` against the spec's `reference_outputs`, SRS-FUNC-017 — not
+`JobMetrics` keys; each needs `reference_outputs`)
+
+| Metric key | Unit | Workload type(s) | Description |
+|------------|------|------------------|-------------|
+| `ml.accuracy` | fraction | `classification`, `image_classification` | Fraction of correctly classified entries |
+| `ml.precision` | fraction | `classification`, `image_classification` | Macro-averaged precision over true and predicted labels |
+| `ml.recall` | fraction | `classification`, `image_classification` | Macro-averaged recall |
+| `ml.f1_score` | fraction | `classification`, `image_classification` | Macro-averaged F1 score |
+| `ml.map` | fraction | `object_detection` | Mean average precision at IoU 0.5 (all-point interpolation) |
+| `ml.iou` | fraction | `object_detection`, `pixel_segmentation` | Mean localisation IoU (boxes) / mean mask IoU (segmentation) |
+| `ml.mse` | squared units | `regression`, `time_series_forecasting` | Mean squared error |
+| `ml.mae` | prediction units | `regression`, `time_series_forecasting` | Mean absolute error |
+| `ml.r2` | fraction | `regression` | Coefficient of determination R² |
+| `ml.mape` | fraction | `time_series_forecasting` | Mean absolute percentage error (0.05 = 5 %) |
+| `ml.output_within_tolerance` | fraction | all | 1 when every output is within `precision_tolerance` of `precision_reference`, else 0 (SRS-FUNC-016) |
 
 **Code Quality Metrics**
 
@@ -1812,19 +1865,46 @@ output.result_consistent = true   → all N repetitions agreed
 output.result_consistent = false  → non-determinism detected (possible hardware fault)
 ```
 
-SQT Reporter computes accuracy metrics (accuracy, F1, IoU, L2, etc.) client-side by
-comparing `output.outputs` against reference labels attached to the spec. For
-`image_classification` and `classification`, `ml.accuracy` is the fraction of
-correctly predicted samples, and `ml.precision`, `ml.recall` and `ml.f1_score`
-are **macro-averaged** over a per-class confusion matrix built over the union of
-true and predicted labels (classes with no support and no predictions are
-excluded, and a class with a zero denominator contributes 0). Precision compare
-(`ml.output_within_tolerance`) recurses into nested arrays to any depth, and a
-shape mismatch is not within tolerance. An output that cannot be parsed, an
-all-`null` probability array or a missing prediction counts as a wrong
-prediction and stays in the denominator; a reference that cannot be parsed is a
-spec/data error and leaves the `ml.*` metrics unavailable. Empty inputs produce
-no metric (absent), never `1.0`. An
+SQT Reporter computes the `ml.*` metrics client-side by parsing
+`output.outputs` and the spec's `reference_outputs` with the per-entry shape of
+`output.type` (#151) and comparing them (SRS-FUNC-017). A shape that does not
+parse, an unparseable reference, an empty output and an extra prediction all
+fail the `ml.*` constraints with a message naming the entry and expected shape
+— never a silent pass (SRS-REL-002). A missing prediction (shorter output list
+than reference) counts as wrong and stays in the denominator.
+
+- **`classification_labels`** (`classification`, `image_classification`):
+  `ml.accuracy` is the fraction of correctly predicted labels, and
+  `ml.precision`, `ml.recall` and `ml.f1_score` are **macro-averaged** over a
+  per-class confusion matrix built over the union of true and predicted labels
+  (classes with no support and no predictions are excluded, and a class with a
+  zero denominator contributes 0; #150).
+- **`bounding_boxes`** (`object_detection`): `ml.map` is the mean average
+  precision at IoU 0.5 over the labels of the reference boxes. Detections of a
+  label are ordered by confidence descending and matched greedily (highest IoU
+  first) one-to-one to unmatched reference boxes of the same label and image;
+  a match needs IoU ≥ 0.5. AP is the area under the all-point interpolated
+  precision-recall envelope (VOC2010+/COCO style). `ml.iou` is the mean
+  localisation IoU: for every reference box, the highest IoU with a prediction
+  of the same label in the same image (0 if none), averaged over reference
+  boxes.
+- **`segmentation_masks`** (`pixel_segmentation`): the approved ADD lists no
+  metric for this workload; `ml.iou` is defined as the mean mask IoU (#151). For
+  each mask pair (decoded from base64 PNG, same dimensions required), IoU is
+  computed per non-background pixel label (a label is the pixel's RGB(A) value;
+  a black pixel or a fully transparent pixel is background), and the per-pair
+  values are averaged over the masks of the batch.
+- **`regression_values`** (`regression`): `ml.mse`, `ml.mae` and `ml.r2`. R² is
+  `1 - SS_res / SS_tot`; when every reference value is equal (`SS_tot = 0`), R²
+  is 1.0 for a perfect prediction and 0.0 otherwise.
+- **`timeseries_predictions`** (`time_series_forecasting`): `ml.mse`, `ml.mae`
+  and `ml.mape` over the flattened sequences (same length per entry required).
+  `ml.mape` is a fraction (`0.05 = 5 %`) and is unavailable when a reference
+  value is 0.
+
+Precision compare (`ml.output_within_tolerance`) recurses into nested arrays to
+any depth, and a shape mismatch is not within tolerance. Empty inputs produce no
+metric (absent), never `1.0`. An
 `outputs_checksum` (SHA-256 of the canonical JSON of the outputs array, RFC 8785;
 `sqt_types::canonical`) enables cross-session
 reproducibility verification without re-transferring the data.
@@ -2086,11 +2166,12 @@ The SQT Reporter is what the SRS calls the **Orchestrator**.
    - Reject vacuous passes: zero-constraint specs recorded as FAIL (SRS-REL-001)
    - Implicit exit-code gate (#144): a spec that does not constrain `return_code` fails when the primary job's binary exited non-zero or reported no `return_code`; reported as its own `return_code == 0` outcome. A spec that constrains `return_code` is decided by that constraint alone (SRS-OPS-001, SRS-REL-002)
    - Numerical output precision comparison against reference values (SRS-FUNC-016)
-   - Client-side accuracy metric computation per workload type (SRS-FUNC-017):
+   - Client-side accuracy metric computation per workload type (SRS-FUNC-017), keyed on `output.type`:
      - `image_classification` / `classification`: accuracy, macro-averaged F1, precision, recall
-     - `object_detection`: mAP, IoU@50, IoU@75
+     - `object_detection`: mAP@0.5 (all-point interpolation), mean localisation IoU
      - `regression`: MSE, MAE, R²
      - `time_series_forecasting`: MSE, MAE, MAPE
+     - `pixel_segmentation`: mean mask IoU (ADD lists no metric; decision #151)
 
 8. **Partial-Failure Semantics (SRS-OPS-006)**
    - Infrastructure-failed jobs do not abort the run

@@ -67,6 +67,12 @@
             "ml.f1_score",
             "ml.recall",
             "ml.precision",
+            "ml.mse",
+            "ml.mae",
+            "ml.r2",
+            "ml.mape",
+            "ml.map",
+            "ml.iou",
             "ml.output_within_tolerance",
             "output.result_consistent"
           ],
@@ -222,6 +228,42 @@
               "x-unit": ""
             },
             {
+              "const": "ml.mse",
+              "description": "Mean squared error, computed client-side from the job output; needs reference_outputs (regression and time_series_forecasting).",
+              "x-kind": "real",
+              "x-unit": ""
+            },
+            {
+              "const": "ml.mae",
+              "description": "Mean absolute error, computed client-side from the job output; needs reference_outputs (regression and time_series_forecasting).",
+              "x-kind": "real",
+              "x-unit": ""
+            },
+            {
+              "const": "ml.r2",
+              "description": "Coefficient of determination R², computed client-side from the job output; needs reference_outputs (regression).",
+              "x-kind": "real",
+              "x-unit": ""
+            },
+            {
+              "const": "ml.mape",
+              "description": "Mean absolute percentage error as a fraction (0.05 = 5 %), computed client-side from the job output; needs reference_outputs (time_series_forecasting).",
+              "x-kind": "real",
+              "x-unit": ""
+            },
+            {
+              "const": "ml.map",
+              "description": "Mean average precision at IoU 0.5 with all-point precision-recall interpolation, computed client-side from the job output; needs reference_outputs (object_detection).",
+              "x-kind": "real",
+              "x-unit": ""
+            },
+            {
+              "const": "ml.iou",
+              "description": "Mean intersection-over-union, computed client-side from the job output; needs reference_outputs (object_detection boxes: mean best-IoU per reference box; pixel_segmentation masks: mean per-mask class IoU).",
+              "x-kind": "real",
+              "x-unit": ""
+            },
+            {
               "const": "ml.output_within_tolerance",
               "description": "1 when every output is within precision_tolerance of precision_reference, 0 otherwise; needs both fields.",
               "x-kind": "real",
@@ -367,7 +409,7 @@
       "type": "string"
     },
     "precision_reference": {
-      "description": "Reference outputs for numerical precision comparison\n(`ml.output_within_tolerance`, SRS-FUNC-016); must be non-empty when\ngiven, requires `precision_tolerance`, and requires a declared\n`use_case`.",
+      "description": "Reference outputs for numerical precision comparison\n(`ml.output_within_tolerance`, SRS-FUNC-016): a list of JSON values\ncompared with `output.outputs` element-wise within `precision_tolerance`\n(nested arrays to any depth). Must be non-empty when given, requires\n`precision_tolerance`, and requires a declared `use_case`.",
       "items": true,
       "minItems": 1,
       "type": [
@@ -385,7 +427,7 @@
       ]
     },
     "reference_outputs": {
-      "description": "Reference outputs for client-side `ml.*` accuracy evaluation\n(`ml.accuracy`, `ml.f1_score`, `ml.recall`, `ml.precision`); must be\nnon-empty when given, and requires a declared `use_case`.",
+      "description": "Reference outputs for client-side `ml.*` accuracy evaluation\n(SRS-FUNC-017): one entry per input item, with the same per-entry shape\nas `output.outputs` for the workload's output type —\n`classification_labels` `{label, confidence}`, `bounding_boxes` an\narray of `{label, confidence, x, y, w, h}`, `segmentation_masks` a\nbase64-encoded PNG, `regression_values` a number,\n`timeseries_predictions` an array of numbers. In a reference entry\n`confidence` is ignored and may be omitted. Must be non-empty when\ngiven, requires a declared `use_case`, and is validated against that\nshape at load time.",
       "items": true,
       "minItems": 1,
       "type": [

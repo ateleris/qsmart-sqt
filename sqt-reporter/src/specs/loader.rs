@@ -217,15 +217,23 @@ pub(crate) struct RawTestSpec {
     #[schemars(length(min = 1))]
     constraints: Vec<RawConstraint>,
     /// Reference outputs for client-side `ml.*` accuracy evaluation
-    /// (`ml.accuracy`, `ml.f1_score`, `ml.recall`, `ml.precision`); must be
-    /// non-empty when given, and requires a declared `use_case`.
+    /// (SRS-FUNC-017): one entry per input item, with the same per-entry shape
+    /// as `output.outputs` for the workload's output type —
+    /// `classification_labels` `{label, confidence}`, `bounding_boxes` an
+    /// array of `{label, confidence, x, y, w, h}`, `segmentation_masks` a
+    /// base64-encoded PNG, `regression_values` a number,
+    /// `timeseries_predictions` an array of numbers. In a reference entry
+    /// `confidence` is ignored and may be omitted. Must be non-empty when
+    /// given, requires a declared `use_case`, and is validated against that
+    /// shape at load time.
     #[serde(default)]
     #[schemars(length(min = 1))]
     reference_outputs: Option<Vec<serde_json::Value>>,
     /// Reference outputs for numerical precision comparison
-    /// (`ml.output_within_tolerance`, SRS-FUNC-016); must be non-empty when
-    /// given, requires `precision_tolerance`, and requires a declared
-    /// `use_case`.
+    /// (`ml.output_within_tolerance`, SRS-FUNC-016): a list of JSON values
+    /// compared with `output.outputs` element-wise within `precision_tolerance`
+    /// (nested arrays to any depth). Must be non-empty when given, requires
+    /// `precision_tolerance`, and requires a declared `use_case`.
     #[serde(default)]
     #[schemars(length(min = 1))]
     precision_reference: Option<Vec<serde_json::Value>>,
@@ -320,6 +328,11 @@ fn parse_use_case(s: &str) -> anyhow::Result<WorkloadType> {
              pixel_segmentation, classification, regression, time_series_forecasting"
         ),
     }
+}
+
+/// The wire names of a list of workload types, comma-separated.
+fn workload_list(workloads: &[WorkloadType]) -> String {
+    workloads.iter().map(crate::report::workload_name).collect::<Vec<_>>().join(", ")
 }
 
 // ---------------------------------------------------------------------------
@@ -639,6 +652,14 @@ fn convert_spec(
     if raw.reference_outputs.as_ref().is_some_and(Vec::is_empty) {
         errors.push(format!("reference_outputs in spec '{uid}' must not be empty"));
     }
+    if let Some(workload) = &declared
+        && let Some(reference) = raw.reference_outputs.as_ref()
+        && !reference.is_empty()
+        && let Err(reason) =
+            crate::accuracy::validate_reference_outputs(workload.output_type(), reference)
+    {
+        errors.push(format!("reference_outputs in spec '{uid}': {reason}"));
+    }
     if raw.precision_reference.as_ref().is_some_and(Vec::is_empty) {
         errors.push(format!("precision_reference in spec '{uid}' must not be empty"));
     }
@@ -744,7 +765,27 @@ fn convert_spec(
         }
 
         match Constraint::from_name(metric, op, value) {
-            Some(constraint) => constraints.push(constraint),
+            Some(constraint) => {
+                let name = constraint.metric_name();
+                match (&declared, constraint.applicable_workloads()) {
+                    (Some(workload), Some(workloads)) if !workloads.contains(workload) => {
+                        errors.push(format!(
+                            "constraint[{i}] in spec '{uid}' constrains '{name}', which does not \
+                             apply to workload type {}; it applies to {}",
+                            crate::report::workload_name(workload),
+                            workload_list(workloads)
+                        ));
+                    }
+                    (None, Some(workloads)) => {
+                        errors.push(format!(
+                            "constraint[{i}] in spec '{uid}' constrains '{name}', which applies \
+                             only to {}; declare the use_case it belongs to",
+                            workload_list(workloads)
+                        ));
+                    }
+                    _ => constraints.push(constraint),
+                }
+            }
             None => {
                 errors
                     .push(format!("unknown metric '{metric}' in constraint[{i}] of spec '{uid}'"));
@@ -1932,8 +1973,9 @@ constraints:
     fn ml_constraints_require_their_reference_data() {
         // An accuracy constraint without reference labels loads: the run
         // records it as failing with an explanatory message (SRS-FUNC-017).
-        let accuracy = spec_with_extra("ml.accuracy", "gte", "0.9", "");
-        let spec = parse_yaml(&accuracy).expect("ml.accuracy without reference_outputs loads");
+        let accuracy = "requirement_uid: REQ-UNIT\nuse_case: classification\nconstraints:\n  \
+             - metric: ml.accuracy\n    operator: gte\n    value: 0.9\n";
+        let spec = parse_yaml(accuracy).expect("ml.accuracy without reference_outputs loads");
         assert!(spec.reference_outputs.is_none());
 
         let tolerance = spec_with_extra("ml.output_within_tolerance", "eq", "1", "");
@@ -1950,9 +1992,11 @@ constraints:
         let msg = format!("{:#}", parse_yaml(&no_tolerance).unwrap_err());
         assert!(msg.contains("precision_tolerance"), "{msg}");
 
-        let ok_accuracy =
-            spec_with_extra("ml.accuracy", "gte", "0.9", "reference_outputs: [0, 1]\n");
-        parse_yaml(&ok_accuracy).expect("ml.accuracy with reference_outputs loads");
+        let ok_accuracy = "requirement_uid: REQ-UNIT\nuse_case: classification\n\
+             reference_outputs:\n  - {label: cat, confidence: 0.9}\n  \
+             - {label: dog, confidence: 0.8}\nconstraints:\n  \
+             - metric: ml.accuracy\n    operator: gte\n    value: 0.9\n";
+        parse_yaml(ok_accuracy).expect("ml.accuracy with reference_outputs loads");
         let ok_tolerance = spec_with_extra(
             "ml.output_within_tolerance",
             "eq",
@@ -1960,6 +2004,84 @@ constraints:
             "precision_reference: [1.0]\nprecision_tolerance: 0.01\n",
         );
         parse_yaml(&ok_tolerance).expect("ml.output_within_tolerance with references loads");
+    }
+
+    /// A metric that does not apply to the declared workload type is refused
+    /// at load time (#151); every applicable workload accepts it.
+    /// Verifies: SRS-FUNC-003, SRS-FUNC-017
+    #[test]
+    fn metric_not_applicable_to_the_workload_type_is_refused_at_load() {
+        let cases = [
+            ("regression", "ml.accuracy"),
+            ("classification", "ml.mse"),
+            ("regression", "ml.mape"),
+            ("pixel_segmentation", "ml.map"),
+            ("classification", "ml.iou"),
+            ("time_series_forecasting", "ml.r2"),
+        ];
+        for (use_case, metric) in cases {
+            let yaml = format!(
+                "requirement_uid: REQ-UNIT\nuse_case: {use_case}\nconstraints:\n  \
+                 - metric: {metric}\n    operator: gte\n    value: 0.5\n"
+            );
+            let err = parse_yaml(&yaml).expect_err(metric);
+            let msg = format!("{err:#}");
+            assert!(msg.contains(metric), "{metric}: {msg}");
+            assert!(msg.contains("does not apply"), "{metric}: {msg}");
+            assert!(msg.contains(use_case), "{metric}: {msg}");
+        }
+
+        // A workload-specific metric in a fan-out spec has no single workload
+        // type; it is refused with a message to declare the use_case.
+        let fan_out = "requirement_uid: REQ-UNIT\nconstraints:\n  \
+                       - metric: ml.accuracy\n    operator: gte\n    value: 0.5\n";
+        let msg = format!("{:#}", parse_yaml(fan_out).unwrap_err());
+        assert!(msg.contains("declare the use_case"), "{msg}");
+
+        // ml.iou applies to both object detection and pixel segmentation.
+        for use_case in ["object_detection", "pixel_segmentation"] {
+            let yaml = format!(
+                "requirement_uid: REQ-UNIT\nuse_case: {use_case}\nconstraints:\n  \
+                 - metric: ml.iou\n    operator: gte\n    value: 0.5\n"
+            );
+            parse_yaml(&yaml).unwrap_or_else(|e| panic!("{use_case}: {e:#}"));
+        }
+    }
+
+    /// `reference_outputs` must match the per-entry shape of the workload
+    /// type's output type (#151); a wrong shape is refused at load time.
+    /// Verifies: SRS-FUNC-003, SRS-FUNC-017
+    #[test]
+    fn reference_outputs_must_match_the_workload_output_shape() {
+        let valid = [
+            ("classification", "reference_outputs: [{label: cat, confidence: 0.9}]\n"),
+            ("image_classification", "reference_outputs: [{label: cat}]\n"),
+            ("regression", "reference_outputs: [1.0, 2.0]\n"),
+            ("time_series_forecasting", "reference_outputs: [[1.0, 2.0], [3.0]]\n"),
+            ("object_detection", "reference_outputs: [[{label: car, x: 0, y: 0, w: 1, h: 1}]]\n"),
+        ];
+        for (use_case, reference) in valid {
+            let yaml = format!(
+                "requirement_uid: REQ-REF\nuse_case: {use_case}\n{reference}constraints:\n  \
+                 - metric: return_code\n    operator: eq\n    value: 0\n"
+            );
+            parse_yaml(&yaml).unwrap_or_else(|e| panic!("{use_case}: {e:#}"));
+        }
+        let invalid = [
+            ("classification", "reference_outputs: [0, 1]\n"),
+            ("regression", "reference_outputs: [{label: cat, confidence: 0.9}]\n"),
+            ("time_series_forecasting", "reference_outputs: [1.0]\n"),
+            ("object_detection", "reference_outputs: [1]\n"),
+        ];
+        for (use_case, reference) in invalid {
+            let yaml = format!(
+                "requirement_uid: REQ-REF\nuse_case: {use_case}\n{reference}constraints:\n  \
+                 - metric: return_code\n    operator: eq\n    value: 0\n"
+            );
+            let err = parse_yaml(&yaml).expect_err(use_case);
+            let msg = format!("{err:#}");
+            assert!(msg.contains("reference_outputs[0]"), "{use_case}: {msg}");
+        }
     }
 
     /// Verifies: SRS-FUNC-003, SRS-FUNC-016

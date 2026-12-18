@@ -163,6 +163,28 @@ print them with `sqt-reporter schema config`, `sqt-reporter schema spec` or
 `sqt-reporter schema api-profile` (for example for an editor's YAML language
 server, as the `# yaml-language-server: $schema=...` hints in the examples do).
 
+**Accuracy constraints (SRS-FUNC-017).** The Reporter computes `ml.*` metrics
+client-side from the job's `output.outputs` against `reference_outputs` in the
+spec. The spec must declare the `use_case`, and `reference_outputs` has one
+entry per input item in the same per-entry shape as that workload's
+`output.type` (contract 3.0):
+
+| `use_case` | `reference_outputs` entry | Metrics |
+|---|---|---|
+| `classification`, `image_classification` | `{label: "cat", confidence: 1.0}` (`confidence` optional and ignored) | `ml.accuracy`, `ml.precision`, `ml.recall`, `ml.f1_score` (macro-averaged) |
+| `object_detection` | `[{label: "car", x: 0, y: 0, w: 10, h: 10}]` | `ml.map` (mAP@IoU 0.5, all-point interpolation), `ml.iou` (mean best IoU per reference box) |
+| `pixel_segmentation` | base64-encoded PNG mask | `ml.iou` (mean mask IoU) |
+| `regression` | number | `ml.mse`, `ml.mae`, `ml.r2` |
+| `time_series_forecasting` | `[1.0, 2.0]` (array of numbers) | `ml.mse`, `ml.mae`, `ml.mape` (fraction, 0.05 = 5 %) |
+
+A metric that does not apply to the declared `use_case` — or any
+workload-specific `ml.*` metric in a spec without `use_case` — is refused at
+load time, as is a `reference_outputs` entry of the wrong shape. An output or
+reference that does not parse fails the `ml.*` constraint with a message naming
+the entry and the expected shape (never a silent pass). `precision_reference`
+with `precision_tolerance` is the separate element-wise output-precision check
+of SRS-FUNC-016 (`ml.output_within_tolerance`).
+
 The report and the traceability matrix both carry the run's provenance (SQT
 version, Runner version/target/OS/toolchain, project name/version and the
 effective config); the matrix lists every declared requirement and every
