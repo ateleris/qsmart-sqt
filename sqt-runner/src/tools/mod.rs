@@ -6,6 +6,7 @@
 pub mod analysis_cache;
 pub mod asan;
 pub mod binary_size;
+pub mod build_cache;
 pub mod coverage;
 pub mod gprof;
 pub mod output_capture;

@@ -20,9 +20,9 @@ use crate::{
     config::{BinaryConfig, BuildConfig, ToolConfig},
     docker::{self, DockerRun, Mount, shell_quote},
     tools::{
-        analysis_cache::{self, AnalysisCache},
-        asan, binary_size, coverage, gprof, output_capture, repetition, run_binary, sonarqube,
-        static_analysis, valgrind,
+        analysis_cache::{self, AnalysisCache, FileKeyCache},
+        asan, binary_size, build_cache, coverage, gprof, output_capture, repetition, run_binary,
+        sonarqube, static_analysis, valgrind,
     },
 };
 
@@ -53,6 +53,9 @@ pub struct DockerExecutor {
     sonar_cache: AnalysisCache<(i64, i64)>,
     /// Last Docker readiness check of `/health`, with the time it ran (#148).
     health_cache: std::sync::Mutex<Option<(Instant, std::result::Result<(), String>)>>,
+    /// File content hashes remembered per `(path, size, mtime)`, so neither a
+    /// binary nor an unchanged source is re-read every job (#149).
+    file_keys: FileKeyCache,
 }
 
 /// Canonicalise a client-supplied job `input` path and check that it lies under
@@ -163,6 +166,7 @@ impl DockerExecutor {
             static_cache: AnalysisCache::default(),
             sonar_cache: AnalysisCache::default(),
             health_cache: std::sync::Mutex::new(None),
+            file_keys: FileKeyCache::default(),
         }
     }
 
@@ -251,9 +255,11 @@ impl DockerExecutor {
             working_dir: Some(source_dir.display().to_string()),
             timeout: compile_timeout,
             env: vec![],
+            ulimit_nofile: None,
         };
 
-        let out = docker::run_container(&spec).context("compile step: docker execution failed")?;
+        let out =
+            docker::run_container(&spec).map_err(|e| classify_compile_error(e, compile_timeout))?;
         if out.exit_code != 0 {
             return Err(BuildFailed(format!(
                 "compilation failed (exit {}): {}",
@@ -264,6 +270,18 @@ impl DockerExecutor {
         }
 
         Ok(output)
+    }
+}
+
+/// Turn a failed compile container into the job error (#149): a compile
+/// that outlasts `compile_timeout_secs` is a build failure of the binary under
+/// test (`EXECUTION_ERROR`), every other docker failure keeps its own kind
+/// (`INFRASTRUCTURE_ERROR`, `OutputLimitExceeded`, `Cancelled`).
+fn classify_compile_error(error: anyhow::Error, compile_timeout: Duration) -> anyhow::Error {
+    if super::is_container_timeout(&error) {
+        BuildFailed(format!("compilation timed out after {}s", compile_timeout.as_secs())).into()
+    } else {
+        error.context("compile step: docker execution failed")
     }
 }
 
@@ -396,8 +414,38 @@ impl LifecycleBackend for DockerExecutor {
     /// Phase 1: resolve the binary to run (compile in build mode, else use the
     /// pre-built one) and the input path for this job.
     fn prepare(&self, ctx: &JobContext) -> Result<Self::Prepared> {
-        let binary_config = if self.build_config.is_some() {
-            let binary_path = self.compile(ctx.request, ctx.workspace)?;
+        let binary_config = if let Some(build) = self.build_config.as_ref() {
+            let output = ctx.workspace.join("binary");
+            let lib_name = Path::new(&build.engine_lib)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("libengine.so");
+            let flags = instrumentation_flags(&ctx.request.instrumentation);
+            let key = match build_cache::key(&self.file_keys, build, flags) {
+                Ok(key) => Some(key),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %format!("{e:#}"),
+                        "cannot key the build cache, compiling uncached"
+                    );
+                    None
+                }
+            };
+            let cache_root =
+                ctx.workspace.parent().map(|root| root.join(build_cache::CACHE_DIR_NAME));
+            let reused = match (key.as_deref(), cache_root.as_deref()) {
+                (Some(key), Some(root)) => build_cache::restore(root, key, ctx.workspace, lib_name),
+                _ => false,
+            };
+            let binary_path = if reused {
+                output
+            } else {
+                let output = self.compile(ctx.request, ctx.workspace)?;
+                if let (Some(key), Some(root)) = (key.as_deref(), cache_root.as_deref()) {
+                    build_cache::store(root, key, ctx.workspace, lib_name);
+                }
+                output
+            };
             let mut bc = self.binary_config.clone();
             bc.path = binary_path.display().to_string();
             // Ensure the engine lib (copied to workspace) is findable at runtime.
@@ -483,8 +531,16 @@ impl LifecycleBackend for DockerExecutor {
             instrumentation_tool(
                 ran_ok,
                 "valgrind",
-                valgrind::collect(image, binary_config, workspace, TOOL_TIMEOUT),
+                valgrind::collect(
+                    image,
+                    binary_config,
+                    input,
+                    workspace,
+                    TOOL_TIMEOUT,
+                    config.valgrind_nofile_limit,
+                ),
             )?
+            .flatten()
             .map(|leaks| {
                 tracing::info!(leaked_bytes = leaks, "valgrind complete");
                 #[expect(
@@ -552,52 +608,65 @@ impl LifecycleBackend for DockerExecutor {
             }
         };
 
-        // --- Per-binary analyses: once per binary, then reused (#105) -------
+        // --- Per-content analyses: once per content, then reused (#105) ------
+        // Each key is computed only when its tool is configured (#149): no
+        // hashing of the binary or the source directory for a job that runs no
+        // cached analysis.
         let analysed_file = self.analysed_file();
-        let analysis_key = match analysis_cache::file_key(Path::new(analysed_file)) {
-            Ok(key) => Some(key),
-            Err(e) => {
-                tracing::warn!("cannot key the per-binary analyses, running them uncached: {e:#}");
-                None
-            }
-        };
 
         // --- Optional: SonarQube ---------------------------------------------
-        let sonar_issues =
-            if let (Some(url), Some(token)) = (&config.sonar_url, &config.sonar_token) {
-                let project_key = Path::new(&binary_config.path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&binary_config.path);
-
-                match self.sonar_cache.get_or_run(analysis_key.as_deref(), || {
-                    tracing::info!(url = %url, project_key = %project_key, "querying sonarqube");
-                    sonarqube::collect(
-                        url,
-                        token,
-                        project_key,
-                        config.sonar_connect_timeout,
-                        config.sonar_request_timeout,
-                        deadline,
-                    )
-                }) {
-                    Ok((critical, major)) => {
-                        tracing::info!(critical, major, "sonarqube complete");
-                        Some((critical, major))
-                    }
-                    Err(e) if crate::docker::is_cancelled_error(&e) => return Err(e),
-                    Err(e) => {
-                        tracing::warn!("sonarqube failed, skipping static metrics: {e:#}");
-                        None
-                    }
+        let sonar_issues = if let (Some(url), Some(token)) =
+            (&config.sonar_url, &config.sonar_token)
+        {
+            let project_key = sonar_project_key(
+                config.sonar_project_key.as_deref(),
+                self.build_config.as_ref().map(|b| b.source.as_str()),
+                &self.binary_config.path,
+            );
+            let key = match self.file_keys.key(Path::new(analysed_file)) {
+                Ok(file_key) => Some(format!("{url}\0{project_key}\0{file_key}")),
+                Err(e) => {
+                    tracing::warn!("cannot key the sonarqube result, running it uncached: {e:#}");
+                    None
                 }
-            } else {
-                None
             };
+
+            match self.sonar_cache.get_or_run(key.as_deref(), || {
+                tracing::info!(url = %url, project_key = %project_key, "querying sonarqube");
+                sonarqube::collect(
+                    url,
+                    token,
+                    &project_key,
+                    config.sonar_connect_timeout,
+                    config.sonar_request_timeout,
+                    deadline,
+                )
+            }) {
+                Ok((critical, major)) => {
+                    tracing::info!(critical, major, "sonarqube complete");
+                    Some((critical, major))
+                }
+                Err(e) if crate::docker::is_cancelled_error(&e) => return Err(e),
+                Err(e) => {
+                    tracing::warn!("sonarqube failed, skipping static metrics: {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         // --- Optional: static analysis ---------------------------------------
         let static_warnings = if let Some(ref image) = config.static_image {
-            match self.static_cache.get_or_run(analysis_key.as_deref(), || {
+            let analysed_dir = Path::new(analysed_file).parent().unwrap_or(Path::new("/"));
+            let key = match analysis_cache::directory_key(&self.file_keys, analysed_dir) {
+                Ok(dir_key) => Some(format!("{image}\0{dir_key}")),
+                Err(e) => {
+                    tracing::warn!("cannot key the static analysis, running it uncached: {e:#}");
+                    None
+                }
+            };
+            match self.static_cache.get_or_run(key.as_deref(), || {
                 tracing::info!(image = %image, file = %analysed_file, "running static analysis");
                 static_analysis::collect(image, analysed_file, workspace, TOOL_TIMEOUT)
             }) {
@@ -711,6 +780,7 @@ impl LifecycleBackend for DockerExecutor {
                 working_dir: None,
                 timeout: Duration::from_mins(1),
                 env: vec![],
+                ulimit_nofile: None,
             };
             let out = docker::run_container(&spec).context("clearing the workspace")?;
             anyhow::ensure!(out.exit_code == 0, "rm exited with code {}", out.exit_code);
@@ -739,12 +809,40 @@ fn instrumentation_tool<T>(
         // after a failed primary run where the tool's own error is only a
         // warning (#148).
         Err(e) if crate::docker::is_cancelled_error(&e) => Err(e),
+        // The contract says a measurement tool that exceeds its own time bound
+        // reports its metric as null, not as a job failure (#149).
+        Err(e) if super::is_container_timeout(&e) => {
+            tracing::warn!(
+                tool,
+                error = %format!("{e:#}"),
+                "the tool exceeded its time bound; its metric is null"
+            );
+            Ok(None)
+        }
         Err(e) if ran_ok => Err(ToolFailed { tool, message: format!("{e:#}") }.into()),
         Err(e) => {
             tracing::warn!("{tool} failed after a failed run, the job reports no figure: {e:#}");
             Ok(None)
         }
     }
+}
+
+/// The `SonarQube` project key the issue counts are queried for (#149): the
+/// configured key when there is one, else a stable key hashed from the source
+/// path in build mode (so two projects built by the same Runner do not all
+/// write to the literal `binary`), else the pre-built binary's file name.
+fn sonar_project_key(
+    configured: Option<&str>,
+    build_source: Option<&str>,
+    binary_path: &str,
+) -> String {
+    if let Some(key) = configured.map(str::trim).filter(|key| !key.is_empty()) {
+        return key.to_string();
+    }
+    if let Some(source) = build_source {
+        return format!("sqt-{}", analysis_cache::short_hash(source));
+    }
+    Path::new(binary_path).file_name().and_then(|n| n.to_str()).unwrap_or(binary_path).to_string()
 }
 
 /// Time left until `deadline`; zero once it has passed.
@@ -791,9 +889,11 @@ fn run_repeated(
         }
         Ok(left)
     };
-    // A run that fails once the deadline has passed was stopped by it.
+    // Only a container the time bound stopped is a timeout; a failure that
+    // happens after the deadline is classified by what actually happened
+    // (#149).
     let timed_out = |e: anyhow::Error, what: &str, i: u32, of: u32| {
-        if time_left(deadline).is_zero() {
+        if super::is_container_timeout(&e) {
             anyhow::Error::new(TimedOut(format!(
                 "timeout of {}s exceeded during {what} run {i} of {of}: {e:#}",
                 ctx.timeout.as_secs()
@@ -806,18 +906,19 @@ fn run_repeated(
         run_once(budget("warm-up", i, warmup)?).map_err(|e| timed_out(e, "warm-up", i, warmup))?;
     }
     let mut runs: Vec<run_binary::RunBinaryOutput> = Vec::new();
+    let mut items_per_run: Vec<usize> = Vec::new();
     let mut outputs_identical = true;
     for i in 1..=repetitions {
         let mut run = run_once(budget("measured", i, repetitions)?)
             .map_err(|e| timed_out(e, "measured", i, repetitions))?;
+        items_per_run.push(output_capture::output_count(&run.stdout));
         if let Some(first) = runs.first() {
             outputs_identical &= run.stdout == first.stdout;
             run.stdout = Vec::new();
         }
         runs.push(run);
     }
-    let items = runs.first().map_or(1, |r| output_capture::output_count(&r.stdout));
-    Ok(repetition::combine(&runs, &request.mode, items, outputs_identical))
+    Ok(repetition::combine(&runs, &request.mode, &items_per_run, outputs_identical))
 }
 
 /// The number of CPUs `cpu.avg_normalized_pct` is normalised by, in this
@@ -1071,11 +1172,13 @@ mod tests {
             ToolConfig {
                 run_image: Some("sqt-run:latest".into()),
                 valgrind_image: None,
+                valgrind_nofile_limit: None,
                 coverage_image: None,
                 sonar_url: None,
                 sonar_token: None,
                 sonar_connect_timeout: Duration::from_secs(5),
                 sonar_request_timeout: Duration::from_secs(10),
+                sonar_project_key: None,
                 static_image: None,
             },
             sqt_types::HardwareInfo::default(),
@@ -1122,6 +1225,44 @@ mod tests {
         assert_eq!(error.details.unwrap()["tool"], "valgrind");
         assert!(instrumentation_tool(false, "valgrind", broken()).unwrap().is_none());
         assert_eq!(instrumentation_tool(true, "valgrind", Ok(3)).unwrap(), Some(3));
+    }
+
+    /// A tool that exceeds its own time bound reports its metric as null; it
+    /// does not fail the job with `TOOL_ERROR` (contract, `timeout_secs`,
+    /// #149).
+    /// Verifies: SRS-REL-002, SRS-REL-003
+    #[test]
+    fn a_tool_timeout_is_a_null_metric_not_a_tool_error() {
+        let timed_out = || -> Result<u64> {
+            Err(anyhow::Error::new(crate::docker::ContainerTimedOut {
+                container: "sqt-1".into(),
+                timeout: Duration::from_mins(10),
+            }))
+        };
+        assert_eq!(instrumentation_tool(true, "valgrind", timed_out()).unwrap(), None);
+        assert_eq!(instrumentation_tool(false, "lcov", timed_out()).unwrap(), None);
+    }
+
+    /// The `SonarQube` project key is per-project in build mode (#149): the
+    /// configured key when given, else a stable hash of the source path, so
+    /// two projects built by the same Runner do not both use `binary`.
+    /// Verifies: SRS-FUNC-005, SRS-INST-001
+    #[test]
+    fn sonar_project_key_is_stable_per_project() {
+        assert_eq!(
+            sonar_project_key(Some(" my-project "), Some("/src/a.cpp"), "/w/binary"),
+            "my-project"
+        );
+        let a = sonar_project_key(None, Some("/src/a.cpp"), "/w/binary");
+        let b = sonar_project_key(None, Some("/src/b.cpp"), "/w/binary");
+        assert_ne!(a, "binary");
+        assert_eq!(a, sonar_project_key(None, Some("/src/a.cpp"), "/other/binary"));
+        assert_ne!(a, b, "different sources are different projects");
+        assert!(a.starts_with("sqt-"), "{a}");
+        // A pre-built binary keeps its own file name as project key.
+        assert_eq!(sonar_project_key(None, None, "/opt/bin/my-app"), "my-app");
+        // A blank configured key falls back to the derived one.
+        assert_eq!(sonar_project_key(Some("  "), None, "/opt/bin/app"), "app");
     }
 
     fn request(repetitions: u32, warmup: Option<u32>, mode: MeasurementMode) -> JobRequest {
@@ -1261,11 +1402,50 @@ mod tests {
         let err = run_repeated(&ctx, deadline_after(ctx.timeout).unwrap(), |budget| {
             // As run_container does: the container is killed when its budget ends.
             std::thread::sleep(budget);
-            anyhow::bail!("docker container 'sqt-1' timed out after {:.1}s", budget.as_secs_f64())
+            Err(anyhow::Error::new(crate::docker::ContainerTimedOut {
+                container: "sqt-1".into(),
+                timeout: budget,
+            }))
         })
         .expect_err("the first run outlasts the timeout");
         assert!(is_timeout(&err), "{err:#}");
         assert!(format!("{err:#}").contains("during measured run 1 of 2"), "{err:#}");
+    }
+
+    /// A failure that happens only after the deadline is classified by what
+    /// actually happened, not turned into a timeout (#149).
+    /// Verifies: SRS-PERF-004, SRS-REL-003
+    #[test]
+    fn a_failure_after_the_deadline_is_not_a_timeout() {
+        let req = request(2, None, MeasurementMode::Latency);
+        let workspace = std::env::temp_dir();
+        let ctx =
+            JobContext { request: &req, workspace: &workspace, timeout: Duration::from_millis(10) };
+        let err = run_repeated(&ctx, deadline_after(ctx.timeout).unwrap(), |_| {
+            std::thread::sleep(Duration::from_millis(20));
+            anyhow::bail!("docker run failed: no such image")
+        })
+        .expect_err("the run fails");
+        assert!(!is_timeout(&err), "not a timeout: {err:#}");
+        assert!(format!("{err:#}").contains("no such image"), "{err:#}");
+    }
+
+    /// Throughput counts the items of every measured run, not the first
+    /// run's count scaled to all runs (#149).
+    /// Verifies: SRS-FUNC-005, SRS-INST-001
+    #[test]
+    fn throughput_uses_every_measured_runs_item_count() {
+        let req = request(2, None, MeasurementMode::Throughput);
+        let workspace = std::env::temp_dir();
+        let ctx =
+            JobContext { request: &req, workspace: &workspace, timeout: Duration::from_mins(1) };
+        let mut outputs = vec!["[1,2]", "[1,2,3,4]"].into_iter();
+        let r = run_repeated(&ctx, deadline_after(ctx.timeout).unwrap(), |_| {
+            Ok(fake_run(500.0, outputs.next().unwrap()))
+        })
+        .unwrap();
+        // 2 + 4 items in 500 + 500 ms.
+        assert_eq!(r.throughput_fps, Some(6.0));
     }
 
     /// Verifies: SRS-FUNC-005, SRS-INST-001
@@ -1373,11 +1553,13 @@ mod tests {
             ToolConfig {
                 run_image: None,
                 valgrind_image: None,
+                valgrind_nofile_limit: None,
                 coverage_image: None,
                 sonar_url: None,
                 sonar_token: None,
                 sonar_connect_timeout: Duration::from_secs(5),
                 sonar_request_timeout: Duration::from_secs(10),
+                sonar_project_key: None,
                 static_image: None,
             },
             sqt_types::HardwareInfo::default(),
@@ -1390,5 +1572,29 @@ mod tests {
         assert!(format!("{err:#}").contains("no run image"), "{err:#}");
         let err = LifecycleBackend::health(&executor).expect_err("not ready without a run image");
         assert!(format!("{err:#}").contains("no run image"), "{err:#}");
+    }
+    /// A compile that outlasts `compile_timeout_secs` fails the job with
+    /// `EXECUTION_ERROR`, not `INFRASTRUCTURE_ERROR` (#149).
+    /// Verifies: SRS-FUNC-005, SRS-REL-003
+    #[test]
+    fn a_compile_timeout_is_an_execution_error() {
+        let timeout_error = anyhow::Error::new(crate::docker::ContainerTimedOut {
+            container: "sqt-1".into(),
+            timeout: Duration::from_mins(5),
+        });
+        let err = classify_compile_error(timeout_error, Duration::from_mins(5));
+        let job_error = super::super::job_error(&err);
+        assert_eq!(job_error.code, sqt_types::JobErrorCode::ExecutionError, "{job_error:?}");
+        assert!(job_error.message.contains("timed out"), "{}", job_error.message);
+        // A compile that simply failed is still an execution error too, while
+        // an unrelated infrastructure failure keeps its own code.
+        let failed = anyhow::Error::new(BuildFailed("compilation failed (exit 1)".into()));
+        assert_eq!(super::super::job_error(&failed).code, sqt_types::JobErrorCode::ExecutionError);
+        let infra =
+            classify_compile_error(anyhow::anyhow!("daemon unreachable"), Duration::from_mins(5));
+        assert_eq!(
+            super::super::job_error(&infra).code,
+            sqt_types::JobErrorCode::InfrastructureError
+        );
     }
 }

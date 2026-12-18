@@ -46,6 +46,7 @@ pub fn collect(image: &str, binary: &str, workspace: &Path, timeout: Duration) -
         working_dir: Some(workspace.display().to_string()),
         timeout,
         env: vec![],
+        ulimit_nofile: None,
     };
     let out = docker::run_container(&spec).context("gprof: docker execution failed")?;
     if out.exit_code != 0 {

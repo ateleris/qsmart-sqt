@@ -69,6 +69,7 @@ docker:
       image: ubuntu:latest
     # valgrind:                      # optional; enables instrumentation: valgrind (memory.leaks_bytes)
     #   image: sqt-valgrind:latest
+    #   nofile_limit: 1024           # container --ulimit nofile=N:N; default 1024 (higher makes valgrind abort)
     # coverage:                      # optional; with build:, enables instrumentation: coverage
     #   image: sqt-coverage:latest
     # sonarqube:                     # optional; enables static.critical_issues / static.major_issues
@@ -76,6 +77,7 @@ docker:
     #   token_env: SONAR_TOKEN       # default: SONAR_TOKEN
     #   connect_timeout_secs: 5      # connect timeout of a query; default 5 s
     #   request_timeout_secs: 10     # overall timeout of one request; default 10 s, capped by the job deadline
+    #   project_key: my-project      # project key; default: binary name, or a hash of the source path in build mode
     # static_analysis:               # optional; enables static.warnings metric
     #   image: sqt-static:latest
 
@@ -92,7 +94,8 @@ docker:
   #   cpus: 4                    # docker --cpus; default: unset (no quota — a quota
   #                              # below the core count distorts time and cpu figures)
 
-  # build:                           # optional; compile from source before each job
+  # build:                           # optional; compile from source before each job (a successful build is
+  #                                  # cached under <workspace>/.build-cache when sources and config are unchanged)
   #   image: gcc:14-bookworm         # compiler Docker image
   #   source: src/main.cpp
   #   engine_lib: lib/libengine.so   # ML-L engine .so to link and copy into workspace

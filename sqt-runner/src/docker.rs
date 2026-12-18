@@ -11,7 +11,7 @@ use std::{
     fmt::Write as _,
     io::Read,
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Command, ExitStatus, Output, Stdio},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -43,6 +43,11 @@ const REMOVE_ATTEMPTS: u32 = 3;
 /// Pause between the retries of `docker rm -f` (#148).
 const REMOVE_RETRY_DELAY: Duration = Duration::from_millis(200);
 
+/// How often the wait for a container checks the job's cancellation flag.
+/// The container's own exit wakes the wait at once (a channel, not a poll), so
+/// this interval adds no latency to the measured wall clock (#149).
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
 /// The job a blocking thread is executing: its cancellation flag and the
 /// deterministic prefix of the names of its containers (#63, #148).
 struct JobScope {
@@ -71,6 +76,33 @@ impl std::fmt::Display for Cancelled {
 }
 
 impl std::error::Error for Cancelled {}
+
+/// A container outlived the time bound of its run and was killed (#149). The
+/// error is typed so callers classify it by what happened: a job run that
+/// outlasts `timeout_secs` ends `timed_out`, a compile that outlasts
+/// `compile_timeout_secs` fails as `EXECUTION_ERROR`, and a measurement tool
+/// that outlasts its own bound reports its metric as `null` (contract,
+/// `timeout_secs`).
+#[derive(Debug)]
+pub struct ContainerTimedOut {
+    /// The container that was killed.
+    pub container: String,
+    /// The bound it outlasted.
+    pub timeout: Duration,
+}
+
+impl std::fmt::Display for ContainerTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "docker container '{}' timed out after {:.1}s",
+            self.container,
+            self.timeout.as_secs_f64()
+        )
+    }
+}
+
+impl std::error::Error for ContainerTimedOut {}
 
 /// Run `f` with `flag` as the cancellation flag of every [`run_container`]
 /// call it makes on this thread, and `job_id` naming the containers this job
@@ -362,6 +394,10 @@ pub struct DockerRun {
     pub timeout: Duration,
     /// Environment variables passed to the container via `-e`.
     pub env: Vec<(String, String)>,
+    /// When set, the file-descriptor limit (`--ulimit nofile=N:N`) of the
+    /// container. Valgrind aborts with a `Private file creation failed` error
+    /// when Docker's default limit is absurdly high (#149).
+    pub ulimit_nofile: Option<u64>,
 }
 
 impl DockerRun {
@@ -392,6 +428,10 @@ impl DockerRun {
         if let Some(cpus) = settings.cpus {
             args.push("--cpus".into());
             args.push(cpus.to_string());
+        }
+        if let Some(nofile) = self.ulimit_nofile {
+            args.push("--ulimit".into());
+            args.push(format!("nofile={nofile}:{nofile}"));
         }
         for mount in Mount::merged(&self.volumes) {
             let mode = if mount.read_only { ":ro" } else { "" };
@@ -439,10 +479,19 @@ pub struct DockerOutput {
 
 /// Execute `docker run --rm` with the given spec and capture output.
 ///
-/// Enforces the timeout by polling with `try_wait` and sending `docker kill`
-/// followed by `SIGKILL` to the CLI process when the deadline is exceeded.
-/// The same happens when the job is cancelled (see [`with_job`]); the error
-/// is then [`Cancelled`].
+/// The `docker run` process is waited on by a thread and its exit wakes the
+/// wait at once over a channel, so the wall clock of a run is exact — not a
+/// poll tick's resolution (#149). The timeout is still enforced: at the
+/// deadline the container is killed (`docker kill`, then `SIGKILL` to the CLI
+/// process) and [`ContainerTimedOut`] returned, unless the CLI had already
+/// exited before the kill — an exit status known before the kill is the run's
+/// own result, not a timeout. The same happens when the job is cancelled (see
+/// [`with_job`]); the error is then [`Cancelled`].
+///
+/// The deadline starts when the `docker run` call starts, so container
+/// creation and start-up before the binary runs are charged to `timeout`;
+/// Docker's attached `docker run` gives no signal when the container's process
+/// begins (`METRICS.md`).
 pub fn run_container(spec: &DockerRun) -> Result<DockerOutput> {
     if cancelled() {
         return Err(Cancelled.into());
@@ -477,13 +526,15 @@ pub fn run_container(spec: &DockerRun) -> Result<DockerOutput> {
     );
 
     let start = Instant::now();
+    let deadline = start.checked_add(spec.timeout);
     let limits = output_limits();
     let mut child = cmd
         .spawn()
         .context("failed to execute docker command — is Docker installed and running?")?;
+    let pid = child.id();
 
     // Drain stdout/stderr on separate threads. Pipe buffers are finite:
-    // if we don't read, the child blocks on write and try_wait never fires.
+    // if we don't read, the child blocks on write and its exit never comes.
     // Past the capture limits the pipes are still drained, but the excess is
     // discarded (#146).
     let out_thread =
@@ -491,47 +542,111 @@ pub fn run_container(spec: &DockerRun) -> Result<DockerOutput> {
     let err_thread =
         drain(child.stderr.take().expect("stderr was piped"), limits.max_stderr_bytes, true);
 
-    // Poll for exit, enforcing the hard timeout.
-    let exit_code = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code().unwrap_or(-1),
-            Ok(None) => {}
-            Err(e) => {
-                stop_container(&container_name, &mut child);
-                let _ = out_thread.join();
-                let _ = err_thread.join();
-                return Err(e.into());
-            }
+    let outcome = wait_for_container_process(child, deadline, cancelled, || {
+        stop_container(&container_name, pid);
+    });
+    let out = out_thread.join().unwrap_or_default();
+    let err = err_thread.join().unwrap_or_default();
+    match outcome {
+        WaitOutcome::Exited { code, finished_at } => {
+            let wall_time = finished_at.saturating_duration_since(start);
+            finish_run(spec, &container_name, code, wall_time, out, err, limits)
         }
-        if cancelled() {
-            tracing::info!(container = %container_name, "job cancelled, killing its container");
-            stop_container(&container_name, &mut child);
-            let _ = out_thread.join();
-            let _ = err_thread.join();
-            return Err(Cancelled.into());
-        }
-        if start.elapsed() >= spec.timeout {
+        WaitOutcome::Failed(e) => Err(e.into()),
+        WaitOutcome::Cancelled => Err(Cancelled.into()),
+        WaitOutcome::TimedOut => {
             tracing::warn!(
                 container = %container_name,
                 timeout_secs = spec.timeout.as_secs_f64(),
                 "container exceeded timeout, killing"
             );
-            stop_container(&container_name, &mut child);
-            let _ = out_thread.join();
-            let _ = err_thread.join();
-            bail!(
-                "docker container '{}' timed out after {:.1}s",
-                container_name,
-                spec.timeout.as_secs_f64()
-            );
+            Err(ContainerTimedOut { container: container_name, timeout: spec.timeout }.into())
         }
-        thread::sleep(Duration::from_millis(100));
-    };
-    let wall_time = start.elapsed();
+    }
+}
 
-    let out = out_thread.join().unwrap_or_default();
-    let err = err_thread.join().unwrap_or_default();
-    finish_run(spec, &container_name, exit_code, wall_time, out, err, limits)
+/// How the wait for a `docker run` CLI process ended.
+enum WaitOutcome {
+    /// The CLI exited on its own: its exit code and the instant `wait()` returned.
+    Exited {
+        /// Exit code, or -1 when it ended without one.
+        code: i32,
+        /// When the process was reaped; the wall clock ends here.
+        finished_at: Instant,
+    },
+    /// The deadline passed first; `kill` stopped the container and the CLI.
+    TimedOut,
+    /// The job was cancelled first; `kill` stopped the container and the CLI.
+    Cancelled,
+    /// Waiting on the child failed.
+    Failed(std::io::Error),
+}
+
+/// Wait for the spawned `docker run` process to exit.
+///
+/// The wait is exact: the child is reaped on its own thread and its exit wakes
+/// the channel at once, so the recorded wall clock has no poll quantisation
+/// (#149). `CANCEL_POLL` only bounds how long a cancellation waits to be
+/// noticed. When the deadline passes or the job is cancelled, `kill` stops the
+/// container and the CLI and the waiter is joined. An exit status that was
+/// already available before the kill is the run's own result, not a timeout.
+fn wait_for_container_process(
+    mut child: std::process::Child,
+    deadline: Option<Instant>,
+    is_cancelled: impl Fn() -> bool,
+    kill: impl FnOnce(),
+) -> WaitOutcome {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(std::io::Result<ExitStatus>, Instant)>(1);
+    let waiter = thread::spawn(move || {
+        let status = child.wait();
+        let finished_at = Instant::now();
+        let _ = tx.send((status, finished_at));
+    });
+    loop {
+        let slice = deadline
+            .map_or(CANCEL_POLL, |d| d.saturating_duration_since(Instant::now()).min(CANCEL_POLL));
+        match rx.recv_timeout(slice) {
+            Ok((Ok(status), finished_at)) => {
+                let _ = waiter.join();
+                return WaitOutcome::Exited { code: status.code().unwrap_or(-1), finished_at };
+            }
+            Ok((Err(e), _)) => {
+                kill();
+                let _ = waiter.join();
+                return WaitOutcome::Failed(e);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if is_cancelled() {
+                    tracing::info!("job cancelled, killing its container");
+                    kill();
+                    let _ = waiter.join();
+                    return WaitOutcome::Cancelled;
+                }
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    // An exit that happened before the kill is the run's own
+                    // result, not a timeout (#149).
+                    if let Ok((Ok(status), finished_at)) = rx.try_recv() {
+                        let _ = waiter.join();
+                        return WaitOutcome::Exited {
+                            code: status.code().unwrap_or(-1),
+                            finished_at,
+                        };
+                    }
+                    tracing::warn!("container exceeded timeout, killing");
+                    kill();
+                    let _ = waiter.join();
+                    return WaitOutcome::TimedOut;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                kill();
+                let _ = waiter.join();
+                return WaitOutcome::Failed(std::io::Error::other(
+                    "the waiting thread ended without an exit status",
+                ));
+            }
+        }
+    }
 }
 
 /// Check the captured streams against `limits` and log their size and digest
@@ -611,7 +726,10 @@ fn finish_run(
     Ok(DockerOutput { exit_code, stdout: out.bytes, stderr: err.bytes, wall_time })
 }
 
-/// Send `docker kill` to stop the container, then kill the CLI process.
+/// Send `docker kill` to stop the container, then kill the `docker run` CLI
+/// process (`pid`), whose exit the waiter thread reaps, and remove the
+/// container. A process that had already exited is left alone (`kill` on a
+/// reaped pid fails harmlessly).
 /// Read `pipe` to its end on a thread of its own, keeping at most `cap` bytes:
 /// the head only, or (with `keep_tail`) the first and last half so that the
 /// end of the stream — where GNU time writes its report — is kept too.
@@ -712,7 +830,7 @@ fn preview(bytes: &[u8], max: usize) -> String {
 /// may find no container yet; `docker rm -f` is retried briefly so the
 /// container the daemon goes on to create is removed once it exists, leaving
 /// no orphan behind.
-fn stop_container(container_name: &str, child: &mut Child) {
+fn stop_container(container_name: &str, pid: u32) {
     match docker_command(&["kill", container_name], DOCKER_STOP_TIMEOUT) {
         Ok(out) if out.status.success() => {
             tracing::info!(container = %container_name, "killed container");
@@ -728,14 +846,10 @@ fn stop_container(container_name: &str, child: &mut Child) {
             "docker kill failed"
         ),
     }
-    child.kill().ok();
-    if let Err(e) = wait_child_bounded(child, DOCKER_STOP_TIMEOUT) {
-        tracing::warn!(
-            container = %container_name,
-            error = %format!("{e:#}"),
-            "the docker CLI process did not end"
-        );
-    }
+    // SAFETY: `kill(2)` takes the pid of the child this Runner spawned; the
+    // waiter thread reaps it right after. A pid that already ended fails with
+    // ESRCH and is ignored.
+    let _ = unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) };
     remove_container(container_name);
 }
 
@@ -778,24 +892,6 @@ fn remove_container(container_name: &str) {
             ),
         }
         thread::sleep(REMOVE_RETRY_DELAY);
-    }
-}
-
-/// Wait for `child` to end, killing it once `timeout` elapses (#148).
-fn wait_child_bounded(child: &mut Child, timeout: Duration) -> Result<()> {
-    let deadline = Instant::now().checked_add(timeout);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return Ok(()),
-            Ok(None) => {}
-            Err(e) => return Err(e.into()),
-        }
-        if deadline.is_none_or(|d| Instant::now() >= d) {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("the process did not end within {:.1}s", timeout.as_secs_f64());
-        }
-        thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -1019,6 +1115,7 @@ pub fn check_binary_in_image(image: &str, binary: &str) -> Result<()> {
         working_dir: None,
         timeout: Duration::from_mins(1),
         env: vec![],
+        ulimit_nofile: None,
     };
 
     tracing::info!(image, binary, "preflight binary check");
@@ -1051,6 +1148,7 @@ mod tests {
             working_dir: None,
             timeout: Duration::from_secs(1),
             env: vec![],
+            ulimit_nofile: None,
         };
         let flag = Arc::new(AtomicBool::new(true));
         let err = with_job(flag, "job-test", || run_container(&spec)).err().expect("refused");
@@ -1068,6 +1166,7 @@ mod tests {
             working_dir: Some("/opt/bin".into()),
             timeout: Duration::from_mins(1),
             env: vec![],
+            ulimit_nofile: None,
         }
     }
 
@@ -1129,6 +1228,19 @@ mod tests {
         // The isolation that is not configurable stays on whatever the limits.
         assert_eq!(value_of(&args, "--cap-drop"), Some("ALL"));
         assert_eq!(value_of(&args, "--security-opt"), Some("no-new-privileges"));
+    }
+
+    /// The Valgrind container gets its configured file-descriptor limit as
+    /// `--ulimit nofile=N:N`; containers without one get no `--ulimit` (#149).
+    /// Verifies: SRS-INST-001
+    #[test]
+    fn ulimit_nofile_reaches_docker_run_when_configured() {
+        let mut spec = spec_with(vec![]);
+        spec.ulimit_nofile = Some(1024);
+        let args = spec.docker_args("sqt-1", &ContainerSettings::default());
+        assert_eq!(value_of(&args, "--ulimit"), Some("nofile=1024:1024"), "{args:?}");
+        let plain = spec_with(vec![]).docker_args("sqt-1", &ContainerSettings::default());
+        assert!(!plain.contains(&"--ulimit".to_string()), "{plain:?}");
     }
 
     /// Only the job workspace is mounted writable; the binary's directory and
@@ -1308,6 +1420,76 @@ mod tests {
         // Characters Docker does not allow in a name are replaced.
         assert_eq!(container_name_part("a/b c"), "a_b_c");
         assert_eq!(container_name_part(""), "job");
+    }
+
+    /// The wait for a spawned process wakes the moment it exits instead of on
+    /// a poll tick (#149): a quick command's recorded wall clock is far below
+    /// the one-time 100 ms poll interval, and a hung command still times out
+    /// and is killed.
+    /// Verifies: SRS-FUNC-005, SRS-PERF-004
+    #[test]
+    fn the_wait_for_a_process_is_exact_and_still_bounded() {
+        use std::process::Command as StdCommand;
+        let start = Instant::now();
+        let child = StdCommand::new("sh")
+            .args(["-c", "exit 0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sh");
+        let outcome = wait_for_container_process(
+            child,
+            start.checked_add(Duration::from_secs(5)),
+            || false,
+            || {},
+        );
+        let WaitOutcome::Exited { code, finished_at } = outcome else {
+            panic!("a quick command exits");
+        };
+        assert_eq!(code, 0);
+        let wall = finished_at.saturating_duration_since(start);
+        assert!(wall < Duration::from_millis(50), "no poll quantisation: {wall:?}");
+
+        let start = Instant::now();
+        let child = StdCommand::new("sh")
+            .args(["-c", "exec sleep 5"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let outcome = wait_for_container_process(
+            child,
+            start.checked_add(Duration::from_millis(50)),
+            || false,
+            || {
+                // SAFETY: the pid is the child just spawned; the waiter reaps it.
+                let _ = unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) };
+            },
+        );
+        assert!(matches!(outcome, WaitOutcome::TimedOut), "a hung command times out");
+        assert!(start.elapsed() < Duration::from_secs(2), "bounded: {:?}", start.elapsed());
+
+        // Cancellation stops the wait promptly too.
+        let start = Instant::now();
+        let child = StdCommand::new("sh")
+            .args(["-c", "exec sleep 5"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let outcome = wait_for_container_process(
+            child,
+            start.checked_add(Duration::from_secs(30)),
+            || start.elapsed() > Duration::from_millis(20),
+            || {
+                // SAFETY: the pid is the child just spawned; the waiter reaps it.
+                let _ = unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) };
+            },
+        );
+        assert!(matches!(outcome, WaitOutcome::Cancelled));
+        assert!(start.elapsed() < Duration::from_secs(2), "bounded: {:?}", start.elapsed());
     }
 
     /// A Docker command that does not finish is killed at its timeout and the

@@ -48,6 +48,7 @@ pub fn collect(image: &str, workspace: &Path, timeout: Duration) -> Result<Vec<A
         working_dir: None,
         timeout,
         env: vec![],
+        ulimit_nofile: None,
     };
     let out = docker::run_container(&spec).context("ASan: docker execution failed")?;
     if out.exit_code != 0 {

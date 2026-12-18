@@ -22,7 +22,8 @@ pub const MAX_REPETITIONS: u32 = 10_000;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Repeated {
     /// Exit code of the last measured run, as the contract defines
-    /// `return_code`; `None` if it reported none.
+    /// `return_code` (the last repetition's code only, never that of an
+    /// earlier run; `METRICS.md`); `None` if it reported none.
     pub return_code: Option<i64>,
     /// Mean execution time of the runs, in milliseconds.
     pub time_avg_ms: Option<f64>,
@@ -60,11 +61,13 @@ pub struct Repeated {
 /// instead of resting on part of the runs (SRS-REL-002). As the contract
 /// defines them, the latency percentiles need at least 2, 20 and 100 runs and
 /// are `None` in throughput mode, and the throughput is `None` in latency mode.
-/// `items_per_run` is the number of inference results one run produces.
+/// `items_per_run` holds each measured run's number of inference results (the
+/// length of the JSON array it wrote, else 1); throughput sums them over all
+/// measured runs (#149).
 pub fn combine(
     runs: &[RunBinaryOutput],
     mode: &MeasurementMode,
-    items_per_run: usize,
+    items_per_run: &[usize],
     outputs_identical: bool,
 ) -> Repeated {
     let times = all(runs, |r| r.time_execution_ms);
@@ -78,11 +81,8 @@ pub fn combine(
     let throughput_fps = match (mode, &times) {
         (MeasurementMode::Throughput, Some(t)) => {
             let total_secs = t.iter().sum::<f64>() / 1000.0;
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "run and item counts are far below 2^52"
-            )]
-            let items = (runs.len() * items_per_run.max(1)) as f64;
+            #[expect(clippy::cast_precision_loss, reason = "item counts are far below 2^52")]
+            let items = items_per_run.iter().map(|&n| n.max(1)).sum::<usize>() as f64;
             (total_secs > 0.0).then(|| items / total_secs)
         }
         _ => None,
@@ -158,7 +158,7 @@ mod tests {
     #[test]
     fn latency_figures_cover_every_measured_run() {
         let runs: Vec<_> = (1..=10).map(|i| run(f64::from(i) * 10.0, 0)).collect();
-        let r = combine(&runs, &MeasurementMode::Latency, 1, true);
+        let r = combine(&runs, &MeasurementMode::Latency, &[1; 10], true);
         assert_eq!(r.time_avg_ms, Some(55.0));
         assert_eq!(r.latency_p50_ms, Some(50.0));
         assert_eq!(r.memory_peak_rss_kb, Some(1000.0), "peak is the highest of any run");
@@ -169,15 +169,15 @@ mod tests {
     /// Verifies: SRS-FUNC-005, SRS-REL-002
     #[test]
     fn percentiles_need_the_contract_minimum_of_runs() {
-        let one = combine(&runs(1), &MeasurementMode::Latency, 1, true);
+        let one = combine(&runs(1), &MeasurementMode::Latency, &[1], true);
         assert_eq!(one.latency_p50_ms, None, "p50 needs at least 2 runs");
-        let two = combine(&runs(2), &MeasurementMode::Latency, 1, true);
+        let two = combine(&runs(2), &MeasurementMode::Latency, &[1; 2], true);
         assert_eq!(two.latency_p50_ms, Some(1.0));
         assert_eq!(two.latency_p95_ms, None, "p95 needs at least 20 runs");
-        let twenty = combine(&runs(20), &MeasurementMode::Latency, 1, true);
+        let twenty = combine(&runs(20), &MeasurementMode::Latency, &[1; 20], true);
         assert_eq!(twenty.latency_p95_ms, Some(19.0));
         assert_eq!(twenty.latency_p99_ms, None, "p99 needs at least 100 runs");
-        let hundred = combine(&runs(100), &MeasurementMode::Latency, 1, true);
+        let hundred = combine(&runs(100), &MeasurementMode::Latency, &[1; 100], true);
         assert_eq!(hundred.latency_p50_ms, Some(50.0));
         assert_eq!(hundred.latency_p95_ms, Some(95.0));
         assert_eq!(hundred.latency_p99_ms, Some(99.0));
@@ -188,26 +188,39 @@ mod tests {
     fn throughput_counts_items_per_second_over_all_runs() {
         // 4 runs of 250 ms, 5 items each: 20 items in 1 s.
         let runs: Vec<_> = (0..4).map(|_| run(250.0, 0)).collect();
-        let r = combine(&runs, &MeasurementMode::Throughput, 5, true);
+        let r = combine(&runs, &MeasurementMode::Throughput, &[5; 4], true);
         assert_eq!(r.throughput_fps, Some(20.0));
         assert_eq!(r.time_avg_ms, Some(250.0));
         assert_eq!(r.latency_p50_ms, None, "throughput mode leaves the percentiles null");
     }
 
+    /// Throughput counts the items of every measured run, not the first
+    /// run's count scaled up (#149): two runs of 500 ms and 200 ms with 3 and
+    /// 7 items give 10 items in 0.7 s.
+    /// Verifies: SRS-FUNC-005, SRS-INST-001
+    #[test]
+    fn throughput_sums_the_items_of_every_run() {
+        let runs = vec![run(500.0, 0), run(200.0, 0)];
+        let r = combine(&runs, &MeasurementMode::Throughput, &[3, 7], true);
+        let expected = 10.0 / 0.7;
+        let got = r.throughput_fps.expect("throughput in throughput mode");
+        assert!((got - expected).abs() < 1e-9, "got {got}, expected {expected}");
+    }
+
     /// Verifies: SRS-FUNC-005, SRS-INST-001
     #[test]
     fn return_code_is_the_last_runs() {
-        let r = combine(&[run(1.0, 3), run(1.0, 0)], &MeasurementMode::Latency, 1, true);
+        let r = combine(&[run(1.0, 3), run(1.0, 0)], &MeasurementMode::Latency, &[1; 2], true);
         assert_eq!(r.return_code, Some(0), "the contract reports the last repetition's code");
-        let r = combine(&[run(1.0, 0), run(1.0, 2)], &MeasurementMode::Latency, 1, true);
+        let r = combine(&[run(1.0, 0), run(1.0, 2)], &MeasurementMode::Latency, &[1; 2], true);
         assert_eq!(r.return_code, Some(2));
     }
 
     /// Verifies: SRS-REL-004
     #[test]
     fn result_consistent_is_the_callers_comparison() {
-        assert!(combine(&runs(3), &MeasurementMode::Latency, 1, true).result_consistent);
-        assert!(!combine(&runs(3), &MeasurementMode::Latency, 1, false).result_consistent);
+        assert!(combine(&runs(3), &MeasurementMode::Latency, &[1; 3], true).result_consistent);
+        assert!(!combine(&runs(3), &MeasurementMode::Latency, &[1; 3], false).result_consistent);
     }
 
     /// Verifies: SRS-REL-002
@@ -215,7 +228,7 @@ mod tests {
     fn a_figure_missing_in_one_run_is_reported_as_missing() {
         let mut runs = vec![run(10.0, 0), run(20.0, 0)];
         runs[1].cpu_pct = None;
-        let r = combine(&runs, &MeasurementMode::Latency, 1, true);
+        let r = combine(&runs, &MeasurementMode::Latency, &[1; 2], true);
         assert_eq!(r.cpu_pct, None);
         assert_eq!(r.time_avg_ms, Some(15.0), "figures every run measured are still reported");
     }
@@ -223,7 +236,7 @@ mod tests {
     /// Verifies: SRS-REL-002
     #[test]
     fn no_runs_report_nothing() {
-        let r = combine(&[], &MeasurementMode::Throughput, 1, true);
+        let r = combine(&[], &MeasurementMode::Throughput, &[], true);
         assert_eq!(r.time_avg_ms, None);
         assert_eq!(r.return_code, None);
         assert_eq!(r.throughput_fps, None);

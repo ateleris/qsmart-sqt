@@ -35,6 +35,7 @@ docker:
     # Uncomment to also measure leaks (requires a valgrind-equipped image):
     # valgrind:
     #   image: sqt-valgrind:latest
+    #   nofile_limit: 1024   # container --ulimit nofile=N:N (default 1024)
 
 hardware:
   type: cpu

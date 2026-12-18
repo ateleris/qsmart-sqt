@@ -116,6 +116,13 @@ pub struct RunToolConfig {
 pub struct ValgrindToolConfig {
     /// Image name, with tag or digest.
     pub image: String,
+
+    /// File-descriptor limit of the Valgrind container (`--ulimit
+    /// nofile=N:N`). Default: 1024. Docker's default limit is far higher than
+    /// Valgrind accepts, and Valgrind aborts with `FATAL: Private file
+    /// creation failed` (#149).
+    #[serde(default)]
+    pub nofile_limit: Option<u64>,
 }
 
 /// Container image for coverage collection (`coverage.*`, build mode only).
@@ -148,6 +155,14 @@ pub struct SonarQubeToolConfig {
     /// 10); capped further by the job's own deadline (#148).
     #[serde(default = "default_sonar_request_timeout_secs")]
     pub request_timeout_secs: u64,
+
+    /// `SonarQube` project key the issue counts are queried for. When absent
+    /// it is derived: the binary's file name for a pre-built binary, or a
+    /// stable key hashed from the source path in build mode, so two projects
+    /// built by the same Runner do not overwrite each other under the literal
+    /// `binary` (#149).
+    #[serde(default)]
+    pub project_key: Option<String>,
 }
 
 fn default_sonar_token_env() -> String {
@@ -599,6 +614,14 @@ impl ServerConfig {
                  at least 1: a zero timeout would fail every query"
             );
         }
+        if let Some(ref valgrind) = config.docker.tools.valgrind
+            && valgrind.nofile_limit == Some(0)
+        {
+            anyhow::bail!(
+                "docker.tools.valgrind.nofile_limit must be at least 1: valgrind cannot open \
+                 its own files with no descriptors"
+            );
+        }
         if config.output_limits.max_stdout_bytes == 0 || config.output_limits.max_stderr_bytes == 0
         {
             anyhow::bail!(
@@ -694,6 +717,9 @@ pub struct ToolConfig {
     pub run_image: Option<String>,
     /// Valgrind image; `None` disables leak measurement.
     pub valgrind_image: Option<String>,
+    /// Valgrind container file-descriptor limit (`docker.tools.valgrind.
+    /// nofile_limit`); `None` uses [`crate::tools::valgrind::DEFAULT_NOFILE_LIMIT`].
+    pub valgrind_nofile_limit: Option<u64>,
     /// Coverage image; `None` disables the `coverage.*` figures.
     pub coverage_image: Option<String>,
     /// `SonarQube` URL; `None` disables the issue query.
@@ -705,6 +731,8 @@ pub struct ToolConfig {
     pub sonar_connect_timeout: std::time::Duration,
     /// `SonarQube` overall request timeout (default 10 s, #148).
     pub sonar_request_timeout: std::time::Duration,
+    /// Configured `SonarQube` project key; `None` derives one (#149).
+    pub sonar_project_key: Option<String>,
     /// Static-analysis image; `None` disables static analysis.
     pub static_image: Option<String>,
 }
@@ -718,6 +746,7 @@ impl ToolConfig {
         Self {
             run_image: tools.run.as_ref().map(|r| r.image.clone()),
             valgrind_image: tools.valgrind.as_ref().map(|v| v.image.clone()),
+            valgrind_nofile_limit: tools.valgrind.as_ref().and_then(|v| v.nofile_limit),
             coverage_image: tools.coverage.as_ref().map(|c| c.image.clone()),
             sonar_url: tools.sonarqube.as_ref().map(|s| s.url.clone()),
             sonar_token,
@@ -733,6 +762,7 @@ impl ToolConfig {
                     .as_ref()
                     .map_or_else(default_sonar_request_timeout_secs, |s| s.request_timeout_secs),
             ),
+            sonar_project_key: tools.sonarqube.as_ref().and_then(|s| s.project_key.clone()),
             static_image: tools.static_analysis.as_ref().map(|s| s.image.clone()),
         }
     }
@@ -1441,5 +1471,46 @@ runner_hardware:
         // Absent means "the CPU count of the host that measured".
         let config = load_yaml("binary:\n  path: /bin/app\n").unwrap();
         assert_eq!(config.hardware.cores, None);
+    }
+
+    /// The Valgrind container's `--ulimit nofile` limit is configurable under
+    /// the Valgrind tool config; the default applies when it is omitted and
+    /// zero is refused at load (#149).
+    /// Verifies: SRS-INST-001
+    #[test]
+    fn valgrind_nofile_limit_is_configurable_and_zero_is_refused() {
+        let config = load_yaml(
+            "binary:\n  path: /bin/app\ndocker:\n  tools:\n    valgrind:\n      image: vg:1\n",
+        )
+        .unwrap();
+        assert_eq!(config.docker.tools.valgrind.as_ref().unwrap().nofile_limit, None);
+        let tc = ToolConfig::from_tools(&config.docker.tools);
+        assert_eq!(tc.valgrind_nofile_limit, None, "the runner uses the 1024 default");
+
+        let config = load_yaml(
+            "binary:\n  path: /bin/app\ndocker:\n  tools:\n    valgrind:\n      image: vg:1\n      nofile_limit: 4096\n",
+        )
+        .unwrap();
+        let tc = ToolConfig::from_tools(&config.docker.tools);
+        assert_eq!(tc.valgrind_nofile_limit, Some(4096));
+
+        let err = load_yaml(
+            "binary:\n  path: /bin/app\ndocker:\n  tools:\n    valgrind:\n      image: vg:1\n      nofile_limit: 0\n",
+        )
+        .expect_err("zero must be refused");
+        assert!(format!("{err:#}").contains("nofile_limit"), "{err:#}");
+    }
+
+    /// The `SonarQube` project key can be configured; without it the Runner
+    /// derives one (#149).
+    /// Verifies: SRS-INST-001
+    #[test]
+    fn sonar_project_key_is_configurable() {
+        let config = load_yaml(
+            "binary:\n  path: /bin/app\ndocker:\n  tools:\n    sonarqube:\n      url: http://sonar:9000\n      project_key: my-project\n",
+        )
+        .unwrap();
+        let tc = ToolConfig::from_tools(&config.docker.tools);
+        assert_eq!(tc.sonar_project_key.as_deref(), Some("my-project"));
     }
 }

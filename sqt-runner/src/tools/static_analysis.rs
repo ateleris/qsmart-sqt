@@ -43,6 +43,7 @@ pub fn collect(image: &str, binary: &str, workspace: &Path, timeout: Duration) -
         working_dir: Some(binary_dir.display().to_string()),
         timeout,
         env: vec![],
+        ulimit_nofile: None,
     };
 
     let output =
