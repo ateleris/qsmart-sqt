@@ -984,6 +984,22 @@ impl ApiClient {
     /// latter two are a [`JobWaitExpired`], so the caller can cancel the job
     /// on the Runner instead of leaving it behind (#115, SRS-OPS-008).
     pub async fn wait_for_job(&self, job_id: &str, timeout: Duration) -> Result<JobStatusResponse> {
+        self.wait_for_job_observed(job_id, timeout, |_| {}).await
+    }
+
+    /// [`ApiClient::wait_for_job`], reporting every non-terminal status the
+    /// Runner replies to `on_status` as it is polled, so the caller can show
+    /// the job's progress while it waits (SRS-FUNC-012).
+    ///
+    /// # Errors
+    ///
+    /// As [`ApiClient::wait_for_job`].
+    pub async fn wait_for_job_observed<F: FnMut(&JobStatusResponse)>(
+        &self,
+        job_id: &str,
+        timeout: Duration,
+        mut on_status: F,
+    ) -> Result<JobStatusResponse> {
         // Clamp to a sane floor so a misconfigured 0 can't busy-loop.
         let max_delay =
             Duration::from_secs(self.options.poll_interval_max_secs.max(1)).min(MAX_DEADLINE);
@@ -996,6 +1012,9 @@ impl ApiClient {
         loop {
             let resp = self.get_job_status(job_id).await?;
             tracing::debug!(job_id, status = ?resp.status, "polled job status");
+            if !resp.status.is_terminal() {
+                on_status(&resp);
+            }
 
             if resp.status.is_terminal() {
                 return Ok(resp);

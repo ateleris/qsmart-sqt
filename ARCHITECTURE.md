@@ -2002,9 +2002,29 @@ The SQT Reporter is what the SRS calls the **Orchestrator**.
     - At each qualification workflow step emit a signal sufficient for the operator to
       determine: the current step, the outcome of the previous step, and any required
       intervention — without consulting an external runbook
-    - Signals emitted at: session start (version check), document fetch, baseline gate,
-      spec loading, job submission (per job), polling progress (per completion), constraint
-      evaluation, report generation
+    - The process steps are an enum, in the order a run performs them, each mapped to the
+      SRS-SEC-003 activity it implements: configuration and specifications (activity 2),
+      Runner contract version check (SRS-IF-008), requirements discovery and baseline
+      (activity 1), specification coverage check, job execution and measurement
+      (activity 3), external verification-activity triggering (activity 4), API-profile
+      qualification (activity 5), constraint evaluation (activities 6 and 7), report,
+      evidence, traceability and QDP (activity 8)
+    - Activities the SQT does not perform yet stay in the step list and emit a
+      `NOT PERFORMED` line where the run reaches them, naming where they are tracked —
+      never silently skipped (#62, #161–#163)
+    - One progress line per step at INFO (the default level): the step
+      (`step N/total`, name, SRS-SEC-003 activity), its outcome, and the next step with
+      `no action needed`, the required `intervention` (uncovered UIDs and the spec file to
+      add on a blocked coverage check; Runner health and logs on an `INFRA_ERROR`; the
+      evidence directory on a failed write), or `the run stops here` for a step that
+      blocked the run
+    - While the jobs run: a line per job as it finishes (not after all have finished) and
+      a periodic count (`N of M job(s) done, K running, Q queued`) every 30 s
+    - `preflight` emits the same lines for the steps it performs (configuration and
+      specifications, version check, requirements discovery, coverage check) and ends with
+      `next: end of pre-flight — no job was submitted`
+    - The lines go on the Reporter's existing tracing output (the `tracing` subscriber's
+      writer, stdout), plain text; `-q` silences them with the rest of INFO
 
 13. **CI/CD Integration**
     - Single CLI entry point; self-discoverable options without external documentation (SRS-HF-001)

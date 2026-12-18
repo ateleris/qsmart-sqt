@@ -9,7 +9,7 @@
 
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use sqt_types::{Instrumentation, JobRequest, JobStatus, VersionResponse, WorkloadType};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -21,9 +21,10 @@ use crate::{
     config::SqtConfig,
     constraint::{ConstraintOutcome, evaluator::evaluate},
     evidence::{EvidenceMeta, EvidenceStore},
+    progress::{self, JobTracker},
     report::{ConfigSummary, RunProvenance},
     signals::CANCEL_WAIT,
-    specs::{Measurement, RunResult, SpecResult, TestSpec},
+    specs::{Measurement, OutcomeKind, RunResult, SpecResult, TestSpec},
 };
 
 /// The API contract version (major, minor) the Reporter was compiled against.
@@ -569,8 +570,24 @@ async fn run_tooling_job(
             return ToolingJob { instrumentation, job_id, result: Err(error) };
         }
     };
-    tracing::info!(use_case = ?request.use_case, job_id = %job_id, "submitted {tool} job");
-    let result = wait_or_cancel(client, &job_id, abort).await;
+    progress::detail(
+        progress::Step::JobExecution,
+        format!(
+            "submitted {tool} job {job_id} ({})",
+            crate::report::workload_name(&request.use_case)
+        ),
+    );
+    let result = wait_or_cancel(client, &job_id, abort, |_| {}).await;
+    match &result {
+        Ok(resp) => progress::detail(
+            progress::Step::JobExecution,
+            format!("{tool} job {job_id} finished: {}", job_status_name(&resp.status)),
+        ),
+        Err(e) => progress::detail_warn(
+            progress::Step::JobExecution,
+            format!("{tool} job {job_id} failed: {e:#}"),
+        ),
+    }
     ToolingJob { instrumentation, job_id: Some(job_id), result }
 }
 
@@ -588,9 +605,10 @@ async fn wait_or_cancel(
     client: &ApiClient,
     job_id: &str,
     abort: &CancellationToken,
+    on_status: impl FnMut(&sqt_types::JobStatusResponse),
 ) -> Result<sqt_types::JobStatusResponse> {
     tokio::select! {
-        res = client.wait_for_job(job_id, client.job_safety_timeout()) => match res {
+        res = client.wait_for_job_observed(job_id, client.job_safety_timeout(), on_status) => match res {
             Ok(resp) => Ok(resp),
             Err(e) => Err(handle_poll_error(client, job_id, e).await),
         },
@@ -963,6 +981,11 @@ pub fn blocked_run(
 ///
 /// Returns one [`JobOutcome`] per group; individual submit/poll failures are
 /// carried in `result` rather than aborting the whole session.
+///
+/// While the jobs run, every job reports a progress line as it finishes — as
+/// it finishes, not once all of them have — and a periodic count of the jobs
+/// done, running and queued goes out every [`progress::JOB_PROGRESS_INTERVAL`]
+/// (SRS-FUNC-012).
 async fn submit_and_poll_all(
     client: &ApiClient,
     semaphore: &Arc<Semaphore>,
@@ -970,45 +993,128 @@ async fn submit_and_poll_all(
     abort: &CancellationToken,
     group_items: &[GroupItem],
 ) -> Vec<JobOutcome> {
-    let tasks = group_items.iter().map(|(key, request, timeout_secs, tooling_requests)| {
-        let semaphore = Arc::clone(semaphore);
-        let timeout_secs = *timeout_secs;
-        async move {
-            // Hold a permit for the whole submit+poll lifetime (SRS-PERF-002).
-            let Ok(_permit) = semaphore.acquire_owned().await else {
-                return JobOutcome {
-                    key: key.clone(),
-                    job_id: None,
-                    timeout_secs,
-                    result: Err(anyhow::anyhow!("concurrency semaphore closed")),
-                    tooling: Vec::new(),
-                };
-            };
-            let job_id = match submit_or_cancel(client, request, shutdown).await {
-                Ok(id) => id,
-                Err(SubmitFailure { job_id, error }) => {
+    let total = group_items.len();
+    let tracker = Arc::new(JobTracker::new(total));
+    tracker.open();
+    let ticker =
+        progress::spawn_job_progress(Arc::clone(&tracker), progress::JOB_PROGRESS_INTERVAL);
+    let tasks = group_items.iter().enumerate().map(
+        |(index, (key, request, timeout_secs, tooling_requests))| {
+            let semaphore = Arc::clone(semaphore);
+            let tracker = Arc::clone(&tracker);
+            let timeout_secs = *timeout_secs;
+            async move {
+                // Hold a permit for the whole submit+poll lifetime (SRS-PERF-002).
+                let Ok(_permit) = semaphore.acquire_owned().await else {
+                    tracker.finished(index);
                     return JobOutcome {
                         key: key.clone(),
-                        job_id,
+                        job_id: None,
                         timeout_secs,
-                        result: Err(error),
+                        result: Err(anyhow::anyhow!("concurrency semaphore closed")),
                         tooling: Vec::new(),
                     };
-                }
-            };
-            tracing::info!(use_case = ?key.0, input = ?key.1, job_id = %job_id, "submitted job");
+                };
+                let job_id = match submit_or_cancel(client, request, shutdown).await {
+                    Ok(id) => id,
+                    Err(SubmitFailure { job_id, error }) => {
+                        tracker.finished(index);
+                        progress::detail_warn(
+                            progress::Step::JobExecution,
+                            format!(
+                                "job {} of {total} could not be submitted ({}): {error:#}",
+                                index + 1,
+                                crate::report::workload_name(&key.0),
+                            ),
+                        );
+                        return JobOutcome {
+                            key: key.clone(),
+                            job_id,
+                            timeout_secs,
+                            result: Err(error),
+                            tooling: Vec::new(),
+                        };
+                    }
+                };
+                tracker.queued(index);
+                progress::detail(
+                    progress::Step::JobExecution,
+                    format!(
+                        "submitted job {job_id} ({}), job {} of {total}",
+                        crate::report::workload_name(&key.0),
+                        index + 1,
+                    ),
+                );
 
-            let result = wait_or_cancel(client, &job_id, abort).await;
-            let mut tooling = Vec::new();
-            if primary_succeeded(&result) {
-                for tooling_request in tooling_requests {
-                    tooling.push(run_tooling_job(client, tooling_request, shutdown, abort).await);
+                let tracker_for_poll = Arc::clone(&tracker);
+                let result = wait_or_cancel(client, &job_id, abort, |status| {
+                    if status.status == JobStatus::Running {
+                        tracker_for_poll.running(index);
+                    }
+                })
+                .await;
+                tracker.finished(index);
+                report_job_finished(index, total, &job_id, &key.0, &result);
+                let mut tooling = Vec::new();
+                if primary_succeeded(&result) {
+                    for tooling_request in tooling_requests {
+                        tooling
+                            .push(run_tooling_job(client, tooling_request, shutdown, abort).await);
+                    }
                 }
+                JobOutcome { key: key.clone(), job_id: Some(job_id), timeout_secs, result, tooling }
             }
-            JobOutcome { key: key.clone(), job_id: Some(job_id), timeout_secs, result, tooling }
-        }
-    });
-    futures::future::join_all(tasks).await
+        },
+    );
+    let outcomes = futures::future::join_all(tasks).await;
+    ticker.abort();
+    outcomes
+}
+
+/// The operator progress line of one job that has just finished — emitted as
+/// it finishes, while the other jobs are still running (SRS-FUNC-012).
+fn report_job_finished(
+    index: usize,
+    total: usize,
+    job_id: &str,
+    workload: &WorkloadType,
+    result: &Result<sqt_types::JobStatusResponse>,
+) {
+    let workload = crate::report::workload_name(workload);
+    match result {
+        Ok(resp) if resp.status == JobStatus::Complete => progress::detail(
+            progress::Step::JobExecution,
+            format!("job {} of {total} finished: job {job_id} ({workload}) is complete", index + 1),
+        ),
+        Ok(resp) => progress::detail_warn(
+            progress::Step::JobExecution,
+            format!(
+                "job {} of {total} finished: job {job_id} ({workload}) {}: {}",
+                index + 1,
+                job_status_name(&resp.status),
+                job_error_text(resp),
+            ),
+        ),
+        Err(e) => progress::detail_warn(
+            progress::Step::JobExecution,
+            format!(
+                "job {} of {total} finished: job {job_id} ({workload}) failed: {e:#}",
+                index + 1,
+            ),
+        ),
+    }
+}
+
+/// The Runner's job status as the operator reads it in a progress line.
+fn job_status_name(status: &JobStatus) -> &'static str {
+    match status {
+        JobStatus::Accepted => "queued",
+        JobStatus::Running => "running",
+        JobStatus::Complete => "complete",
+        JobStatus::TimedOut => "timed out",
+        JobStatus::Failed => "failed",
+        JobStatus::Cancelled => "cancelled",
+    }
 }
 
 /// Run all specs against the single-endpoint API.
@@ -1107,7 +1213,20 @@ async fn session(
         runner_url,
     );
 
-    let version = client.get_version().await?;
+    let version = match client.get_version().await {
+        Ok(version) => version,
+        Err(e) => {
+            progress::halted(
+                progress::Step::RunnerVersionCheck,
+                format!("cannot read the contract version from {runner_url}: {e:#}"),
+                format!(
+                    "check that runner.url ({runner_url}) is the right Runner and that it is \
+                     reachable and authorised; see the Runner's own logs; no job was submitted"
+                ),
+            );
+            return Err(e);
+        }
+    };
     state.version = Some(version.clone());
     tracing::info!(
         runner_version = %version.runner_version,
@@ -1116,7 +1235,29 @@ async fn session(
         "Runner connected",
     );
 
-    check_api_version(&version)?;
+    if let Err(e) = check_api_version(&version) {
+        progress::halted(
+            progress::Step::RunnerVersionCheck,
+            format!(
+                "Runner {} at {runner_url} reports API contract {}: {e:#}",
+                version.runner_version, version.api_version
+            ),
+            format!(
+                "use a Runner whose API contract version is {}.{}, or an SQT release that \
+                 supports the Runner's; no job was submitted",
+                SUPPORTED_API.0, SUPPORTED_API.1
+            ),
+        );
+        return Err(e);
+    }
+
+    progress::ok(
+        progress::Step::RunnerVersionCheck,
+        format!(
+            "Runner {} at {runner_url} reports API contract {} (supported {}.{})",
+            version.runner_version, version.api_version, SUPPORTED_API.0, SUPPORTED_API.1
+        ),
+    );
 
     tracing::info!(
         "SQT Reporter {} -- Runner {} at {}",
@@ -1137,10 +1278,21 @@ async fn session(
     // that fails (after retries) is not an empty set: the run stops before any
     // job is submitted. An empty set proceeds with a diagnostic.
     // -----------------------------------------------------------------------
-    let docs = client.get_docs().await.context(
-        "requirements discovery (GET /api/v1/docs) failed; the Runner's requirement set \
-         could not be established, so no job was submitted",
-    )?;
+    let docs = match client.get_docs().await {
+        Ok(docs) => docs,
+        Err(e) => {
+            progress::halted(
+                progress::Step::RequirementsDiscovery,
+                format!("cannot read the Runner's declared requirements (GET /api/v1/docs): {e:#}"),
+                "check that the Runner's docs endpoint answers and serves the requirement \
+                 baseline; no job was submitted",
+            );
+            return Err(e.context(
+                "requirements discovery (GET /api/v1/docs) failed; the Runner's requirement set \
+                 could not be established, so no job was submitted",
+            ));
+        }
+    };
     persist_runner_responses(client, evidence_store);
     let docs_response_id = evidence_store
         .manifest()
@@ -1157,6 +1309,19 @@ async fn session(
             "The Runner declared no requirements (empty requirement set); proceeding with the \
              project's qualification specifications only"
         );
+        progress::ok(
+            progress::Step::RequirementsDiscovery,
+            format!(
+                "the Runner declared no requirements ({} document(s), no requirement); the \
+                 project's {} qualification specification(s) are run as declared",
+                docs.documents.len(),
+                specs.len()
+            ),
+        );
+        progress::ok(
+            progress::Step::CoverageCheck,
+            "no requirement set was declared, so no coverage check applies",
+        );
         None
     } else {
         tracing::info!(
@@ -1167,11 +1332,48 @@ async fn session(
             unclassified = req_set.unclassified.len(),
             "Runner-declared requirements obtained"
         );
+        progress::ok(
+            progress::Step::RequirementsDiscovery,
+            format!(
+                "the Runner declared {} testable requirement(s), {} valid by declaration and {} \
+                 unclassified, from {} document(s)",
+                req_set.testable.len(),
+                req_set.compliant_by_declaration.len(),
+                req_set.unclassified.len(),
+                docs.documents.len(),
+            ),
+        );
         // Keep the requirement set for a RunStopped so a blocked run after
         // discovery still writes its discovery block and matrix rows (#158).
         state.requirement_set = Some(req_set.clone());
         let spec_uids: Vec<String> = specs.iter().map(|s| s.requirement_uid.clone()).collect();
-        baseline::check_coverage(&req_set, &spec_uids)?;
+        if let Err(e) = baseline::check_coverage(&req_set, &spec_uids) {
+            let uncovered = baseline::uncovered(&req_set, &spec_uids);
+            progress::halted(
+                progress::Step::CoverageCheck,
+                format!(
+                    "{} of {} testable requirement(s) have no specification: {}",
+                    uncovered.len(),
+                    req_set.testable.len(),
+                    uncovered.join(", "),
+                ),
+                format!(
+                    "add a specification file with requirement_uid set to each uncovered UID \
+                     ({}) to test_specs.files, then re-run",
+                    uncovered.join(", ")
+                ),
+            );
+            return Err(e);
+        }
+        progress::ok(
+            progress::Step::CoverageCheck,
+            format!(
+                "all {} testable requirement(s) have a specification ({} specification(s) \
+                 loaded)",
+                req_set.testable.len(),
+                specs.len()
+            ),
+        );
         Some(req_set)
     };
 
@@ -1227,23 +1429,30 @@ async fn session(
         .collect();
     tracing::debug!(groups = group_items.len(), "jobs in specification order");
 
-    tracing::info!(
-        "Submitting {} job(s) to {} (max {} concurrent; configured {}, Runner declares {})",
-        group_items.len(),
-        strip_url_credentials(&config.runner.url),
-        max_in_flight,
-        config.runner.max_concurrent_jobs,
-        version.max_concurrent_jobs.map_or_else(|| "nothing".to_string(), |n| n.to_string()),
+    progress::detail(
+        progress::Step::JobExecution,
+        format!(
+            "submitting {} job(s) to {} (max {} concurrent; configured {}, Runner declares {})",
+            group_items.len(),
+            strip_url_credentials(&config.runner.url),
+            max_in_flight,
+            config.runner.max_concurrent_jobs,
+            version.max_concurrent_jobs.map_or_else(|| "nothing".to_string(), |n| n.to_string()),
+        ),
     );
 
     let started = Instant::now();
     let outcomes = submit_and_poll_all(client, &semaphore, &shutdown, &abort, &group_items).await;
     let interrupted = shutdown.is_cancelled();
+    let elapsed = started.elapsed();
     tracing::info!(
-        elapsed_secs = started.elapsed().as_secs_f64(),
+        elapsed_secs = elapsed.as_secs_f64(),
         "All jobs finished in {:.1}s",
-        started.elapsed().as_secs_f64(),
+        elapsed.as_secs_f64(),
     );
+    report_job_execution(&outcomes, elapsed, interrupted);
+    progress::not_performed(progress::Step::VerificationActivities);
+    progress::not_performed(progress::Step::ApiProfileQualification);
 
     // Every response received so far, version and docs included, becomes
     // evidence; the per-job final responses are linked from the spec results.
@@ -1256,28 +1465,9 @@ async fn session(
     let mut tooling_jobs: HashMap<GroupKey, Vec<ToolingJob>> = HashMap::new();
     for mut outcome in outcomes {
         let tooling = std::mem::take(&mut outcome.tooling);
-        for job in &tooling {
-            let tool = tool_name(&job.instrumentation);
-            match &job.result {
-                Ok(resp) => {
-                    tracing::info!(job_id = ?job.job_id, status = ?resp.status, "{tool} job finished");
-                }
-                Err(e) => {
-                    tracing::warn!(job_id = ?job.job_id, error = %e, "{tool} job submit/poll failed");
-                }
-            }
-        }
         tooling_jobs.insert(outcome.key.clone(), tooling);
         if let Some(ref job_id) = outcome.job_id {
             job_ids.insert(outcome.key.clone(), (job_id.clone(), outcome.timeout_secs));
-        }
-        match &outcome.result {
-            Ok(resp) => {
-                tracing::info!(job_id = ?outcome.job_id, status = ?resp.status, "job finished");
-            }
-            Err(e) => {
-                tracing::warn!(job_id = ?outcome.job_id, error = %e, "Job submit/poll failed");
-            }
         }
         job_responses.insert(outcome.key, outcome.result);
     }
@@ -1542,6 +1732,8 @@ async fn session(
         }
     }
 
+    report_evaluation(&results);
+
     Ok((
         RunResult {
             results,
@@ -1553,6 +1745,79 @@ async fn session(
         },
         provenance,
     ))
+}
+
+/// The operator progress line of the constraint-evaluation step (SRS-FUNC-012):
+/// what the specifications evaluated to, counted by outcome.
+fn report_evaluation(results: &[SpecResult]) {
+    let count = |kind: OutcomeKind| results.iter().filter(|r| r.outcome == kind).count();
+    progress::ok(
+        progress::Step::ConstraintEvaluation,
+        format!(
+            "{} specification(s) evaluated: {} pass, {} fail, {} not-supported, {} \
+             infra-error, {} cancelled",
+            results.len(),
+            count(OutcomeKind::Pass),
+            count(OutcomeKind::Fail),
+            count(OutcomeKind::NotSupported),
+            count(OutcomeKind::InfraError),
+            count(OutcomeKind::Cancelled),
+        ),
+    );
+}
+
+/// The operator progress line of the job-execution step (SRS-FUNC-012): what
+/// the jobs did and, when one of them broke, the intervention that names the
+/// Runner.
+fn report_job_execution(outcomes: &[JobOutcome], elapsed: std::time::Duration, interrupted: bool) {
+    let total = outcomes.len();
+    let failed: Vec<String> = outcomes
+        .iter()
+        .filter(|outcome| match &outcome.result {
+            Ok(resp) => resp.status == JobStatus::Failed,
+            Err(e) => {
+                // A job a termination signal cancelled or skipped did not
+                // break, and an instrumentation the Runner refused is
+                // NOT_SUPPORTED; only an infrastructure failure names the
+                // Runner.
+                let code = Failure::of_request(e).code;
+                code != CANCELLED
+                    && code != RUN_ABORTED
+                    && crate::api::client::validation_refusal(e).is_none()
+            }
+        })
+        .map(|outcome| outcome.job_id.clone().unwrap_or_else(|| "(not accepted)".to_owned()))
+        .collect();
+
+    if interrupted {
+        progress::failed(
+            progress::Step::JobExecution,
+            format!(
+                "the run was interrupted: {} of {total} job(s) finished in {:.1}s",
+                total - failed.len(),
+                elapsed.as_secs_f64()
+            ),
+            "re-run the qualification when the Runner is free; the jobs already submitted \
+             finished and were evaluated",
+        );
+    } else if failed.is_empty() {
+        progress::ok(
+            progress::Step::JobExecution,
+            format!("{total} of {total} job(s) finished in {:.1}s", elapsed.as_secs_f64()),
+        );
+    } else {
+        progress::failed(
+            progress::Step::JobExecution,
+            format!(
+                "{} of {total} job(s) failed in {:.1}s: {}",
+                failed.len(),
+                elapsed.as_secs_f64(),
+                failed.join(", ")
+            ),
+            "check that the Runner is healthy and inspect its logs; the failed job's error \
+             code and message are in the report as INFRA_ERROR",
+        );
+    }
 }
 
 fn now_iso8601() -> String {

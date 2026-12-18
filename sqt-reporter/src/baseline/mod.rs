@@ -366,6 +366,17 @@ fn split_methods(val: &str) -> Vec<String> {
     val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 
+/// The testable requirements the Runner declared that no specification
+/// covers, in the order the Runner declared them (SRS-FUNC-018).
+pub fn uncovered<'a>(requirement_set: &'a RequirementSet, spec_uids: &[String]) -> Vec<&'a str> {
+    requirement_set
+        .testable
+        .iter()
+        .filter(|r| !spec_uids.contains(&r.uid))
+        .map(|r| r.uid.as_str())
+        .collect()
+}
+
 /// Check that every testable requirement has a matching spec.
 ///
 /// Returns `Ok(())` if all testable requirements are covered.
@@ -375,12 +386,7 @@ fn split_methods(val: &str) -> Vec<String> {
 /// Returns an error listing all UNCOVERED UIDs when any testable requirement
 /// has no matching spec.
 pub fn check_coverage(requirement_set: &RequirementSet, spec_uids: &[String]) -> Result<()> {
-    let uncovered: Vec<&str> = requirement_set
-        .testable
-        .iter()
-        .filter(|r| !spec_uids.contains(&r.uid))
-        .map(|r| r.uid.as_str())
-        .collect();
+    let uncovered = uncovered(requirement_set, spec_uids);
     if !uncovered.is_empty() {
         bail!("UNCOVERED requirements (testable but no matching spec): {}", uncovered.join(", "));
     }
