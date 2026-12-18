@@ -6,13 +6,14 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use schemars::JsonSchema;
 use serde::Deserialize;
 
 /// The whole configuration of a qualification run (SRS-FUNC-001).
 ///
 /// Unknown keys are refused at every level: a misspelt key is a load error
 /// naming the key, never silently ignored.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SqtConfig {
     /// Project identity, stamped into the report.
@@ -25,61 +26,85 @@ pub struct SqtConfig {
     pub report: ReportConfig,
 }
 
-#[derive(Debug, Deserialize)]
+/// Project identity, stamped into the report (SRS-DATA-003).
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
+    /// Project name; must not be empty.
+    #[schemars(length(min = 1))]
     pub name: String,
+    /// Project version string; must not be empty.
+    #[schemars(length(min = 1))]
     pub version: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// The test specification files to load, in order (SRS-MAINT-002).
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TestSpecsConfig {
+    /// One or more spec files (`*.sqt.yaml`). Relative paths resolve against
+    /// the configuration file's directory. Each file is loaded explicitly;
+    /// there is no directory scan.
+    #[schemars(length(min = 1))]
     pub files: Vec<PathBuf>,
 }
 
 /// The `runner:` block: how to reach the Runner and how to pace the jobs.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunnerConfig {
     /// Base URL of the Runner; `http://` only to a Runner on the local host,
-    /// `https://` otherwise (SRS-IF-010).
+    /// `https://` otherwise (SRS-IF-010). Must start with `http://` or
+    /// `https://`.
+    #[schemars(pattern(r"^[Hh][Tt][Tt][Pp][Ss]?://"))]
     pub url: String,
     /// Name of the environment variable holding the bearer token (SRS-IF-006);
-    /// `None` to run unauthenticated.
+    /// omit to run unauthenticated. The variable must be set and non-empty at
+    /// load time.
+    #[schemars(length(min = 1))]
     pub token_env: Option<String>,
     /// Upper bound on jobs in flight at once (SRS-PERF-002); at least 1,
     /// default 8. The Reporter never keeps more jobs in flight than the bound
     /// the Runner declares in `/version`, so a serial Runner gets one job at a
     /// time even when more are configured.
     #[serde(default = "default_max_concurrent_jobs")]
+    #[schemars(range(min = 1), extend("x-unit" = "jobs"))]
     pub max_concurrent_jobs: u32,
     /// Default per-job timeout in seconds, for specifications that set none
-    /// (SRS-PERF-004); default 300.
+    /// (SRS-PERF-004); at least 1, default 300.
     #[serde(default = "default_job_timeout_secs")]
+    #[schemars(range(min = 1), extend("x-unit" = "s"))]
     pub job_timeout_secs: u64,
-    /// Retries after a transient Runner error (SRS-FUNC-020); at most 10,
+    /// Retries after a transient Runner error (SRS-FUNC-020); 0 to 10,
     /// default 3.
     #[serde(default = "default_retry_max")]
+    #[schemars(range(min = 0, max = RETRY_MAX_LIMIT), extend("x-unit" = "retries"))]
     pub retry_max: u32,
     /// Back-off in seconds before the first retry, doubling for each further
-    /// retry; at most 60, default 1.
+    /// retry; 0 to 60, default 1.
     #[serde(default = "default_retry_backoff_initial_secs")]
+    #[schemars(range(min = 0, max = RETRY_BACKOFF_INITIAL_LIMIT_SECS), extend("x-unit" = "s"))]
     pub retry_backoff_initial_secs: u64,
     /// Delay in seconds before the first job-status poll, doubling each poll
     /// (SRS-PERF-003); at least 1, default 1.
     #[serde(default = "default_poll_interval_initial_secs")]
+    #[schemars(range(min = 1), extend("x-unit" = "s"))]
     pub poll_interval_initial_secs: u64,
-    /// Upper bound in seconds for the delay between polls; default 30.
+    /// Upper bound in seconds for the delay between polls; default 30. Must be
+    /// at least `poll_interval_initial_secs`.
     #[serde(default = "default_poll_interval_max_secs")]
+    #[schemars(range(min = 1), extend("x-unit" = "s"))]
     pub poll_interval_max_secs: u64,
-    /// Upper bound on one HTTP request to the Runner, body included.
+    /// Upper bound in seconds on one HTTP request to the Runner, body
+    /// included; 1 to 600, default 30.
     #[serde(default = "default_request_timeout_secs")]
+    #[schemars(range(min = 1, max = REQUEST_TIMEOUT_LIMIT_SECS), extend("x-unit" = "s"))]
     pub request_timeout_secs: u64,
     /// Upper bound in seconds on the time a job may wait in the Runner's
     /// queue before it starts; counted apart from its execution, which the
     /// job's timeout bounds (#68). At least 1, default 3600.
     #[serde(default = "default_queue_timeout_secs")]
+    #[schemars(range(min = 1), extend("x-unit" = "s"))]
     pub queue_timeout_secs: u64,
     /// Upper bound in seconds on the Reporter's own wait for a job that has
     /// started (#115): a safety net for a Runner that stops progressing, not a
@@ -90,11 +115,13 @@ pub struct RunnerConfig {
     /// generously above the sum of those bounds; at least 1, default 14400
     /// (4 h).
     #[serde(default = "default_job_safety_timeout_secs")]
+    #[schemars(range(min = 1), extend("x-unit" = "s"))]
     pub job_safety_timeout_secs: u64,
     /// PEM file with the CA certificate(s) to trust, in addition to the
     /// public roots, when verifying an `https://` Runner's certificate: for a
     /// Runner whose certificate comes from a private CA (SRS-IF-010). Relative
-    /// to the configuration file. Certificates are always verified.
+    /// to the configuration file. Certificates are always verified. Only
+    /// valid together with an `https://` `runner.url`.
     #[serde(default)]
     pub ca_cert: Option<PathBuf>,
 }
@@ -193,9 +220,14 @@ impl RunnerConfig {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// The `report:` block: where the run outputs go.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReportConfig {
+    /// Directory for the per-run output directory `runs/<run_id>/`; must not
+    /// be empty. Relative paths resolve against the configuration file's
+    /// directory.
+    #[schemars(length(min = 1))]
     pub output_dir: PathBuf,
 }
 

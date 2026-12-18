@@ -58,6 +58,14 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   parsed as an X.509 certificate at load, and refused with an `http://` URL.
   Unknown keys are refused at every level (`deny_unknown_fields`), naming the
   key instead of silently ignoring it.
+- **Self-describing schemas** (`schema.rs`, `schemas/`): JSON Schemas (draft
+  2020-12) for `sqt-reporter.yaml` and `*.sqt.yaml`, generated with `schemars`
+  from the types the loaders deserialise; every field has a description,
+  defaults and loader bounds, units, and the allowed values of the workload,
+  mode, instrumentation, operator and metric enumerations (metrics from the
+  single `constraint::METRICS` list). `sqt schema <config|spec>` prints them,
+  committed copies under `schemas/` are checked against the generated output, and
+  every example validates against its schema (SRS-FUNC-013).
 - **Spec loading** (`specs/loader.rs`): refuses unknown keys, so a misspelt
   `use_case` is an error rather than a fan-out; reads only the files in
   `test_specs.files` — no directory scan (SRS-MAINT-002). A file's metadata is

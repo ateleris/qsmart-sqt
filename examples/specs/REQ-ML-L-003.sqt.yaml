@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../../schemas/sqt-spec.schema.json
 # REQ-ML-L-003 — CPU utilisation stays below 80 % of the available CPU
 # capacity, and the workload completes successfully. cpu.avg_normalized_pct is
 # normalised to 0–100 (100 = every CPU busy) and capped at 100, so a threshold

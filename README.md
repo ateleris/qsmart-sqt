@@ -98,6 +98,15 @@ warning — and `SIGHUP` reloads the certificate and key without a restart. See
 The reporter's exit code gates CI: `0` all-pass, `1` any failed,
 infrastructure-errored or not-supported spec, `2` interrupted.
 
+The configuration (`sqt-reporter.yaml`) and test specification (`*.sqt.yaml`)
+formats have JSON Schemas (draft 2020-12) with descriptions, units, defaults,
+allowed values and the loader's bounds (SRS-FUNC-013). Committed copies live in
+[`schemas/sqt-reporter.schema.json`](schemas/sqt-reporter.schema.json) and
+[`schemas/sqt-spec.schema.json`](schemas/sqt-spec.schema.json); print them with
+`sqt-reporter schema config` or `sqt-reporter schema spec` (for example for an
+editor's YAML language server, as the `# yaml-language-server: $schema=...`
+hints in the examples do).
+
 ## Documentation
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — target design.
@@ -108,6 +117,8 @@ infrastructure-errored or not-supported spec, `2` interrupted.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — branches, checks, test tagging and the release procedure.
 - [`REVIEW_FINDINGS.md`](REVIEW_FINDINGS.md) — backlog and SRS compliance.
 - [`job-api.openapi.yaml`](job-api.openapi.yaml) — the runner ↔ reporter contract.
+- [`schemas/`](schemas) — JSON Schemas for the Reporter configuration and test specifications
+  (`sqt-reporter schema config|spec`).
 
 Additional strictdoc project at https://github.com/ateleris/qsmart-sqt-documentation.  
 Can be linked in:
