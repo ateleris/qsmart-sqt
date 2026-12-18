@@ -50,7 +50,9 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
 
 - **Config** (`config/`): `SqtConfig` (`project`, `test_specs.files`, `runner`,
   `report`); validates before any network call; resolves relative paths; rejects
-  empty required fields, bad URL scheme, empty spec list, and a set-but-empty
+  empty required fields, bad URL scheme, a `runner.url` carrying a user name or
+  password (credentials belong in `token_env`; SRS-OPS-005), empty spec list,
+  and a set-but-empty
   `token_env` (SRS-FUNC-002, SRS-IF-006), and a plain `http://` Runner URL to
   any host but the local one, whether or not a token is configured (SRS-IF-010). Optional
   `runner.ca_cert`: a PEM CA certificate trusted, in addition to the public
@@ -115,8 +117,12 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   Redirects are not followed: the client contacts
   only the configured Runner URL (SRS-RES-002). At the most verbose log level
   every request and response payload is logged, with the token redacted
-  (SRS-OPS-002). Every Runner response is recorded as raw bytes for the
-  evidence store.
+  (SRS-OPS-002). Every Runner response body is redacted as soon as it is read
+  (`[REDACTED]` in place of the bearer token, and its JSON-escaped form) before
+  it is recorded for the evidence store, parsed or quoted in an error
+  (SRS-OPS-005); without a token the bytes are unchanged. URL userinfo is
+  refused at config validation and stripped defensively wherever a URL is saved
+  or printed (provenance, evidence metadata, logs, error messages).
 - **Orchestrator** (`orchestrator/mod.rs`): version-compatibility gate at session
   start and in pre-flight (SRS-IF-008): it accepts exactly the contract version it
   was built for (`SUPPORTED_API`, 2.1) and refuses older or newer minors and
@@ -179,8 +185,10 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   verbatim as evidence. A failed fetch stops the run before any job is
   submitted; an empty set proceeds with a diagnostic (SRS-FUNC-018).
 - **Evidence / report / traceability** (`evidence/`, `report.rs`,
-  `traceability/`, `outputs.rs`): one directory per run (`runs/<run_id>/`), raw
-  Runner responses and per-spec outcomes as evidence with a SHA-256 manifest;
+  `traceability/`, `outputs.rs`): one directory per run (`runs/<run_id>/`),
+  Runner responses (stored with the bearer token replaced by `[REDACTED]`, the
+  manifest SHA-256 computed over the stored bytes) and per-spec outcomes as
+  evidence with a SHA-256 manifest;
   `Report` (schema 2.0) with run id, manifest, per-spec evidence ids and
   workload type, specification and requirement counts (cancelled and
   not-supported counted apart), and
@@ -487,6 +495,12 @@ defining one would be a contract change. `sqt-runner` tests cite SRS-RES-003.
   serve plain HTTP on a non-loopback bind. SQT-TN-AP assigns IF-010 to
   SQT-SW-1.
 - Robustness item F-M8 (traceability provenance).
+- Credential redaction (#155, end-to-end review 2026-12-17): fixed — Runner
+  response bodies are redacted before they are recorded or parsed, so an echoed
+  token reaches no evidence file, report, PDF, traceability output, QDP or
+  terminal message; `runner.url` userinfo is refused and stripped; `runner_os`
+  and other response text is redacted with the same rule. No known deviation
+  remains there.
 - Reporter exit codes, job polling and signal handling (#154, end-to-end review
   2026-12-17): fixed — an un-signalled `CANCELLED` fails the gate, a poll
   failure keeps the Runner's error code and cancels the job, replies are

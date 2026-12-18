@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     accuracy::{AccuracyMetrics, compute as accuracy_compute},
-    api::ApiClient,
+    api::{ApiClient, client::strip_url_credentials},
     baseline,
     config::SqtConfig,
     constraint::{ConstraintOutcome, evaluator::evaluate},
@@ -347,7 +347,7 @@ fn build_provenance(version: &VersionResponse, config: &SqtConfig) -> RunProvena
         runner_os: version.os.clone(),
         runner_toolchain_versions: version.toolchain_versions.clone(),
         config_summary: ConfigSummary {
-            runner_url: config.runner.url.clone(),
+            runner_url: strip_url_credentials(&config.runner.url),
             token_env: config.runner.token_env.clone(),
             // The bound the run uses: the configured one, lowered to what the
             // Runner declares it executes at once (SRS-PERF-002).
@@ -1064,12 +1064,13 @@ async fn session(
     // -----------------------------------------------------------------------
     // Session start: version check (SRS-IF-008)
     // -----------------------------------------------------------------------
+    let runner_url = strip_url_credentials(&config.runner.url);
     tracing::info!(
         reporter_version = env!("CARGO_PKG_VERSION"),
-        runner_url = %config.runner.url,
+        runner_url = %runner_url,
         "SQT Reporter {} -- checking Runner at {}",
         env!("CARGO_PKG_VERSION"),
-        config.runner.url,
+        runner_url,
     );
 
     let version = client.get_version().await?;
@@ -1087,7 +1088,7 @@ async fn session(
         "SQT Reporter {} -- Runner {} at {}",
         env!("CARGO_PKG_VERSION"),
         version.runner_version,
-        config.runner.url,
+        runner_url,
     );
 
     let provenance = build_provenance(&version, config);
@@ -1189,7 +1190,7 @@ async fn session(
     tracing::info!(
         "Submitting {} job(s) to {} (max {} concurrent; configured {}, Runner declares {})",
         group_items.len(),
-        config.runner.url,
+        strip_url_credentials(&config.runner.url),
         max_in_flight,
         config.runner.max_concurrent_jobs,
         version.max_concurrent_jobs.map_or_else(|| "nothing".to_string(), |n| n.to_string()),

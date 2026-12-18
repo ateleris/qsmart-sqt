@@ -8,6 +8,7 @@
 //! of every response body for the evidence (SRS-FUNC-008).
 
 use std::{
+    borrow::Cow,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -39,12 +40,42 @@ impl std::fmt::Display for Redacted {
     }
 }
 
+/// What a secret is replaced with wherever Reporter output is stored or shown
+/// (SRS-OPS-005).
+const REDACTED: &str = "[REDACTED]";
+
+/// `text` with every occurrence of the bearer token `token`, or of its
+/// JSON-escaped form, replaced with `[REDACTED]` (SRS-OPS-005). A Runner may
+/// echo the token in a response body, an error message or a free-text field.
+fn redact_token<'a>(text: &'a str, token: Option<&str>) -> Cow<'a, str> {
+    let Some(token) = token.filter(|t| !t.is_empty()) else {
+        return Cow::Borrowed(text);
+    };
+    // A token with characters JSON escapes (a quote or a backslash) appears
+    // escaped in a response body; redact that form too.
+    let escaped = serde_json::to_string(token)
+        .ok()
+        .and_then(|quoted| {
+            quoted.strip_prefix('"').and_then(|q| q.strip_suffix('"')).map(str::to_owned)
+        })
+        .filter(|escaped| escaped != token);
+    let mut out: Option<String> = None;
+    for needle in std::iter::once(token).chain(escaped.as_deref()) {
+        let current = out.as_deref().unwrap_or(text);
+        if current.contains(needle) {
+            out = Some(current.replace(needle, REDACTED));
+        }
+    }
+    out.map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
 // ---------------------------------------------------------------------------
 // Recorded responses
 // ---------------------------------------------------------------------------
 
-/// A Runner response body exactly as received, kept as run evidence
-/// (SRS-FUNC-008). Request headers, and so the bearer token, are never recorded.
+/// A Runner response body as received, kept as run evidence (SRS-FUNC-008),
+/// with any occurrence of the bearer token replaced by `[REDACTED]`
+/// (SRS-OPS-005). Request headers are never recorded.
 #[derive(Debug, Clone)]
 pub struct RecordedResponse {
     /// Contract operation: `get_version`, `get_docs`, `submit_job` or `get_job_status`.
@@ -57,7 +88,7 @@ pub struct RecordedResponse {
     pub received_at: String,
     /// The job the response belongs to, when known.
     pub job_id: Option<String>,
-    /// Response body as received.
+    /// Response body as received, with the bearer token redacted.
     pub body: Vec<u8>,
 }
 
@@ -191,6 +222,58 @@ fn display_url(url: &reqwest::Url) -> String {
     shown.to_string()
 }
 
+/// `url` without a user name or password (`https://user:pass@host`), for a
+/// URL that is persisted or printed (SRS-OPS-005). A URL that carries none is
+/// returned unchanged. A string that is not a parseable absolute URL still
+/// has any `user:pass@` in its authority removed.
+pub fn strip_url_credentials(url: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(url) {
+        if parsed.username().is_empty() && parsed.password().is_none() {
+            return url.to_owned();
+        }
+        // Clear the password first: an empty user name may not clear it.
+        let _ = parsed.set_password(None);
+        let _ = parsed.set_username("");
+        return parsed.to_string();
+    }
+    strip_userinfo_text(url)
+}
+
+/// Best-effort `user:pass@` removal for a string [`reqwest::Url`] cannot
+/// parse, e.g. a relative `Location` header.
+fn strip_userinfo_text(url: &str) -> String {
+    let (prefix, rest) = url
+        .split_once("://")
+        .map_or_else(|| (String::new(), url), |(scheme, rest)| (format!("{scheme}://"), rest));
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{prefix}{host}{tail}"),
+        None => url.to_owned(),
+    }
+}
+
+/// Refuse a Runner URL that carries a user name or password (SRS-OPS-005):
+/// the URL is persisted in the report and printed, so credentials in it would
+/// leak into the evidence bundle. The message names the field and what to do
+/// instead, never the credentials.
+///
+/// # Errors
+///
+/// Returns an error if `url` has a user name or a password. An unparseable
+/// URL is left for [`check_transport`] to reject.
+pub fn check_url_has_no_credentials(url: &str) -> Result<()> {
+    let Ok(parsed) = reqwest::Url::parse(url) else { return Ok(()) };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!(
+            "the Runner URL must not contain a user name or password: the URL is saved in the \
+             report and printed, so credentials in it would leak; put the credential in the \
+             environment variable named by runner.token_env (SRS-OPS-005)"
+        );
+    }
+    Ok(())
+}
+
 /// `ts` in UTC as RFC 3339 with milliseconds, e.g. `2026-11-20T15:36:17.042Z`.
 fn rfc3339_millis(ts: jiff::Timestamp) -> String {
     format!("{}.{:03}Z", ts.strftime("%Y-%m-%dT%H:%M:%S"), ts.subsec_millisecond())
@@ -282,21 +365,31 @@ impl ApiClient {
         options: ClientOptions,
         ca_cert_pem: Option<&[u8]>,
     ) -> Result<Self> {
+        let original_url = base_url;
         // Validate the token up-front so `new` fails fast on bad characters.
         if let Some(tok) = token {
             HeaderValue::from_str(&format!("Bearer {tok}"))
                 .context("API token contains invalid header characters")?;
         }
+        // Defensively drop any user name or password from the URL: the
+        // configuration refuses them (SRS-OPS-005), and a client built
+        // directly must not persist or send them either.
+        let base_url = strip_url_credentials(base_url);
+        if base_url != original_url {
+            tracing::warn!(
+                "Runner URL contained a user name or password; they were removed (SRS-OPS-005)"
+            );
+        }
         // The transport rule holds whether or not a token is configured
         // (SRS-IF-010).
-        check_transport(base_url)?;
+        check_transport(&base_url)?;
         // The SQT contacts only the configured Runner endpoint (SRS-RES-002):
         // a redirect to another location is not followed but fails the request.
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(options.request_timeout_secs.max(1)));
-        if !env_proxy_allowed(base_url) {
+        if !env_proxy_allowed(&base_url) {
             // Plain HTTP goes straight to the local Runner (SRS-IF-010).
             builder = builder.no_proxy();
         }
@@ -330,6 +423,8 @@ impl ApiClient {
         Duration::from_secs(self.options.job_safety_timeout_secs)
     }
 
+    /// Record a response for evidence, redacting the token from the body, the
+    /// URL and the job id first (SRS-OPS-005): nothing stored can contain it.
     fn record(
         &self,
         operation: &'static str,
@@ -340,23 +435,38 @@ impl ApiClient {
     ) {
         let entry = RecordedResponse {
             operation,
-            url: url.to_owned(),
+            url: self.redact(&strip_url_credentials(url)).into_owned(),
             status: status.as_u16(),
             received_at: rfc3339_millis(jiff::Timestamp::now()),
-            job_id: job_id.map(str::to_owned),
-            body: body.to_vec(),
+            job_id: job_id.map(|id| self.redact(id).into_owned()),
+            body: self.redact_body(body),
         };
         self.recorded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(entry);
     }
 
-    /// `text` with every occurrence of the bearer token replaced, for logging a
-    /// payload (SRS-OPS-005): a Runner may echo the token in a response.
-    fn redact<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+    /// The bearer token, if one is configured.
+    fn token_text(&self) -> Option<&str> {
         match self.token {
-            Some(Redacted(ref tok)) if !tok.is_empty() && text.contains(tok.as_str()) => {
-                std::borrow::Cow::Owned(text.replace(tok.as_str(), "[REDACTED]"))
-            }
-            _ => std::borrow::Cow::Borrowed(text),
+            Some(Redacted(ref tok)) => Some(tok.as_str()),
+            None => None,
+        }
+    }
+
+    /// `text` with every occurrence of the bearer token replaced (SRS-OPS-005):
+    /// a Runner may echo the token in a response, an error message or a
+    /// free-text field.
+    fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        redact_token(text, self.token_text())
+    }
+
+    /// `body` with every occurrence of the bearer token replaced (SRS-OPS-005).
+    /// Without a token, or when the body does not mention it, the bytes are
+    /// returned exactly as received.
+    fn redact_body(&self, body: &[u8]) -> Vec<u8> {
+        let text = String::from_utf8_lossy(body);
+        match self.redact(&text) {
+            Cow::Borrowed(_) => body.to_vec(),
+            Cow::Owned(redacted) => redacted.into_bytes(),
         }
     }
 
@@ -398,8 +508,8 @@ impl ApiClient {
                             .headers()
                             .get(reqwest::header::LOCATION)
                             .and_then(|v| v.to_str().ok())
-                            .unwrap_or("(no Location header)")
-                            .to_owned();
+                            .unwrap_or("(no Location header)");
+                        let location = self.redact(&strip_url_credentials(location)).into_owned();
                         bail!(
                             "the Runner answered {status} with a redirect to {location}; the SQT \
                              contacts only the configured Runner URL and does not follow \
@@ -408,6 +518,11 @@ impl ApiClient {
                     }
                     match resp.bytes().await {
                         Ok(body) => {
+                            // Redact the token before the body is stored,
+                            // parsed, logged or quoted in an error
+                            // (SRS-OPS-005). Without a token the bytes are
+                            // unchanged.
+                            let body = self.redact_body(&body);
                             // The most verbose level logs every response
                             // payload (SRS-OPS-002), without the token.
                             tracing::trace!(
@@ -417,7 +532,7 @@ impl ApiClient {
                                 payload = %self.redact(&String::from_utf8_lossy(&body)),
                                 "Runner response"
                             );
-                            Ok((status, body.to_vec()))
+                            Ok((status, body))
                         }
                         Err(e) => Err((e, resend.retries_body_error())),
                     }
@@ -480,7 +595,8 @@ impl ApiClient {
             .with_context(|| format!("GET {url} failed"))?;
         self.record("get_version", &url, status, None, &body);
         if !status.is_success() {
-            bail_with_error_body(status, &body).with_context(|| format!("GET {url} failed"))?;
+            bail_with_error_body(self.token_text(), status, &body)
+                .with_context(|| format!("GET {url} failed"))?;
         }
         let resp: VersionResponse =
             serde_json::from_slice(&body).context("Failed to parse VersionResponse")?;
@@ -509,7 +625,8 @@ impl ApiClient {
             .with_context(|| format!("GET {url} failed"))?;
         self.record("get_docs", &url, status, None, &body);
         if !status.is_success() {
-            bail_with_error_body(status, &body).with_context(|| format!("GET {url} failed"))?;
+            bail_with_error_body(self.token_text(), status, &body)
+                .with_context(|| format!("GET {url} failed"))?;
         }
         let docs: DocsResponse =
             serde_json::from_slice(&body).context("Failed to parse DocsResponse")?;
@@ -559,7 +676,7 @@ impl ApiClient {
             .with_context(|| format!("POST {url} failed"))?;
         if !status.is_success() {
             self.record("submit_job", &url, status, None, &body);
-            bail_with_error_body(status, &body)?;
+            bail_with_error_body(self.token_text(), status, &body)?;
         }
 
         let accepted = match serde_json::from_slice::<JobAccepted>(&body) {
@@ -587,7 +704,7 @@ impl ApiClient {
             .with_context(|| format!("GET {url} failed"))?;
         self.record("get_job_status", &url, status, Some(job_id), &body);
         if !status.is_success() {
-            bail_with_error_body(status, &body)?;
+            bail_with_error_body(self.token_text(), status, &body)?;
         }
 
         let resp: JobStatusResponse =
@@ -613,7 +730,7 @@ impl ApiClient {
             .with_context(|| format!("POST {url} failed"))?;
         self.record("cancel_job", &url, status, Some(job_id), &body);
         if !status.is_success() {
-            bail_with_error_body(status, &body)?;
+            bail_with_error_body(self.token_text(), status, &body)?;
         }
         let resp: JobStatusResponse =
             serde_json::from_slice(&body).context("Failed to parse JobStatusResponse")?;
@@ -858,7 +975,16 @@ pub fn validation_refusal(error: &anyhow::Error) -> Option<&RunnerError> {
 /// `ErrorResponse` when the body is one. A body that has an `error` object but
 /// is no contract `ErrorResponse` (for example an error code outside the
 /// contract's set) is reported as non-conformant (SRS-IF-007), with the body.
-fn bail_with_error_body(status: reqwest::StatusCode, body: &[u8]) -> Result<()> {
+fn bail_with_error_body(
+    token: Option<&str>,
+    status: reqwest::StatusCode,
+    body: &[u8],
+) -> Result<()> {
+    // Redact the token first, so neither the parsed `ErrorResponse` message and
+    // details nor a body quoted in an error can carry it (SRS-OPS-005).
+    let raw = String::from_utf8_lossy(body);
+    let body_text = redact_token(&raw, token);
+    let body = body_text.as_bytes();
     match serde_json::from_slice::<ErrorResponse>(body) {
         Ok(err) => Err(RunnerError {
             status,
@@ -941,7 +1067,7 @@ mod tests {
     #[test]
     fn error_body_shows_the_contract_code_and_message() {
         let body = br#"{"error":{"code":"NOT_FOUND","message":"job 'x' not found","timestamp":"2026-01-01T00:00:00Z"}}"#;
-        let err = bail_with_error_body(reqwest::StatusCode::NOT_FOUND, body).unwrap_err();
+        let err = bail_with_error_body(None, reqwest::StatusCode::NOT_FOUND, body).unwrap_err();
         assert_eq!(err.to_string(), "API error 404 Not Found: NOT_FOUND - job 'x' not found");
     }
 
@@ -949,7 +1075,7 @@ mod tests {
     #[test]
     fn error_body_with_a_code_outside_the_contract_is_non_conformant() {
         let body = br#"{"error":{"code":"JOB_NOT_FOUND","message":"job 'x' not found","timestamp":"2026-01-01T00:00:00Z"}}"#;
-        let err = bail_with_error_body(reqwest::StatusCode::NOT_FOUND, body).unwrap_err();
+        let err = bail_with_error_body(None, reqwest::StatusCode::NOT_FOUND, body).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("non-conformant error body"), "{msg}");
         assert!(msg.contains("JOB_NOT_FOUND"), "{msg}");
@@ -958,8 +1084,8 @@ mod tests {
     /// Verifies: SRS-REL-003
     #[test]
     fn error_body_that_is_no_json_is_shown_as_is() {
-        let err =
-            bail_with_error_body(reqwest::StatusCode::BAD_GATEWAY, b"upstream down").unwrap_err();
+        let err = bail_with_error_body(None, reqwest::StatusCode::BAD_GATEWAY, b"upstream down")
+            .unwrap_err();
         assert_eq!(err.to_string(), "API returned 502 Bad Gateway: upstream down");
     }
 
@@ -988,6 +1114,138 @@ mod tests {
         let r = Redacted("my-secret".to_owned());
         assert_eq!(format!("{r}"), "[REDACTED]");
         assert_eq!(format!("{r:?}"), "[REDACTED]");
+    }
+
+    /// Verifies: SRS-OPS-005
+    #[test]
+    fn token_and_its_json_escaped_form_are_redacted() {
+        let tok = "s3cret-token";
+        let once = redact_token("a s3cret-token b", Some(tok));
+        assert_eq!(once, "a [REDACTED] b");
+        assert!(matches!(redact_token("nothing here", Some(tok)), Cow::Borrowed(_)));
+        assert_eq!(redact_token("s3cret-token", None), "s3cret-token");
+        // A token that JSON escapes is redacted in its escaped form too.
+        let odd = "to\"ken";
+        let json = serde_json::to_string(&format!("echo {odd}")).unwrap();
+        let redacted = redact_token(&json, Some(odd));
+        assert!(!redacted.contains(odd), "{redacted}");
+        assert!(!redacted.contains("to\\\"ken"), "{redacted}");
+        assert!(redacted.contains("[REDACTED]"), "{redacted}");
+    }
+
+    /// Verifies: SRS-OPS-005
+    #[test]
+    fn strip_url_credentials_removes_userinfo_and_keeps_plain_urls() {
+        assert_eq!(
+            strip_url_credentials("https://svc:hunter2@runner.example:3000/api"),
+            "https://runner.example:3000/api"
+        );
+        assert_eq!(strip_url_credentials("https://svc@runner.example"), "https://runner.example/");
+        assert_eq!(
+            strip_url_credentials("https://runner.example:3000/api"),
+            "https://runner.example:3000/api"
+        );
+        assert_eq!(strip_url_credentials("http://localhost:8080"), "http://localhost:8080");
+        // Unparseable strings still lose a user@ authority.
+        assert_eq!(strip_url_credentials("svc@host/path"), "host/path");
+        assert_eq!(strip_url_credentials("not a url"), "not a url");
+    }
+
+    /// Verifies: SRS-OPS-005
+    #[test]
+    fn a_url_with_credentials_is_refused_without_echoing_them() {
+        for url in [
+            "https://svc:hunter2@runner.example",
+            "https://svc@runner.example",
+            "http://svc:hunter2@localhost:3000",
+        ] {
+            let err = check_url_has_no_credentials(url).expect_err("credentials must be refused");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("token_env"), "the error says where to put it: {msg}");
+            for secret in ["svc", "hunter2"] {
+                assert!(!msg.contains(secret), "{secret} leaked into: {msg}");
+            }
+        }
+        assert!(check_url_has_no_credentials("https://runner.example").is_ok());
+        assert!(check_url_has_no_credentials("not a url").is_ok(), "left to check_transport");
+    }
+
+    /// Verifies: SRS-OPS-005
+    #[test]
+    fn recorded_response_body_and_url_are_redacted() {
+        let client = make_client(0);
+        client.record(
+            "get_job_status",
+            "http://svc:hunter2@localhost:9999/api/v1/jobs/job-1",
+            reqwest::StatusCode::OK,
+            Some("job-1"),
+            br#"{"message":"echo secret-token here","details":{"auth":"secret-token"}}"#,
+        );
+        let recorded = client.take_recorded();
+        assert_eq!(recorded.len(), 1);
+        let body = String::from_utf8(recorded[0].body.clone()).unwrap();
+        assert!(!body.contains("secret-token"), "token leaked into recorded body: {body}");
+        assert!(body.contains("[REDACTED]"), "body should show redaction: {body}");
+        assert!(!recorded[0].url.contains("svc"), "user name leaked into URL: {}", recorded[0].url);
+        assert!(
+            !recorded[0].url.contains("hunter2"),
+            "password leaked into URL: {}",
+            recorded[0].url
+        );
+        assert_eq!(recorded[0].url, "http://localhost:9999/api/v1/jobs/job-1");
+        assert_eq!(recorded[0].job_id.as_deref(), Some("job-1"));
+    }
+
+    /// Verifies: SRS-OPS-005
+    #[test]
+    fn recorded_body_is_byte_for_byte_when_no_token_is_configured() {
+        let client = ApiClient::new("http://localhost:9999", None, ClientOptions::default())
+            .expect("client should build");
+        let body = b"\x00binary\xffbody";
+        client.record(
+            "get_docs",
+            "http://localhost:9999/api/v1/docs",
+            reqwest::StatusCode::OK,
+            None,
+            body,
+        );
+        assert_eq!(client.take_recorded()[0].body, body);
+    }
+
+    /// Verifies: SRS-OPS-005
+    #[test]
+    fn client_strips_url_credentials_defensively() {
+        let client = ApiClient::new(
+            "http://svc:hunter2@localhost:9999",
+            Some("tok"),
+            ClientOptions::default(),
+        )
+        .expect("local http client should build");
+        assert_eq!(client.base_url, "http://localhost:9999");
+        assert!(format!("{client:?}").find("hunter2").is_none());
+    }
+
+    /// Verifies: SRS-OPS-005
+    #[test]
+    fn error_body_with_the_token_is_redacted() {
+        let body = br#"{"error":{"code":"NOT_FOUND","message":"no job s3cret-token","timestamp":"2026-01-01T00:00:00Z"}}"#;
+        let err = bail_with_error_body(Some("s3cret-token"), reqwest::StatusCode::NOT_FOUND, body)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(!msg.contains("secret-token"), "token leaked into error: {msg}");
+        assert!(msg.contains("[REDACTED]"), "error should show redaction: {msg}");
+        // A non-conformant body is quoted redacted too.
+        let odd = br#"{"error":{"code":"JOB_NOT_FOUND","message":"s3cret-token"}}"#;
+        let err = bail_with_error_body(Some("s3cret-token"), reqwest::StatusCode::NOT_FOUND, odd)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(!msg.contains("secret-token"), "token leaked into error: {msg}");
+        // A plain text error body is quoted redacted too.
+        let plain = b"upstream said s3cret-token";
+        let err =
+            bail_with_error_body(Some("s3cret-token"), reqwest::StatusCode::BAD_GATEWAY, plain)
+                .unwrap_err();
+        assert!(!format!("{err:#}").contains("secret-token"), "{err:#}");
     }
 
     /// Verifies: SRS-IF-010

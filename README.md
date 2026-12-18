@@ -108,6 +108,12 @@ allowed values and the loader's bounds (SRS-FUNC-013). Committed copies live in
 editor's YAML language server, as the `# yaml-language-server: $schema=...`
 hints in the examples do).
 
+Credentials live only in the environment variable named by `runner.token_env`;
+a `runner.url` with a user name or password is refused. The bearer token is
+redacted from every response the reporter records (even when a Runner echoes
+it), and from the report, PDF, traceability files, QDP archive and terminal
+output (SRS-OPS-005).
+
 ## Documentation
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — target design.
