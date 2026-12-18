@@ -77,7 +77,12 @@ that spec's outcome, and a `note` that no requirement baseline was available so
 coverage against it could not be checked (the report JSON, the PDF and the
 terminal summary carry the same note, and preflight warns about it). Configure
 `docs.directory` on the Runner to serve StrictDoc requirements; the matrix then
-also lists the declared baseline and checks coverage against it.
+also lists the declared baseline and checks coverage against it. If
+`docs.directory` is configured but missing or unreadable, `GET /api/v1/docs`
+answers 503 `DOCS_UNAVAILABLE` (different from the valid empty 200): the
+reporter and preflight stop before submitting any job with the message that the
+Runner's requirement documents are unavailable, the run writes its blocked-run
+report and exits 1, and `/api/v1/health` reports `degraded`.
 
 The runner treats the binary under test as untrusted: its tool containers have
 no network (`--network none`), no capabilities and no way to gain privileges,
@@ -90,10 +95,16 @@ decodes it into the job workspace and hands it to the binary as configured
 submission. The Runner is bounded against runaway input: captured
 container output is capped (`output_limits`, default 64 MiB stdout / 16 MiB
 stderr, excess drained and discarded; stdout over its cap fails the job),
-`max_queued_jobs` (default 64) bounds the waiting queue, `max_timeout_secs`
+`max_queued_jobs` (default 64) bounds the waiting queue: a submission while it
+is full is refused with 429 `QUEUE_FULL` and a `Retry-After` header and creates
+no job, and the reporter waits and resubmits (outside `retry_max`, bounded by
+`runner.job_safety_timeout_secs`); `max_timeout_secs`
 (default 24 h) bounds a job's `timeout_secs`, every outbound Docker and
 SonarQube call has a timeout, and HTTP connections have header, handshake and
-idle timeouts. On SIGTERM/SIGINT the Runner stops accepting jobs, cancels the
+idle timeouts. A broken or timed-out measurement tool does not fail the job:
+the affected metrics are `null` and the job response's `tool_errors` names the
+tool and reason (a constraint on such a metric fails, naming it). On
+SIGTERM/SIGINT the Runner stops accepting jobs, cancels the
 running and queued jobs, removes their containers and workspaces and exits
 within a 30 s grace period; at startup it sweeps its own leftover `sqt-*`
 containers and stale workspace directories. `/api/v1/health` reports `degraded`

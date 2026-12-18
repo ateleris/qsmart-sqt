@@ -91,6 +91,7 @@ async fn spawn_runner(submitted: Submitted, failing: Option<WorkloadType>) -> St
                         output: None,
                         asan_findings: None,
                         profile: None,
+                        tool_errors: Vec::new(),
                     })
                 }
             }),

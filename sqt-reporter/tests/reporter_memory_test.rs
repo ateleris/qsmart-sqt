@@ -210,6 +210,7 @@ async fn only_the_final_status_response_is_persisted() {
                     output: None,
                     asan_findings: None,
                     profile: None,
+                    tool_errors: Vec::new(),
                 })
             }
         }),

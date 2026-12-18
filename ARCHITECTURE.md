@@ -387,7 +387,9 @@ runner:
                                      # the Reporter never exceeds the bound the
                                      # Runner declares in /version either
   job_timeout_secs: 300              # project-default per-job timeout; overridable per spec (SRS-PERF-004)
-  retry_max: 3                       # transient-error retry ceiling (SRS-FUNC-020)
+  retry_max: 3                       # transient-error retry ceiling (SRS-FUNC-020); a full
+                                     # queue (429 QUEUE_FULL) is waited out and resubmitted
+                                     # outside this ceiling, bounded by job_safety_timeout_secs
   retry_backoff_initial_secs: 1      # initial retry backoff, doubling, capped at 60 s (SRS-FUNC-020)
   request_timeout_secs: 30           # idle timeout per request: wait for headers and between
                                      # body chunks (#156); not a bound on the whole body
@@ -473,7 +475,7 @@ workspace: /var/sqt/workspace         # default: /tmp/sqt-dev-server
 
 # Resource bounds (#146). Every default is shown; all are optional.
 max_finished_jobs: 1000               # finished jobs kept for GET /api/v1/jobs/{id}
-max_queued_jobs: 64                   # accepted jobs allowed to wait; a further POST is refused
+max_queued_jobs: 64                   # accepted jobs allowed to wait; a further POST is 429 QUEUE_FULL + Retry-After
 max_timeout_secs: 86400               # largest timeout_secs a job may ask for (24 h)
 output_limits:                        # captured container output; the pipes are always drained
   max_stdout_bytes: 67108864          # 64 MiB; more stdout fails the job with EXECUTION_ERROR
@@ -615,11 +617,13 @@ runaway binary or a flood of requests:
   prefix).
 - **Job queue and store.** The queue is bounded (`max_queued_jobs`, default
   64, counted under the store lock): a submission while 64 jobs already wait is
-  refused. The contract defines only 202/400/401/413/500 for `POST
-  /api/v1/jobs`, so the refusal is 500 `INTERNAL_ERROR` — the closest defined
-  response; a future contract revision may define 429/503. Finished jobs are
-  evicted per `max_finished_jobs`, so neither the queue nor the store grows
-  without bound.
+  refused with **429 `QUEUE_FULL`** and a `Retry-After` header in seconds (1 s
+  on the reference Runner); no job is created (#160). SQT Reporter waits the
+  `Retry-After` (capped at 60 s, falling back to its back-off when absent) and
+  resubmits, outside `retry_max`, bounded by `runner.job_safety_timeout_secs`;
+  past that the spec is `INFRA_ERROR` saying the queue stayed full. Finished
+  jobs are evicted per `max_finished_jobs`, so neither the queue nor the store
+  grows without bound.
 - **Job timeouts.** `timeout_secs` must be at most `max_timeout_secs` (default
   86400, 24 h): above it is 400 `VALIDATION_ERROR`. The deadline is computed
   with checked arithmetic, so even a huge `timeout_secs` never panics on
@@ -1269,7 +1273,8 @@ What counts as transient depends on whether the request may be sent twice:
 |---|---|---|
 | Connection not established (refused, DNS, connect timeout) | retry | retry |
 | Timeout, or connection reset before or during the response | retry | not retried |
-| 502, 503, 504, 429 | retry | 503, 429 only |
+| 502, 503, 504, 429 | retry | 503 only |
+| 429 `QUEUE_FULL` | retried as transient | waited `Retry-After` and resubmitted, outside `retry_max` |
 | 500 and 4xx | not retried | not retried |
 
 The contract has no idempotency key, so a submission is sent again only when
@@ -1277,6 +1282,15 @@ the Runner cannot have created the job: the connection never came up, or the
 Runner answered that it did not accept the request. Anything else could
 duplicate the job. A response that triggered a retry is kept as run evidence
 like any other. This is distinct from the steady-state polling backoff in §5.9.
+
+**Queue full (429 `QUEUE_FULL`, contract 3.0, #160):** a full Runner queue
+creates no job, so the Reporter waits the `Retry-After` seconds the Runner
+sent (or its own retry back-off when the header is absent), caps the wait at
+60 s, logs each wait at info level and resubmits. These waits do not count
+against `runner.retry_max`; they are bounded by
+`runner.job_safety_timeout_secs` from the first submission. Past that bound the
+specification becomes an `INFRA_ERROR` whose message says the Runner's job
+queue stayed full (keeping the Runner's `QUEUE_FULL` code).
 
 **Credential redaction (SRS-OPS-005):** Bearer tokens are redacted from all
 operational output (log lines, terminal summary, persisted evidence, verbose
@@ -1340,6 +1354,12 @@ Each job runs in one of two modes, set by the `mode` field. The workload type is
 |---|---|---|
 | `latency` (default) | Each inference measured independently | `time.avg_ms`, `time.latency_p50/p95/p99_ms` |
 | `throughput` | Backend maximises pipeline utilisation | `time.throughput_fps` |
+
+The latency percentiles use the **nearest-rank** estimator over the ascending
+sorted per-run times: `rank = ceil(p / 100 * n)`, clamped to `1..=n`, value =
+`sorted[rank - 1]`; no interpolation. p50/p95/p99 need at least 2/20/100
+measured runs. Tooling jobs (a job of their own for an instrumentation other
+than `none`) run only after the primary job completed with `return_code` 0.
 
 ### 5.4 Instrumentation Options
 
@@ -1525,6 +1545,10 @@ base64-encoded plus JSON framing (`PAYLOAD_TOO_LARGE` above that, #156).
 { "job_id": "job-abc123", "status": "accepted", "created_at": "2026-03-06T10:00:00Z" }
 ```
 
+**Response** (429 Too Many Requests — queue full, #160): `ErrorResponse` with
+code `QUEUE_FULL` and a `Retry-After` header in seconds; no job is created.
+The Reporter waits and resubmits as described in §5.1.
+
 #### 5.5.2 Get Job Status
 
 **Endpoint**: `GET /api/v1/jobs/{job_id}`
@@ -1594,27 +1618,38 @@ base64-encoded plus JSON framing (`PAYLOAD_TOO_LARGE` above that, #156).
 
 **Terminal states**: `complete`, `timed_out`, `failed` and `cancelled`. SQT stops polling when the job
 reaches a terminal state. A `complete` job may have `null` metric fields - those indicate
-unavailable tools, not infrastructure failure. A `timed_out` job's runs exceeded
-`timeout_secs`: an ordinary run outcome (ADD SDD-SEC-004), which SQT records as FAIL of
-every constraint without a figure, not as INFRA_ERROR. A `failed` status means the job
-could not run to the end; SQT records it as INFRA_ERROR. Both carry `error`, a `JobError`
-(contract 2.0, #65):
+unavailable tools, not infrastructure failure, and a broken or timed-out measurement tool
+is encoded only as null metrics plus a `tool_errors` entry (contract 3.0, #160):
 
 ```json
-{ "code": "TOOL_ERROR", "message": "valgrind failed: no leak summary", "details": { "tool": "valgrind" } }
+"tool_errors": [{ "tool": "valgrind", "reason": "valgrind: failed to read XML output" }]
+```
+
+`tool_errors` is a required array on every `JobStatusResponse` (empty when every tool
+worked). The reference Runner names its tools `valgrind`, `asan`, `gprof`, `lcov`
+(coverage), `static_analysis`, `sonarqube` and `binary_size`. A constraint on a metric that
+is null because of a tool error fails (SRS-REL-002) and its message names the tool and
+reason; the tool errors are shown per specification in `report.json` (report schema 3.2)
+and the PDF. A `timed_out` job's runs exceeded `timeout_secs`: an ordinary run outcome
+(ADD SDD-SEC-004), which SQT records as FAIL of every constraint without a figure, not as
+INFRA_ERROR. A `failed` status means the job could not run to the end; SQT records it as
+INFRA_ERROR. Both carry `error`, a `JobError`:
+
+```json
+{ "code": "EXECUTION_ERROR", "message": "compilation failed (exit 1)", "details": { "stage": "compile" } }
 ```
 
 | `error.code` | Status | Meaning |
 |---|---|---|
 | `TIMEOUT` | `timed_out` | The binary's runs outlasted `timeout_secs` |
 | `EXECUTION_ERROR` | `failed` | The binary-under-test could not be built or started |
-| `TOOL_ERROR` | `failed` | The tool of the job's `instrumentation` failed after the binary ran successfully; `details.tool` names it |
 | `INFRASTRUCTURE_ERROR` | `failed` | The Runner's own infrastructure failed (container engine, workspace, configuration) |
 | `CANCELLED` | `cancelled` | The client cancelled the job (contract 3.0, #63) |
 
-A tool that fails after a *failed* run does not fail the job: the binary may have left
-nothing to read, so the figure is null and the job reports the run's `return_code`. Static
-analysis and SonarQube are not instrumentations; their failure leaves their figures null.
+A measurement tool that fails — after a successful or a failed run, or because it exceeded
+its own time bound — never fails the job: its metrics are `null` and `tool_errors` says why.
+Static analysis and SonarQube are not instrumentations; their failure likewise leaves their
+figures null with a `tool_errors` entry.
 
 A binary that never started is not a measurement either (#144). When `docker run` ends with
 docker's failure code (125 to 127) and docker, the container's shell or GNU time says on
@@ -1677,7 +1712,11 @@ infrastructure can call it without understanding the SQT API.
 
 If the docs directory is configured, the health check additionally verifies that
 it exists and is readable. A missing docs directory is reported as `degraded`
-rather than `unhealthy` because it does not prevent job execution.
+rather than `unhealthy` because it does not prevent job execution; `GET
+/api/v1/docs` answers 503 `DOCS_UNAVAILABLE` in that case (§5.10, #160). A
+Runner with no docs directory configured is also `degraded` (`docs_dir:
+not_configured`) but `/docs` answers 200 with an empty list: it declares no
+documents.
 
 The execution backend is re-checked on every probe (#148): the Docker daemon
 (`docker info`, 3 s bound) is asked again when the cached answer is older than
@@ -1846,12 +1885,15 @@ cpu.avg_normalized_pct = (average CPU used across all cores) / (core_count * 100
 - `NOT_FOUND`: Job not found
 - `TIMEOUT`: Reserved; no route returns it (a job that outlasts its timeout ends `timed_out` with `error.code` `TIMEOUT`, not an `ErrorResponse`)
 - `UNAUTHORIZED`: Missing or invalid Bearer token
-- `PAYLOAD_TOO_LARGE`: The request body exceeds the Runner's HTTP body limit (413). The reference Runner sizes it to admit `max_input_bytes` decoded bytes base64-encoded plus 64 KiB of JSON framing; an input over `max_input_bytes` is 400 `VALIDATION_ERROR`
-- `INTERNAL_ERROR`: Internal server error; also the refusal of a `POST /api/v1/jobs` when the queue is full (#146; the contract defines no 429/503 for that operation)
+- `PAYLOAD_TOO_LARGE`: The request body exceeds the Runner's HTTP body limit (413). The reference Runner sizes it to admit `max_input_bytes` decoded bytes base64-encoded plus 64 KiB of JSON framing (`ceil(max_input_bytes / 3) * 4 + 65536`); an input over `max_input_bytes` is 400 `VALIDATION_ERROR`
+- `QUEUE_FULL`: The Runner's job queue is full (429, #160); no job was created. The response carries `Retry-After` in seconds; the Reporter waits and resubmits
+- `DOCS_UNAVAILABLE`: The Runner's configured requirement documents directory is missing or cannot be read (503, #160); distinct from a 200 with an empty `documents` list
+- `INTERNAL_ERROR`: Internal server error
 
 `details` is an optional object with free-form keys (contract 2.0; a string before).
-The reference Runner fills it for a failed tool's `JobError` (`details.tool`) only;
-the validation errors above carry a message alone.
+The reference Runner fills it where it has structured context; a broken measurement tool is
+not an error, it is a `tool_errors` entry on the job response. The validation errors above
+carry a message alone.
 
 **SQT Reporter behaviour on error responses (SRS-REL-003):** The Reporter surfaces the
 Runner-supplied `error.code`, `error.message`, and `error.details` in both the terminal
@@ -1878,12 +1920,16 @@ maximum delay: 30 s (configurable: runner.poll_interval_max_secs)
 (receiving job IDs via 202 Accepted), then polls all outstanding IDs
 concurrently — one async task per job. When the total number of in-flight jobs
 exceeds `max_concurrent_jobs` (SRS-PERF-002), further submissions queue until
-in-flight slots free up. The effective bound is the configured one, lowered to
-whatever the Runner declares in its `/version` response (`max_concurrent_jobs`),
-so a serial Runner gets one job at a time; a declared 0 is refused as a
-non-conformant response before any job is submitted (SRS-IF-007). The per-job
-polling tasks run independently; a job completing early does not delay
-evaluation of subsequent specs.
+in-flight slots free up. The effective bound is the configured one (default **8**),
+lowered to whatever the Runner declares in its `/version` response
+(`max_concurrent_jobs`), so a serial Runner gets one job at a time; when the
+Runner declares no concurrency, the configured bound (default 8) applies; a
+declared 0 is refused as a non-conformant response before any job is submitted
+(SRS-IF-007). A submission answered 429 `QUEUE_FULL` is waited out
+(`Retry-After`, capped at 60 s, outside `retry_max`, bounded by
+`job_safety_timeout_secs`) and resubmitted (§5.1). The per-job polling tasks
+run independently; a job completing early does not delay evaluation of
+subsequent specs.
 
 **Runner-side execution:** The Runner currently executes one job at a time
 (concurrency limit = 1 on the Runner). This is a valid initial implementation:
@@ -1911,7 +1957,11 @@ once per qualification session before any jobs are submitted.
 }
 ```
 
-- `documents` may be an empty array if the server has no requirements documents configured.
+- `documents` may be an empty array if the server has no requirements documents configured:
+  a valid "the Runner declares no documents" answer. It is different from **503
+  `DOCS_UNAVAILABLE`** (contract 3.0, #160), which the reference Runner answers when a
+  configured docs directory is missing or cannot be read; `/health` reports that as
+  `degraded`.
 - The reference Runner caches the encoded response and rebuilds it only when a
   file's size or mtime or the directory listing changes (#146).
 - `content` is the full raw StrictDoc text, UTF-8 encoded with LF line endings.
@@ -1920,8 +1970,11 @@ once per qualification session before any jobs are submitted.
 **SQT Reporter behaviour**:
 
 1. Fetch `GET /api/v1/docs`. If the fetch fails after retries (transport error,
-   401, 500, unparsable body), the run stops with exit code 1 before any job is
-   submitted: a failed discovery is not an empty one. An empty `documents` array
+   401, 500, 503 `DOCS_UNAVAILABLE`, unparsable body), the run stops before any
+   job is submitted with the clear message "the Runner's requirement documents
+   are unavailable: …" and exit code 1 (the blocked-run rule: every spec is
+   reported BLOCKED in the blocked-run report), as pre-flight fails too: a
+   failed discovery is not an empty one (#160). An empty `documents` array
    proceeds with the project's specs only: the terminal summary and report
    (`discovery.status: empty`) say that no Runner-declared requirements were
    obtained, pre-flight warns that the matrix will be built from the specs only,
@@ -2578,7 +2631,7 @@ copy never prevents the artefacts in the run directory from being written (#157)
 
 ```text
 <report.output_dir>/runs/<run_id>/       run_id = UTC timestamp, e.g. 20261022T101530123Z
-    report.json                          run report, schema 3.1 (SRS-FUNC-009)
+    report.json                          run report, schema 3.2 (SRS-FUNC-009)
     report.pdf
     traceability.json, traceability.txt  always: union of the Runner baseline and
                                          project results, or project_declared
@@ -2640,8 +2693,9 @@ responses received so far and the manifest are still written.
   effective/configured/Runner-declared concurrency bound; the declared API
   profile's `name`, `version`, `id` and `element_count` when one is configured —
   SRS-DATA-003, SRS-FUNC-021), the
-  `interrupted` flag (SRS-OPS-008), and `summary.output_errors` when a write
-  failed (#157). An `INFRA_ERROR` or `CANCELLED` specification reports one
+  `interrupted` flag (SRS-OPS-008), `summary.output_errors` when a write
+  failed (#157), and per-spec `tool_errors` when a measurement tool could not
+  measure (#160). An `INFRA_ERROR` or `CANCELLED` specification reports one
   outcome per declared constraint (metric, operator, threshold, outcome kind,
   message) instead of a synthetic `infra` row (SRS-FUNC-009, #158). The
   always-empty `target.binary` field is gone: the contract carries no binary
@@ -2657,7 +2711,8 @@ responses received so far and the manifest are still written.
   the new optional fields (project identity, measurement settings, discovery
   duplicates, and `note` when no requirement baseline was available) are
   included. 3.1 adds the optional `provenance.api_profile` record
-  (SRS-FUNC-021). The per-spec outcome evidence files carry the same
+  (SRS-FUNC-021). 3.2 adds the optional per-spec `tool_errors` list (#160). The
+  per-spec outcome evidence files carry the same
   version
 
 #### PDF Report (ECSS-oriented summary)
@@ -2790,7 +2845,7 @@ it (§9.1, §9.4).
 
 ```
 Validation Report - Klepsydra AI ML-L v1.0.0
-schema_version: 3.1
+schema_version: 3.2
 ═══════════════════════════════════════════════════════════════
 
 Provenance (SRS-DATA-003):

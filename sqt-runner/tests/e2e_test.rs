@@ -261,8 +261,8 @@ fn start_runner_with_input_mode(
     write(&dir.join("docs/e2e.sdoc"), BASELINE_SDOC);
     write(&dir.join("docs/attestation.txt"), "signed off\n");
     // An image that exists (so preflight passes) but has no valgrind in it:
-    // the tooling job then fails to measure, exactly what the infra-error case
-    // below needs.
+    // the tooling job then completes with `tool_errors` and a null metric,
+    // exactly what the broken-tool case below needs.
     let valgrind_tool = valgrind_image
         .map(|image| format!("    valgrind:\n      image: {image}\n"))
         .unwrap_or_default();
@@ -449,31 +449,55 @@ async fn orchestrator_against_the_reference_runner() {
     assert!(report.results.iter().all(|r| r.outcome_kind == OutcomeKind::Pass));
     assert!(!report.summary.is_gate_failure(false), "an all-pass run must pass the gate");
 
-    // The infrastructure-error path (SRS-VAL-001). Against a second Runner
-    // that answers `instrumentation: valgrind` but has no valgrind in its
-    // image, the Valgrind tooling job fails: the spec is an INFRA_ERROR, not a
-    // constraint failure, and the run still completes the other specs
-    // (SRS-OPS-006).
-    let infra_dir = dir.join("infra-runner");
-    std::fs::create_dir_all(&infra_dir).unwrap();
-    let (_infra_runner, infra_url) = start_runner(&infra_dir, Some(RUN_IMAGE));
-    let infra = spec(&dir, "infra.sqt.yaml", "REQ-E2E-SLOW", "instrumentation:\n  - valgrind\n", 0);
-    let (report, _) = run_session(&infra_url, &dir, &[&pass, &fail, &infra]).await.unwrap();
+    // The broken-tool path (#160): against a second Runner that answers
+    // `instrumentation: valgrind` but has no valgrind in its image, the
+    // Valgrind tooling job still completes with `memory.leaks_bytes` null and
+    // a `tool_errors` entry naming valgrind and the reason. A spec that
+    // requested that instrumentation cannot get its evidence, so it fails
+    // (not an infrastructure error); the tool errors are in report.json.
+    let broken_dir = dir.join("broken-tool-runner");
+    std::fs::create_dir_all(&broken_dir).unwrap();
+    let (_broken_runner, broken_url) = start_runner(&broken_dir, Some(RUN_IMAGE));
+    let broken_spec =
+        spec(&dir, "broken-tool.sqt.yaml", "REQ-E2E-SLOW", "instrumentation:\n  - valgrind\n", 0);
+    let (report, written) =
+        run_session(&broken_url, &dir, &[&pass, &fail, &broken_spec]).await.unwrap();
+    let broken_result = report
+        .results
+        .iter()
+        .find(|r| r.requirement_uid == "REQ-E2E-SLOW")
+        .expect("the broken-tool spec is in the report");
     assert_eq!(
-        *outcome_of(&report, "REQ-E2E-SLOW"),
-        OutcomeKind::InfraError,
-        "a tooling job that cannot measure is an infrastructure error: {:?}",
+        broken_result.outcome_kind,
+        OutcomeKind::Fail,
+        "a broken tooling job completes with a tool error and the unavailable instrumentation fails: {:?}",
         report.results.iter().map(|r| (&r.requirement_uid, &r.outcome_kind)).collect::<Vec<_>>()
     );
-    assert_eq!(report.summary.infra_errors, 1, "one infrastructure-failed spec");
-    let infra_result = report.results.iter().find(|r| r.requirement_uid == "REQ-E2E-SLOW");
-    let message = &infra_result.unwrap().outcomes[0].message;
+    assert_eq!(report.summary.infra_errors, 0, "a broken tool is not an infrastructure error");
+    let messages: String =
+        broken_result.outcomes.iter().map(|o| o.message.as_str()).collect::<Vec<_>>().join("\n");
     assert!(
-        message.contains("Valgrind job") && message.contains("TOOL_ERROR"),
-        "the infrastructure error is the Valgrind tool, not the primary job: {message}"
+        messages.contains("valgrind") && messages.contains("failed to read XML output"),
+        "the outcome names the tool and reason: {messages}"
     );
+    assert_eq!(broken_result.tool_errors.len(), 1, "{:?}", broken_result.tool_errors);
+    assert_eq!(broken_result.tool_errors[0].tool, "valgrind");
+    assert!(
+        broken_result.tool_errors[0].reason.contains("failed to read XML output"),
+        "{}",
+        broken_result.tool_errors[0].reason
+    );
+    let report_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&written.report_json).unwrap()).unwrap();
+    let spec_json = report_json["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["requirement_uid"] == "REQ-E2E-SLOW")
+        .unwrap();
+    assert_eq!(spec_json["tool_errors"][0]["tool"], "valgrind", "{spec_json}");
     assert_eq!(*outcome_of(&report, "REQ-E2E-PASS"), OutcomeKind::Pass);
-    assert!(report.summary.is_gate_failure(false), "an infrastructure error fails the gate");
+    assert!(report.summary.is_gate_failure(false), "the failed specs fail the gate");
 }
 
 /// Submit one plain job to `client` and wait for it to end.

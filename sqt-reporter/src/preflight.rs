@@ -216,11 +216,15 @@ async fn check_docs(client: &ApiClient) -> Option<DocsResponse> {
             Some(docs)
         }
         Err(e) => {
-            console::line(format_args!("  [FAIL] Docs endpoint check failed: {e:#}"));
+            console::line(format_args!(
+                "  [FAIL] the Runner's requirement documents are unavailable: {e:#}"
+            ));
             progress::failed(
                 Step::RequirementsDiscovery,
-                format!("pre-flight: the Runner's declared requirements could not be read: {e:#}"),
-                "check that the Runner's docs endpoint answers and serves the requirement baseline",
+                format!("pre-flight: the Runner's requirement documents are unavailable: {e:#}"),
+                "check that the Runner's docs directory exists and is readable (its docs endpoint \
+                 answers 200 with its documents, or 503 DOCS_UNAVAILABLE when the directory is \
+                 missing or unreadable); no job was submitted",
             );
             None
         }

@@ -620,6 +620,24 @@ pub struct JobOutput {
     pub outputs_checksum: Option<String>,
 }
 
+/// Why a measurement tool left its metrics `null` (contract 3.0, #160): the
+/// tool's name and a human-readable reason. `JobStatusResponse.tool_errors` is
+/// the list of them; a job that completes with every tool working has none.
+///
+/// `deny_unknown_fields` implements SRS-IF-007.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolError {
+    /// The tool that could not measure. The reference Runner uses its
+    /// collector names: `valgrind`, `asan`, `gprof`, `lcov` (coverage),
+    /// `static_analysis`, `sonarqube`, `binary_size`. A Runner may use names
+    /// of its own.
+    pub tool: String,
+    /// What went wrong, e.g. a tool that was missing, failed or exceeded its
+    /// time bound.
+    pub reason: String,
+}
+
 // ---------------------------------------------------------------------------
 // Status response
 // ---------------------------------------------------------------------------
@@ -677,6 +695,10 @@ pub struct JobStatusResponse {
     /// has run and when the profile could be produced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<Profile>,
+    /// The measurement tools that could not measure this job (#160, contract
+    /// 3.0): each entry names the tool and why its metrics are `null`. Always
+    /// present; empty when every tool worked.
+    pub tool_errors: Vec<ToolError>,
 }
 
 // ---------------------------------------------------------------------------
@@ -860,6 +882,12 @@ pub enum ErrorCode {
     Unauthorized,
     /// The request body is too large (HTTP 413).
     PayloadTooLarge,
+    /// The Runner's job queue is full; no job was created. Retry after the
+    /// `Retry-After` header (HTTP 429).
+    QueueFull,
+    /// The Runner's configured requirement documents directory is missing or
+    /// cannot be read (HTTP 503).
+    DocsUnavailable,
     /// The Runner failed internally (HTTP 500).
     InternalError,
 }
@@ -873,6 +901,8 @@ impl ErrorCode {
             Self::Timeout => "TIMEOUT",
             Self::Unauthorized => "UNAUTHORIZED",
             Self::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
+            Self::QueueFull => "QUEUE_FULL",
+            Self::DocsUnavailable => "DOCS_UNAVAILABLE",
             Self::InternalError => "INTERNAL_ERROR",
         }
     }
@@ -951,9 +981,6 @@ pub enum JobErrorCode {
     Timeout,
     /// The binary-under-test could not be built or started.
     ExecutionError,
-    /// A measurement tool of the job's instrumentation failed after the
-    /// binary ran; `details.tool` names it.
-    ToolError,
     /// The Runner's own infrastructure failed (container engine, workspace,
     /// configuration).
     InfrastructureError,
@@ -967,7 +994,6 @@ impl JobErrorCode {
         match self {
             Self::Timeout => "TIMEOUT",
             Self::ExecutionError => "EXECUTION_ERROR",
-            Self::ToolError => "TOOL_ERROR",
             Self::InfrastructureError => "INFRASTRUCTURE_ERROR",
             Self::Cancelled => "CANCELLED",
         }
@@ -1019,6 +1045,33 @@ mod tests {
         assert_eq!(accepted.queue_position, 0);
     }
 
+    /// `tool_errors` is required on every response and carries `{tool, reason}`
+    /// objects; a missing field is non-conformant, an unknown key is rejected
+    /// (#160).
+    /// Verifies: SRS-IF-007
+    #[test]
+    fn job_status_response_tool_errors_are_required_and_closed() {
+        let base = serde_json::json!({
+            "job_id": "job-tools",
+            "use_case": "regression",
+            "mode": "latency",
+            "repetitions": 1,
+            "status": "complete",
+            "created_at": "2026-03-06T10:00:00Z",
+            "metrics": metrics_json(&[]),
+        });
+        // Required: without tool_errors the response is non-conformant.
+        assert!(serde_json::from_value::<JobStatusResponse>(base.clone()).is_err());
+        let mut with = base;
+        with["tool_errors"] = serde_json::json!([{"tool": "valgrind", "reason": "no XML"}]);
+        let resp: JobStatusResponse = serde_json::from_value(with).unwrap();
+        assert_eq!(resp.tool_errors[0].tool, "valgrind");
+        assert_eq!(resp.tool_errors[0].reason, "no XML");
+        // Closed object: an unknown key in a ToolError is rejected.
+        let bad = serde_json::json!([{"tool": "valgrind", "reason": "x", "extra": 1}]);
+        assert!(serde_json::from_value::<Vec<ToolError>>(bad).is_err());
+    }
+
     /// Verifies: SRS-IF-007
     #[test]
     fn job_status_response_deserializes() {
@@ -1031,6 +1084,7 @@ mod tests {
             "created_at": "2026-03-06T10:00:00Z",
             "started_at": "2026-03-06T10:00:01Z",
             "completed_at": "2026-03-06T10:00:05Z",
+            "tool_errors": [],
             "metrics": metrics_json(&[
                 ("return_code", serde_json::json!(0)),
                 ("time.avg_ms", serde_json::json!(87.3)),
@@ -1058,6 +1112,7 @@ mod tests {
             "repetitions": 1,
             "status": "running",
             "created_at": "2026-03-06T10:00:00Z",
+            "tool_errors": [],
             "metrics": metrics_json(&[]),
         });
         let resp: JobStatusResponse = serde_json::from_value(json).unwrap();
@@ -1272,6 +1327,7 @@ mod tests {
             "repetitions": 10,
             "status": "complete",
             "created_at": "2026-03-06T10:00:00Z",
+            "tool_errors": [],
             "hardware": {
                 "type": "cpu",
                 "model": "GR740 Leon4",
@@ -1306,6 +1362,7 @@ mod tests {
             "repetitions": 5,
             "status": "complete",
             "created_at": "2026-03-06T10:00:00Z",
+            "tool_errors": [],
             "metrics": metrics_json(&[]),
             "output": {
                 "type": "classification_labels",
@@ -1361,6 +1418,7 @@ mod tests {
             "repetitions": 1,
             "status": "failed",
             "created_at": "2026-03-06T10:00:00Z",
+            "tool_errors": [],
             "error": {"code": "EXECUTION_ERROR", "message": "binary not found: /opt/model.onnx"},
             "metrics": metrics_json(&[]),
         });
@@ -1384,6 +1442,7 @@ mod tests {
             "repetitions": 1,
             "status": "complete",
             "created_at": "2026-03-06T10:00:00Z",
+            "tool_errors": [],
             "metrics": metrics_json(&[
                 ("return_code", serde_json::json!(0)),
                 ("time.avg_ms", serde_json::json!(87.3)),
@@ -1424,10 +1483,10 @@ mod tests {
     #[test]
     fn job_error_carries_a_code_a_message_and_details() {
         let json =
-            r#"{"code":"TOOL_ERROR","message":"valgrind exited 1","details":{"tool":"valgrind"}}"#;
+            r#"{"code":"EXECUTION_ERROR","message":"compile failed","details":{"stage":"build"}}"#;
         let err: JobError = serde_json::from_str(json).unwrap();
-        assert_eq!(err.code, JobErrorCode::ToolError);
-        assert_eq!(err.to_string(), r#"TOOL_ERROR: valgrind exited 1 {"tool":"valgrind"}"#);
+        assert_eq!(err.code, JobErrorCode::ExecutionError);
+        assert_eq!(err.to_string(), r#"EXECUTION_ERROR: compile failed {"stage":"build"}"#);
         let plain = JobError::new(JobErrorCode::Timeout, "timeout of 5s exceeded");
         assert_eq!(plain.to_string(), "TIMEOUT: timeout of 5s exceeded");
         assert!(serde_json::from_str::<JobError>(r#"{"code":"CRASHED","message":"x"}"#).is_err());

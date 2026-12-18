@@ -43,10 +43,13 @@ use sqt_types::WorkloadType;
 /// no requirement baseline was available (#158).
 /// 3.1 adds the optional `provenance.api_profile` record (SRS-FUNC-021): the
 /// declared API profile's name, version, stable id and element count.
+/// 3.2 adds the optional per-specification `tool_errors` list (#160): the
+/// measurement tools that could not measure the spec's jobs, with the reason
+/// their metrics are null.
 ///
 /// The per-specification evidence files (`evidence/outcomes/*.json`) carry the
 /// same version in their own `schema_version` field (#157).
-pub const SCHEMA_VERSION: &str = "3.1";
+pub const SCHEMA_VERSION: &str = "3.2";
 
 // ---------------------------------------------------------------------------
 // Provenance
@@ -299,6 +302,11 @@ pub struct SpecReport {
     /// Ids of the evidence artefacts behind this result, listed in the manifest.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub evidence_ids: Vec<String>,
+    /// Measurement tools that could not measure this specification's jobs,
+    /// each with the reason its metrics are null (#160). Omitted when every
+    /// tool worked. Schema 3.2.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_errors: Vec<sqt_types::ToolError>,
 }
 
 /// What a specification ran.
@@ -559,6 +567,10 @@ fn unevaluated_outcomes(sr: &SpecResult, kind: &OutcomeKind) -> Vec<OutcomeRepor
     outcomes
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the SpecResult -> report mapping is kept in one place so the rows and the JSON stay in step"
+)]
 pub(crate) fn spec_report(sr: &SpecResult, result_consistent: Option<bool>) -> SpecReport {
     use crate::specs::OutcomeKind as SpecOutcomeKind;
 
@@ -670,6 +682,7 @@ pub(crate) fn spec_report(sr: &SpecResult, result_consistent: Option<bool>) -> S
         },
         outcomes,
         evidence_ids: sr.evidence.clone(),
+        tool_errors: sr.tool_errors.clone(),
     }
 }
 
@@ -1119,6 +1132,12 @@ fn report_lines(report: &Report) -> Vec<PdfLine> {
         lines.push(PdfLine::bold(format!("{}  [{status}]", spec_label(spec)), 11.0));
         for outcome in &spec.outcomes {
             lines.push(PdfLine::normal(format!("    {}  {}", outcome.metric, outcome.message)));
+        }
+        for tool_error in &spec.tool_errors {
+            lines.push(PdfLine::normal(format!(
+                "    tool error: {}: {}",
+                tool_error.tool, tool_error.reason
+            )));
         }
         if let Some(rc) = spec.target.result_consistent {
             lines.push(PdfLine::normal(format!("    result_consistent: {rc}")));
@@ -2058,6 +2077,7 @@ mod tests {
             evidence: Vec::new(),
             result_consistent: None,
             implicit_return_code_gate: false,
+            tool_errors: Vec::new(),
         };
         let report = Report::from_run_result(&make_run_result(vec![infra]), make_provenance());
         let text = render_terminal(&report, Path::new("/out"));
@@ -2223,5 +2243,29 @@ mod tests {
             make_provenance(),
         );
         assert!(serde_json::to_value(&without).unwrap()["provenance"].get("api_profile").is_none());
+    }
+    /// Per-spec tool errors are serialized in report.json and appear in the
+    /// PDF lines (#160).
+    /// Verifies: SRS-REL-002, SRS-REL-003
+    #[test]
+    fn tool_errors_appear_per_spec_in_json_and_pdf_lines() {
+        let mut sr = passing_spec_result("REQ-TOOL", "/bin/app");
+        sr.tool_errors = vec![sqt_types::ToolError {
+            tool: "valgrind".to_string(),
+            reason: "valgrind: failed to read XML output".to_string(),
+        }];
+        let report = Report::from_run_result(&make_run_result(vec![sr]), make_provenance());
+        let json = serde_json::to_value(&report).expect("serialize");
+        assert_eq!(json["results"][0]["tool_errors"][0]["tool"], "valgrind");
+        assert_eq!(
+            json["results"][0]["tool_errors"][0]["reason"],
+            "valgrind: failed to read XML output"
+        );
+        let lines: String =
+            report_lines(&report).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
+        assert!(
+            lines.contains("tool error: valgrind: valgrind: failed to read XML output"),
+            "{lines}"
+        );
     }
 }

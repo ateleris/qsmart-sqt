@@ -47,6 +47,7 @@ fn job_status(job_id: &str, status: JobStatus) -> JobStatusResponse {
         output: None,
         asan_findings: None,
         profile: None,
+        tool_errors: Vec::new(),
     }
 }
 

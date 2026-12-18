@@ -60,6 +60,7 @@ fn job_status(job_id: &str, hang: &Instrumentation, cancelled: bool) -> JobStatu
         output: None,
         asan_findings: None,
         profile: None,
+        tool_errors: Vec::new(),
     }
 }
 

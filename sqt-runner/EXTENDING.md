@@ -42,7 +42,7 @@ A collector that reports an **existing** `JobMetrics` metric needs:
 
    impl Collector for Example {
        fn name(&self) -> &'static str {
-           "example" // logged; also `details.tool` of a TOOL_ERROR
+           "example" // logged; also `tool_errors[].tool` when it fails
        }
 
        fn scope(&self) -> Scope {
@@ -74,7 +74,8 @@ A collector that reports an **existing** `JobMetrics` metric needs:
 
    The trait shape is derived from the built-in tools:
 
-   - **`name`** — unique; used in logs and as `details.tool` of a `TOOL_ERROR`.
+   - **`name`** — unique; used in logs and as `tool_errors[].tool` when the
+     collector fails and leaves its metrics `null` (#160).
    - **`scope`** — `Scope::Always` (like `binary_size`, `sonarqube`,
      `static_analysis` and the timed runs) or
      `Scope::Instrumentation(Instrumentation::<value>)` (like `valgrind`, `asan`,
@@ -91,12 +92,14 @@ A collector that reports an **existing** `JobMetrics` metric needs:
      resolved binary/input, tool and build configuration, the analysed file, CPU
      count, job deadline, the analysis caches and file-hash cache.
    - **`failure`** — how an `Err` from `collect` maps onto the job:
-     - `FailureMode::NullMetric { what }` — log `what` and leave the collector's
-       metrics `null` (used by `binary_size`, `sonarqube`, `static_analysis`);
-     - `FailureMode::Instrumentation` — the job's own instrumentation tool:
-       after a successful run of the binary the failure ends the job `failed` with
-       `TOOL_ERROR` (`details.tool` = `name`), after a failed run or a container
-       timeout its metric is `null` (used by `valgrind`, `asan`, `gprof`, `lcov`);
+     - `FailureMode::NullMetric { what }` — log `what`, leave the collector's
+       metrics `null` and record a `tool_errors` entry with `name` and the reason
+       (used by `binary_size`, `sonarqube`, `static_analysis`);
+     - `FailureMode::Instrumentation` — the job's own instrumentation tool: a
+       failure (after a successful or a failed run, or a container timeout) leaves
+       its metrics `null` and records a `tool_errors` entry with `name` and the
+       reason; the job still completes (used by `valgrind`, `asan`, `gprof`,
+       `lcov`; #160);
      - `FailureMode::FailJob` — any failure fails the job (the timed runs).
      A cancellation always ends the job `cancelled`, whichever mode is set.
 

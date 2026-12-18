@@ -140,6 +140,11 @@ pub struct SpecResult {
     /// constraint alone decides) or when no job ran (infrastructure error,
     /// cancellation, blocked run).
     pub implicit_return_code_gate: bool,
+    /// The measurement tools that could not measure this specification's jobs
+    /// (primary and its tooling jobs), with the reason their metrics are
+    /// `null` (#160). Empty when every tool worked; shown per specification in
+    /// report.json and the PDF.
+    pub tool_errors: Vec<sqt_types::ToolError>,
 }
 
 impl SpecResult {
@@ -167,6 +172,7 @@ impl SpecResult {
             evidence: Vec::new(),
             result_consistent: None,
             implicit_return_code_gate: false,
+            tool_errors: Vec::new(),
         }
     }
 
@@ -192,6 +198,7 @@ impl SpecResult {
             evidence: Vec::new(),
             result_consistent: None,
             implicit_return_code_gate: false,
+            tool_errors: Vec::new(),
         }
     }
 
@@ -216,6 +223,7 @@ impl SpecResult {
             evidence: Vec::new(),
             result_consistent: None,
             implicit_return_code_gate: false,
+            tool_errors: Vec::new(),
         }
     }
 }

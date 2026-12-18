@@ -17,12 +17,22 @@ their own. To add a metric collector to the reference Runner, see
 - **All runs or none.** A figure is reported only when every measured run
   produced it. One run without it makes the field `null`, so a constraint on
   it fails instead of resting on part of the runs (SRS-REL-002).
-- **A failed tool is `null`, never `0`.** A tool that cannot measure leaves
-  its field `null`. A measurement tool that exceeds its own time bound reports
-  its metric as `null` as well (the contract's `timeout_secs` rule); it does
-  not fail the job. Only a genuine failure of the tool of the job's own
-  `instrumentation` after a successful run of the binary ends the job `failed`
-  with `TOOL_ERROR`.
+- **A broken or timed-out tool is `null` plus a `tool_errors` entry, never
+  `0` and never a failed job.** A tool that cannot measure — non-zero exit,
+  missing report, no source to check, a tool that exceeds its own time bound,
+  or an untrustworthy measurement (e.g. the binary exited non-zero under
+  Valgrind) — leaves the metrics it reports `null` and records a
+  `tool_errors` entry on the `JobStatusResponse` with the tool's name and the
+  reason (#160). The job still completes. The reference Runner's tool names
+  are `valgrind` (`memory.leaks_bytes`), `asan` (`memory.asan_errors`,
+  `asan_findings`), `gprof` (`profile`), `lcov` (`coverage.*`),
+  `static_analysis` (`static.warnings`), `sonarqube`
+  (`static.critical_issues`, `static.major_issues`) and `binary_size`
+  (`binary.size_kb`). A constraint on such a null metric fails
+  (SRS-REL-002); the Reporter's message names the tool and reason, and the
+  entry appears per specification in `report.json` and the PDF. Only the
+  timed runs fail a job (`TIMEOUT`, `EXECUTION_ERROR`, `INFRASTRUCTURE_ERROR`,
+  `CANCELLED`).
 - **`return_code` is the last measured run's.** The contract reports the exit
   code of the last repetition only; earlier repetitions' codes are neither
   compared nor reported (contract decision, #149). `result_consistent`
@@ -86,7 +96,7 @@ their own. To add a metric collector to the reference Runner, see
 |---|---|---|
 | `return_code` | Exit code of the last measured run only, as the run container reports it — never the `docker run` call's own failure code, which fails the job (#144). Earlier runs' codes are not compared (contract decision, #149). | The container reported no exit code. |
 | `time.avg_ms` | Mean over the measured runs of GNU time's (`/usr/bin/time -v`, inside the run container) "Elapsed (wall clock) time" of the binary, so container start-up is excluded. Resolution 10 ms. Without GNU time in the image, the outer `docker run` wall clock is used instead; it is measured by waiting on the `docker run` process itself (no poll quantisation, #149), and still includes container start-up. | Never for a completed job. |
-| `time.latency_p50_ms` / `_p95_ms` / `_p99_ms` | Nearest-rank percentiles of the runs' elapsed times (as for `time.avg_ms`). | `mode: throughput`, or fewer than 2 / 20 / 100 measured runs. |
+| `time.latency_p50_ms` / `_p95_ms` / `_p99_ms` | **Nearest-rank** percentiles of the ascending sorted elapsed times of the measured runs (as for `time.avg_ms`): `rank = ceil(p / 100 * n)`, clamped to `1..=n`, value = `sorted[rank - 1]`; no interpolation. `n` is the number of measured runs that all reported a time (all runs or none). | `mode: throughput`, or fewer than 2 / 20 / 100 measured runs. |
 | `time.throughput_fps` | Inference results of all measured runs divided by their total elapsed time: the sum of the item counts of every measured run divided by the sum of their elapsed times (#149). The item count of a run is the length of the JSON array it writes to stdout, else 1. | `mode: latency`. |
 | `time.startup_ms` | Not measured. The Runner sees the process from outside; telling start-up from inference needs a boundary the main program reports, which the contract does not define yet. | Always. |
 | `time.first_inference_ms` | Not measured, for the same reason. | Always. |
@@ -99,7 +109,7 @@ their own. To add a metric collector to the reference Runner, see
 | `memory.peak_rss_kb` | Highest GNU time "Maximum resident set size" of any measured run. | GNU time is missing from the run image. |
 | `memory.avg_rss_kb` | Not measured. GNU time's "Average resident set size" is always 0 on Linux, where the kernel does not account it, so it would be a false figure. | Always. |
 | `cpu.avg_normalized_pct` | Mean over the runs of GNU time's "Percent of CPU this job got", divided by the CPU count, capped at 100. The CPU count is `hardware.cores` from the configuration — which must be at least 1, so the count reported in `hardware.cores` is the divisor, never 0 (#147) — else that of the Docker daemon's host, else the CPUs available to the Runner. | GNU time is missing from the run image. |
-| `memory.leaks_bytes` | `instrumentation: valgrind` only. After the timed runs, one run of the binary under Valgrind memcheck (`--leak-check=full`, XML report) in the Valgrind image; the sum of `leakedbytes` over the report's leak records. Bytes still reachable at exit are not leaks. The binary is invoked exactly as in a normal run — same arguments, same input (`stdin`, `arg` or `env:VAR`), same environment and the same read-only input mount (#149). The container gets `--ulimit nofile=N:N` (default 1024, `docker.tools.valgrind.nofile_limit`), because Docker's default descriptor limit makes Valgrind abort with `FATAL: Private file creation failed`. The binary's exit code under Valgrind is checked: a non-zero exit or a `<fatal_signal>` in the XML report makes the figure untrustworthy, so the metric is `null` and the reason is logged. | Another instrumentation; the binary exited non-zero or died on a fatal signal under Valgrind; the report is missing or shows no finished run; Valgrind exceeded its time bound. |
+| `memory.leaks_bytes` | `instrumentation: valgrind` only. After the timed runs, one run of the binary under Valgrind memcheck (`--leak-check=full`, XML report) in the Valgrind image; the sum of `leakedbytes` over the report's leak records. Bytes still reachable at exit are not leaks. The binary is invoked exactly as in a normal run — same arguments, same input (`stdin`, `arg` or `env:VAR`), same environment and the same read-only input mount (#149). The container gets `--ulimit nofile=N:N` (default 1024, `docker.tools.valgrind.nofile_limit`), because Docker's default descriptor limit makes Valgrind abort with `FATAL: Private file creation failed`. The binary's exit code under Valgrind is checked: a non-zero exit or a `<fatal_signal>` in the XML report makes the figure untrustworthy, so the metric is `null` and the reason is recorded in `tool_errors`. | Another instrumentation; the binary exited non-zero or died on a fatal signal under Valgrind; the report is missing or shows no finished run; Valgrind exceeded its time bound. All are `null` with a `tool_errors` entry under `valgrind`. |
 | `memory.asan_errors` | `instrumentation: asan` only (build mode). The binary is built with `-fsanitize=address -fsanitize-recover=address` and runs with `halt_on_error=0`; the number of distinct errors in the ASan and LeakSanitizer reports of all runs, listed in `asan_findings`. The reports name a path in the job workspace, the one mount the run container has writable; ASan needs no capability beyond that. | Another instrumentation. |
 | `memory.heap_allocations` | Not measured. Valgrind's XML report, which the leak figure comes from, does not include the heap summary; measuring it would take a second Valgrind run. | Always. |
 | `memory.stack_kb` | Not measured. It needs a stack tool (Valgrind massif with `--stacks=yes`) or static stack analysis; meaningful mostly on targets with fixed stacks. | Always. |
@@ -133,7 +143,7 @@ unchanged binary or source is not read again on every job (#149).
 
 | Metric | Method | `null` when |
 |---|---|---|
-| `static.warnings` | Findings of `cppcheck --enable=warning` over the source directory (build mode) or the binary's directory, in the static-analysis image. The result is cached on a content hash of the whole directory tree (relative paths and file contents) plus the image, not on the main file alone, so a changed, added or removed source re-runs cppcheck (#149). | No static-analysis image is configured, or cppcheck found no source to check or failed; a cppcheck timeout reports `null`. |
+| `static.warnings` | Findings of `cppcheck --enable=warning` over the source directory (build mode) or the binary's directory, in the static-analysis image. The result is cached on a content hash of the whole directory tree (relative paths and file contents) plus the image, not on the main file alone, so a changed, added or removed source re-runs cppcheck (#149). | No static-analysis image is configured, or cppcheck found no source to check or failed; a cppcheck failure or timeout reports `null` with a `tool_errors` entry under `static_analysis`. |
 | `static.critical_issues` / `static.major_issues` | Unresolved `CRITICAL` / `MAJOR` issues of the Runner's SonarQube project key, from the SonarQube API (`api/issues/search`). The analysis itself is not run by the Runner. The key is `docker.tools.sonarqube.project_key` when configured, else a stable key hashed from the source path in build mode (so two projects do not share the literal `binary`), else the pre-built binary's file name (#149). The result is cached on the project key and the analysed file's content hash. | SonarQube is not configured or not reachable. |
 | `binary.size_kb` | Size of the binary file on disk, in KiB. | The file cannot be read. |
 
