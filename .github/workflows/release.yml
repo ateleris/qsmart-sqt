@@ -53,7 +53,7 @@ jobs:
           run: >-
             SQT_E2E_WORKDIR="$PWD/e2e-work"
             cargo nextest run --locked --profile e2e -p sqt-runner --test e2e_test --run-ignored only
-            && cp "${CARGO_TARGET_DIR:-target}/nextest/e2e/junit.xml" e2e-junit.xml
+            && cp target/nextest/e2e/junit.xml e2e-junit.xml
 
       - name: Tests, coverage gate (Orchestrator ≥ 80 % lines) and requirements gate
         uses: ./.github/actions/ci-docker

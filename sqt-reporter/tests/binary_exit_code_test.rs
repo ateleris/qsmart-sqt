@@ -312,9 +312,11 @@ async fn a_termination_signal_exits_2_and_persists_the_partial_run() {
     // Two SIGTERMs: the first stops new submissions, the second cancels the
     // job in flight on the Runner (SRS-OPS-008).
     for _ in 0..2 {
-        let killed =
-            Command::new("kill").args(["-TERM", &pid.to_string()]).status().expect("kill runs");
-        assert!(killed.success(), "SIGTERM delivered");
+        let pid = libc::pid_t::try_from(pid).expect("pid fits in pid_t");
+        // SAFETY: kill(2) only signals the given process; the pid is our own
+        // child, which is not yet reaped.
+        let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+        assert_eq!(rc, 0, "SIGTERM delivered: {}", std::io::Error::last_os_error());
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
