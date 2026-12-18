@@ -761,7 +761,7 @@ async fn failed_discovery_stops_the_run_before_any_submission() {
 fn job_with_output(result_consistent: Option<bool>) -> JobStatusResponse {
     let mut job = completed_job();
     job.output = result_consistent.map(|consistent| sqt_types::JobOutput {
-        output_type: "classification_labels".into(),
+        output_type: sqt_types::OutputType::RegressionValues,
         result_consistent: consistent,
         outputs: None,
         outputs_checksum: None,
@@ -1145,8 +1145,9 @@ async fn a_null_constrained_metric_fails_the_spec_end_to_end() {
 #[tokio::test]
 async fn an_accuracy_constraint_without_reference_labels_fails_with_a_reason() {
     let mut job = completed_job();
+    job.use_case = WorkloadType::Classification;
     job.output = Some(sqt_types::JobOutput {
-        output_type: "classification".into(),
+        output_type: sqt_types::OutputType::ClassificationLabels,
         result_consistent: true,
         outputs: Some(vec![serde_json::json!("cat")]),
         outputs_checksum: None,

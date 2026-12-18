@@ -1306,14 +1306,23 @@ invocation, input handling, and output interpretation (SRS-FUNC-019). On the wir
 the field is named `use_case`, as published in `job-api.openapi.yaml`; the SRS, the
 ADD and this document call it the *workload type* (AD-025).
 
-| Workload type | Domain | Typical Input | Typical Output |
-|---|---|---|---|
-| `object_detection` | Computer vision | Images | Bounding boxes + class labels |
-| `image_classification` | Computer vision | Images | Class label + confidence score |
-| `pixel_segmentation` | Computer vision | Images | Per-pixel class mask |
-| `classification` | Tabular ML | Feature vectors | Class label |
-| `regression` | Tabular ML | Feature vectors | Scalar prediction |
-| `time_series_forecasting` | Sequential ML | Time series sequences | Forecast sequence |
+| Workload type | Domain | Typical Input | Typical Output | `output.type` |
+|---|---|---|---|---|
+| `object_detection` | Computer vision | Images | Bounding boxes + class labels | `bounding_boxes` |
+| `image_classification` | Computer vision | Images | Class label + confidence score | `classification_labels` |
+| `pixel_segmentation` | Computer vision | Images | Per-pixel class mask | `segmentation_masks` |
+| `classification` | Tabular ML | Feature vectors | Class label | `classification_labels` |
+| `regression` | Tabular ML | Feature vectors | Scalar prediction | `regression_values` |
+| `time_series_forecasting` | Sequential ML | Time series sequences | Forecast sequence | `timeseries_predictions` |
+
+`OutputType` is a closed enum in `sqt-types` (`classification_labels`,
+`bounding_boxes`, `segmentation_masks`, `regression_values`,
+`timeseries_predictions`; `text` was dropped in contract 3.0). `output.type` in
+the job response is not chosen by the Runner or the client: it is derived from
+the job's workload type by this fixed mapping (`WorkloadType::output_type()` in
+`sqt-types`), the Runner sets it from there, and the Reporter treats an unknown
+value or one that contradicts the mapping for `use_case` as a contract violation
+(`INFRA_ERROR`, SRS-IF-007, #53).
 
 **Default session**: when a spec does not declare a workload type, the SQT Reporter
 submits one job per supported workload type (SRS-FUNC-019). Jobs are queued on the Runner
@@ -1741,7 +1750,19 @@ layer (e.g. allow-list the monitoring subnet in a firewall or reverse proxy).
 
 The server returns model outputs directly in the job response. `output.outputs`
 always contains **one entry per input item** - never one per repetition.
-Repetitions exist for statistical measurement only.
+Repetitions exist for statistical measurement only. `output.type` is the
+`OutputType` the job's workload type maps to (§5.2).
+
+In the reference Runner the binary's **stdout** is its inference output, and the
+whole stdout is parsed as one JSON document (it is not split into lines): a JSON
+array yields its elements as the `outputs` entries (one per input item in the
+batch), any other single JSON value yields one entry, empty or whitespace-only
+stdout yields an empty `outputs`, and stdout that is not valid JSON is wrapped
+as one JSON string entry (which matches no per-entry schema). Each entry follows
+the schema of `output.type`: `classification_labels` `{label, confidence}`,
+`bounding_boxes` an array of `{label, confidence, x, y, w, h}`,
+`segmentation_masks` a base64-encoded PNG, `regression_values` a number,
+`timeseries_predictions` an array of numbers.
 
 For all workload types (including `pixel_segmentation`), the server executes all
 `repetitions` and transfers the output batch once. `result_consistent` records

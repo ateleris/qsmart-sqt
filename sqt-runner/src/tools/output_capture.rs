@@ -11,6 +11,7 @@
 //! returned `output: null`.
 
 use sqt_types::JobOutput;
+use sqt_types::OutputType;
 use sqt_types::canonical::outputs_checksum;
 
 /// Build a [`JobOutput`] from the binary's captured stdout.
@@ -18,14 +19,19 @@ use sqt_types::canonical::outputs_checksum;
 /// A finished job always has an output block: stdout that is empty or only
 /// whitespace gives `outputs: []` with the checksum of `[]`, so "the binary
 /// returned nothing" is a result, not a missing field (#57).
-/// `output_type` is a caller-supplied semantic label (the workload type).
+/// `output_type` is the job workload's mapped output type (contract 3.0,
+/// #53).
 ///
 /// `result_consistent` says whether every measured run of the job wrote the
 /// same output (see [`super::repetition::combine`]).
-pub fn build_job_output(output_type: &str, stdout: &[u8], result_consistent: bool) -> JobOutput {
+pub fn build_job_output(
+    output_type: OutputType,
+    stdout: &[u8],
+    result_consistent: bool,
+) -> JobOutput {
     let outputs = parse_outputs(&String::from_utf8_lossy(stdout));
     JobOutput {
-        output_type: output_type.to_string(),
+        output_type,
         result_consistent,
         outputs_checksum: Some(outputs_checksum(&outputs)),
         outputs: Some(outputs),
@@ -62,30 +68,35 @@ fn parse_outputs(text: &str) -> Vec<serde_json::Value> {
 mod tests {
     use super::*;
 
-    /// Verifies: SRS-REL-004
+    /// Verifies: SRS-REL-004, SRS-FUNC-019
     #[test]
     fn json_array_stdout_becomes_outputs_vector() {
-        let out = build_job_output("classification", br#"[{"label":"cat"},{"label":"dog"}]"#, true);
+        let out = build_job_output(
+            OutputType::ClassificationLabels,
+            br#"[{"label":"cat"},{"label":"dog"}]"#,
+            true,
+        );
         let outputs = out.outputs.expect("outputs present");
         assert_eq!(outputs.len(), 2);
         assert_eq!(outputs[0]["label"], "cat");
         assert!(out.result_consistent);
-        assert_eq!(out.output_type, "classification");
+        assert_eq!(out.output_type, OutputType::ClassificationLabels);
     }
 
-    /// Verifies: SRS-REL-004
+    /// Verifies: SRS-REL-004, SRS-FUNC-019
     #[test]
     fn single_json_object_becomes_one_element_vector() {
-        let out = build_job_output("regression", br#"{"prediction":0.87}"#, true);
+        let out = build_job_output(OutputType::RegressionValues, br#"{"prediction":0.87}"#, true);
         let outputs = out.outputs.unwrap();
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0]["prediction"], 0.87);
+        assert_eq!(out.output_type, OutputType::RegressionValues);
     }
 
     /// Verifies: SRS-REL-004
     #[test]
     fn non_json_stdout_is_wrapped_as_string() {
-        let out = build_job_output("raw", b"hello world\n", true);
+        let out = build_job_output(OutputType::RegressionValues, b"hello world\n", true);
         let outputs = out.outputs.unwrap();
         assert_eq!(outputs, vec![serde_json::Value::String("hello world".to_string())]);
     }
@@ -96,7 +107,7 @@ mod tests {
     #[test]
     fn empty_or_whitespace_stdout_yields_an_empty_output() {
         for stdout in [&b""[..], b"   \n\t "] {
-            let out = build_job_output("raw", stdout, true);
+            let out = build_job_output(OutputType::RegressionValues, stdout, true);
             assert_eq!(out.outputs, Some(Vec::new()));
             assert_eq!(out.outputs_checksum.as_deref(), Some(outputs_checksum(&[]).as_str()));
             assert!(out.result_consistent);
@@ -120,7 +131,11 @@ mod tests {
     /// Verifies: SRS-IF-001, SRS-REL-004
     #[test]
     fn checksum_is_recomputable_from_the_response() {
-        let out = build_job_output("x", b"[{\"label\":\"cat\",\"confidence\":0.983}]\n", true);
+        let out = build_job_output(
+            OutputType::ClassificationLabels,
+            b"[{\"label\":\"cat\",\"confidence\":0.983}]\n",
+            true,
+        );
         let wire = serde_json::to_string(&out).unwrap();
         let received: JobOutput = serde_json::from_str(&wire).unwrap();
         let checksum = received.outputs_checksum.as_deref().unwrap();
@@ -133,8 +148,8 @@ mod tests {
     /// Verifies: SRS-REL-004
     #[test]
     fn identical_bytes_share_a_checksum() {
-        let a = build_job_output("x", b"same output", true);
-        let b = build_job_output("x", b"same output", true);
+        let a = build_job_output(OutputType::RegressionValues, b"same output", true);
+        let b = build_job_output(OutputType::RegressionValues, b"same output", true);
         assert_eq!(a.outputs_checksum, b.outputs_checksum);
     }
 }

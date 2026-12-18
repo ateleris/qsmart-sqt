@@ -1243,6 +1243,19 @@ fn validate_job_status(resp: &sqt_types::JobStatusResponse, requested: &str) -> 
     if let Err(message) = resp.metrics.validate_bounds() {
         anyhow::bail!("schema: {message} in JobStatusResponse");
     }
+    if let Some(output) = &resp.output {
+        // `output.type` is derived from the workload type by the contract's
+        // fixed mapping (#53); a response that disagrees is not conformant.
+        let expected = resp.use_case.output_type();
+        if output.output_type != expected {
+            anyhow::bail!(
+                "schema: output.type {:?} does not match workload type {:?} (expected {:?}) in JobStatusResponse",
+                output.output_type,
+                resp.use_case,
+                expected,
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1650,6 +1663,48 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("created_at"), "{msg}");
         assert!(msg.contains("RFC 3339"), "{msg}");
+    }
+
+    /// A response whose `output.type` does not match the mapping for its
+    /// workload type is a contract violation (#53).
+    /// Verifies: SRS-IF-007
+    #[test]
+    fn validate_job_status_rejects_an_output_type_mismatching_the_workload_type() {
+        let mut resp = make_job_status_resp("job-abc");
+        resp.use_case = sqt_types::WorkloadType::Regression;
+        resp.output = Some(sqt_types::JobOutput {
+            output_type: sqt_types::OutputType::ClassificationLabels,
+            result_consistent: true,
+            outputs: None,
+            outputs_checksum: None,
+        });
+        let err = validate_job_status(&resp, "job-abc").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("output.type"), "{msg}");
+        assert!(msg.contains("RegressionValues"), "{msg}");
+    }
+
+    /// `output.type` is a closed enum: an undeclared value fails to
+    /// deserialise a `JobStatusResponse` (#53).
+    /// Verifies: SRS-IF-007
+    #[test]
+    fn job_status_response_rejects_an_unknown_output_type() {
+        let json = serde_json::json!({
+            "job_id": "job-abc",
+            "use_case": "regression",
+            "mode": "latency",
+            "repetitions": 1,
+            "status": "complete",
+            "created_at": "2026-01-01T00:00:00Z",
+            "metrics": serde_json::to_value(sqt_types::JobMetrics::default()).unwrap(),
+            "output": {
+                "type": "text",
+                "result_consistent": true,
+                "outputs_checksum": "ab"
+            }
+        });
+        let err = serde_json::from_value::<sqt_types::JobStatusResponse>(json).unwrap_err();
+        assert!(err.to_string().contains("unknown variant"), "{err}");
     }
 
     /// Verifies: SRS-OPS-008

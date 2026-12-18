@@ -1757,7 +1757,7 @@ mod tests {
             let mut job = store::JobState::new("job-1".to_string(), &req);
             job.status = JobStatus::Complete;
             job.output = Some(JobOutput {
-                output_type: "regression".to_string(),
+                output_type: sqt_types::OutputType::RegressionValues,
                 result_consistent: true,
                 outputs: Some(vec![serde_json::json!({ "prediction": 0.5 })]),
                 outputs_checksum: Some("deadbeef".to_string()),

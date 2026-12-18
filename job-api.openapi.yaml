@@ -938,6 +938,18 @@ components:
         | `classification` | Tabular / ML | Feature vectors | Class label |
         | `regression` | Tabular / ML | Feature vectors | Scalar value |
         | `time_series_forecasting` | Sequential | Time series | Forecast sequence |
+
+        The workload type also fixes `output.type` in the job response through
+        a closed mapping, which the Runner applies:
+
+        | Workload type | `output.type` |
+        |---|---|
+        | `object_detection` | `bounding_boxes` |
+        | `image_classification` | `classification_labels` |
+        | `pixel_segmentation` | `segmentation_masks` |
+        | `classification` | `classification_labels` |
+        | `regression` | `regression_values` |
+        | `time_series_forecasting` | `timeseries_predictions` |
       enum:
         - object_detection
         - image_classification
@@ -1017,24 +1029,24 @@ components:
     OutputType:
       type: string
       description: |
-        The semantic type of the model's output, determined by the workload.
-        One output entry is returned per input item regardless of output type.
+        The semantic type of the model's output. It is derived from the job's
+        workload type (`use_case`) by the mapping in `WorkloadType`; the
+        Runner sets it, a client does not send it. One output entry is
+        returned per input item regardless of output type.
 
-        | Output type | Typical workload | Per-entry schema |
+        | Output type | Workload type | Per-entry schema |
         |---|---|---|
-        | `classification_labels` | image_classification, classification | `{label, confidence}` |
-        | `bounding_boxes` | object_detection | array of `{label, confidence, x, y, w, h}` |
-        | `segmentation_masks` | pixel_segmentation | base64-encoded PNG |
-        | `regression_values` | regression | number |
-        | `timeseries_predictions` | time_series_forecasting | array of numbers |
-        | `text` | Any text-output workload | string |
+        | `classification_labels` | `image_classification`, `classification` | `{label, confidence}` |
+        | `bounding_boxes` | `object_detection` | array of `{label, confidence, x, y, w, h}` |
+        | `segmentation_masks` | `pixel_segmentation` | base64-encoded PNG |
+        | `regression_values` | `regression` | number |
+        | `timeseries_predictions` | `time_series_forecasting` | array of numbers |
       enum:
         - classification_labels
         - bounding_boxes
         - segmentation_masks
         - regression_values
         - timeseries_predictions
-        - text
 
     # -------------------------------------------------------------------------
     # Job input (inline data)
@@ -1701,16 +1713,39 @@ components:
         precision, recall, F1, IoU) client-side against reference labels
         attached to the spec.
 
+        **What the binary-under-test prints.** The Runner captures the
+        binary's **stdout** as its inference output. The whole stdout is
+        parsed as one JSON document (it is not split into lines):
+
+        - A JSON array yields its elements in order as the `outputs` entries:
+          a batch of input items is one array with one entry per item.
+        - Any other single JSON value yields one output entry (a single-item
+          batch).
+        - Empty or whitespace-only stdout yields an empty `outputs` array.
+        - Stdout that is not valid JSON is recorded as one JSON string entry
+          holding the trimmed text; it matches no per-entry schema below and
+          is not a conformant model output.
+
+        `type` is the `OutputType` mapped from the job's `use_case` (see
+        `WorkloadType`); a response whose `type` differs from that mapping is
+        a contract violation.
+
         Output schema per entry depends on `type`:
         - `classification_labels`: `{label: string, confidence: number}`
-        - `bounding_boxes`: array of `{label, confidence, x, y, w, h}`
-        - `segmentation_masks`: base64-encoded PNG mask
-        - `regression_values`: number
-        - `timeseries_predictions`: array of numbers
-        - `text`: string
+        - `bounding_boxes`: array of `{label: string, confidence: number, x: number, y: number, w: number, h: number}`
+        - `segmentation_masks`: base64-encoded PNG mask (`string`)
+        - `regression_values`: `number`
+        - `timeseries_predictions`: array of `number`
       properties:
         type:
           $ref: "#/components/schemas/OutputType"
+          description: |
+            The output type mapped from the job's `use_case`: the Runner sets
+            it, never the client. `image_classification` and `classification`
+            → `classification_labels`; `object_detection` → `bounding_boxes`;
+            `pixel_segmentation` → `segmentation_masks`; `regression` →
+            `regression_values`; `time_series_forecasting` →
+            `timeseries_predictions`.
         result_consistent:
           type: boolean
           description: |
