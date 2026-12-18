@@ -186,12 +186,14 @@ async fn check_docs(client: &ApiClient) -> Option<DocsResponse> {
             let count = docs.documents.len();
             if count == 0 {
                 console::line(format_args!(
-                    "  [WARN] Docs endpoint returned 0 documents — no StrictDoc sources found"
+                    "  [WARN] Docs endpoint returned 0 documents — no StrictDoc sources found; \
+                     the traceability matrix will be built from the project's specifications only"
                 ));
                 progress::ok(
                     Step::RequirementsDiscovery,
                     "pre-flight: the Runner declared no requirement documents; a run would use the \
-                     project's qualification specifications only",
+                     project's qualification specifications only and build the traceability matrix \
+                     from them",
                 );
             } else {
                 console::line(format_args!("  [OK]   Docs endpoint returned {count} document(s)"));
@@ -223,7 +225,8 @@ fn check_coverage(specs: &[TestSpec], docs: &DocsResponse) -> bool {
     if req_set.is_empty() {
         progress::ok_end(
             Step::CoverageCheck,
-            "pre-flight: the Runner declared no requirements, so there is nothing to cover",
+            "pre-flight: the Runner declared no requirements, so there is nothing to cover; the \
+             traceability matrix will be built from the project's specifications only",
             END,
         );
         return true;

@@ -538,6 +538,29 @@ async fn preflight_emits_the_step_lines_of_the_steps_it_performs() {
     assert!(step_line(&log, "step 5/9").is_none(), "{log}");
 }
 
+/// Verifies: SRS-OPS-007, SRS-FUNC-018
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preflight_without_docs_passes_and_warns_that_the_matrix_comes_from_the_specs() {
+    let url =
+        spawn_runner(Mock::new(DocsResponse { documents: vec![], attachments: vec![] })).await;
+    let dir = tempfile::tempdir().unwrap();
+    let spec = write_spec(dir.path(), "nodocs.yaml", "REQ-PRE-NODOCS", "in.bin");
+    let out = dir.path().join("out");
+    let config = write_config(dir.path(), &url, &[&spec], &out);
+
+    let output = run_binary(&["preflight", "-c", config.to_str().unwrap()]);
+    let log = log_of(&output);
+
+    assert_eq!(output.status.code(), Some(0), "pre-flight passes without docs:\n{log}");
+    assert!(
+        log.contains(
+            "[WARN] Docs endpoint returned 0 documents — no StrictDoc sources found; the \
+             traceability matrix will be built from the project's specifications only"
+        ),
+        "pre-flight must warn that the matrix is built from the specs only:\n{log}"
+    );
+}
+
 /// Verifies: SRS-FUNC-011, SRS-FUNC-012
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_run_command_from_config_and_specs_produces_the_complete_output_set() {

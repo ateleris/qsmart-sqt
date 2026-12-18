@@ -203,7 +203,9 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   Pre-flight also validates spec files, reports
   unit-reconciliation warnings and runs the same requirement-coverage gate
   against the discovered requirement set, so it fails exactly when a run would
-  be blocked before submitting a job (SRS-OPS-007).
+  be blocked before submitting a job (SRS-OPS-007). With no Runner documents
+  pre-flight still passes and prints a warning that the traceability matrix
+  will be built from the project's specifications only (#158).
   A run that stops before evaluation (incompatible contract
   version, failed discovery, or an UNCOVERED requirement after discovery) still
   writes its report and prints the summary with every specification BLOCKED
@@ -255,7 +257,8 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   as a warning and recorded in `discovery.duplicate_uids` (#158). A failed
   fetch stops the run before any job is submitted; an empty requirement set
   (decided by the requirement count, not the document count) proceeds with a
-  diagnostic (SRS-FUNC-018, #158).
+  diagnostic and keeps the empty set so the traceability matrix is still
+  written from the project-declared specifications (SRS-FUNC-018, #158).
 - **Evidence / report / traceability** (`evidence/`, `report.rs`,
   `traceability/`, `outputs.rs`): one directory per run (`runs/<run_id>/`),
   Runner responses kept as evidence — submit and cancel responses, non-2xx/
@@ -276,7 +279,9 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   crate version, `git describe` and commit, #166), project name/version and the
   sanitised config summary; each spec entry carries its measurement settings
   (`repetitions`, `warmup_repetitions`, `mode`) and the always-empty
-  `target.binary` is gone (#158); an `INFRA_ERROR` or `CANCELLED` spec reports
+  `target.binary` is gone (#158); when the Runner declared no requirement
+  baseline the report carries a `note` and the PDF and terminal summary print
+  it (#158); an `INFRA_ERROR` or `CANCELLED` spec reports
   one outcome per declared constraint with its metric, operator and threshold
   (SRS-FUNC-009, #158); `target.result_consistent` is taken from the primary job
   response and combined over the requirement's jobs (all true → true, any false →
@@ -292,8 +297,12 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   spec results shown and a `FAIL` counted, per-requirement constraint values
   and measurement settings, and the report's provenance — with the JSON and
   text rendered from one shared fact set (#158, SRS-FUNC-010/018,
-  SRS-DATA-002/003); `qdp.zip` of the run directory (streamed entries, ZIP64,
-  unreadable entry fails the archive).
+  SRS-DATA-002/003); without Runner documents the matrix is still written and
+  every row is `project_declared`, one per requirement UID of the project
+  specs with that spec's outcome, plus a `note` that no requirement baseline
+  was available so coverage against it could not be checked (#158); the
+  `qdp.zip` includes it as usual (streamed entries, ZIP64, unreadable entry
+  fails the archive).
 - **Build stamp** (`build.rs`, `build_info.rs`): the commit and `git describe
   --tags --always --dirty` are stamped at build time into `sqt-reporter`, so
   `sqt --version` prints `0.1.0 (v0.2.0-3-g4f2a1b3, commit 4f2a1b3c…)` and the
@@ -692,8 +701,11 @@ defining one would be a contract change. `sqt-runner` tests cite SRS-RES-003.
   settings, `target.binary` is removed (the contract has no binary field), an
   `INFRA_ERROR` or `CANCELLED` spec reports one outcome per declared
   constraint, and a run blocked after discovery keeps its discovery block and
-  writes the matrix with `Uncovered` rows; report and traceability schema 3.0.
-  No known deviation remains there (F-M8 closed).
+  writes the matrix with `Uncovered` rows; without Runner documents the matrix
+  is written from the project specifications with `project_declared` rows and
+  a note in the matrix, report JSON, PDF and terminal summary, and pre-flight
+  warns instead of skipping it; report and traceability schema 3.0.
+  No known deviation remains there (F-M8 closed, #158 closed).
 - Reporter memory and evidence volume (#156, end-to-end review 2026-12-17):
   fixed — Runner response bodies are streamed up to `runner.max_response_bytes`
   (default 256 MiB) and an over-limit body is an infrastructure error naming
