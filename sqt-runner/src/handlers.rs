@@ -821,7 +821,7 @@ fn mark_cancelled(job: &mut store::JobState, message: &str) {
 pub async fn get_version(State(state): State<AppState>) -> Json<VersionResponse> {
     let descriptor = state.executor.describe();
     Json(VersionResponse {
-        api_version: "2.1".to_string(),
+        api_version: "3.0".to_string(),
         runner_version: state.runner_version.clone(),
         target_id: descriptor.target_id,
         os: state.os.clone(),
@@ -1889,7 +1889,7 @@ mod tests {
 
     /// Verifies: SRS-IF-001
     #[tokio::test]
-    async fn get_version_api_version_is_2_1() {
+    async fn get_version_api_version_is_3_0() {
         let app = test_app(None);
         let req = axum::http::Request::builder()
             .uri("/api/v1/version")
@@ -1897,7 +1897,7 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         let json = body_json(resp.into_body()).await;
-        assert_eq!(json["api_version"], "2.1");
+        assert_eq!(json["api_version"], "3.0");
     }
 
     /// Verifies: SRS-IF-001

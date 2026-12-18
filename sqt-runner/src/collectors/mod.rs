@@ -387,8 +387,10 @@ pub fn instrumentation_tool<T>(
 /// This is the one place where collector values become `JobMetrics` fields:
 /// each key is deserialized into `JobMetrics` (whose fields carry the wire
 /// `rename`s and `deny_unknown_fields`), so a collector needs no mapping code
-/// of its own. A name that is not a `JobMetrics` field is an error — the
-/// documented limit until the open metric namespace of #17.
+/// of its own. Every metric a collector did not report stays `null` — the
+/// contract lists every `JobMetrics` key as required ("always present"). A
+/// name that is not a `JobMetrics` field is an error — the documented limit
+/// until the open metric namespace of #17.
 ///
 /// # Errors
 ///
@@ -404,17 +406,21 @@ pub fn metrics_from_collected(collected: &[Collected]) -> Result<JobMetrics> {
             }
         }
     }
-    let object: serde_json::Map<String, serde_json::Value> = values
-        .into_iter()
-        .map(|(name, value)| {
-            let json = match value {
-                MetricValue::Int(v) => serde_json::Value::from(v),
-                MetricValue::Float(v) => serde_json::Number::from_f64(v)
-                    .map_or(serde_json::Value::Null, serde_json::Value::Number),
-            };
-            (name.to_string(), json)
-        })
-        .collect();
+    // Start from every contract key set to null, then apply what was
+    // measured: the contract requires all keys, null meaning "not measured".
+    let mut object = serde_json::to_value(JobMetrics::default())
+        .expect("JobMetrics serialises")
+        .as_object()
+        .expect("JobMetrics serialises to a JSON object")
+        .clone();
+    for (name, value) in values {
+        let json = match value {
+            MetricValue::Int(v) => serde_json::Value::from(v),
+            MetricValue::Float(v) => serde_json::Number::from_f64(v)
+                .map_or(serde_json::Value::Null, serde_json::Value::Number),
+        };
+        object.insert(name.to_string(), json);
+    }
     serde_json::from_value(serde_json::Value::Object(object))
         .context("mapping collector metrics into JobMetrics")
 }

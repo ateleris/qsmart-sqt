@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Spawn a mock Runner on an ephemeral port. Returns the base URL.
 async fn spawn_mock_runner() -> String {
-    spawn_mock_runner_with("2.1", Arc::new(AtomicUsize::new(0))).await
+    spawn_mock_runner_with("3.0", Arc::new(AtomicUsize::new(0))).await
 }
 
 /// Like [`spawn_mock_runner`], but reporting `api_version` and counting job
@@ -289,7 +289,7 @@ async fn runner_side_job_failure_is_recorded_with_the_runners_error() {
     job.error = Some(error);
     job.metrics = JobMetrics::default();
     let no_docs = sqt_types::DocsResponse { documents: vec![], attachments: vec![] };
-    let url = spawn_mock_runner_job("2.1", Arc::new(AtomicUsize::new(0)), Some(no_docs), job).await;
+    let url = spawn_mock_runner_job("3.0", Arc::new(AtomicUsize::new(0)), Some(no_docs), job).await;
     let dir = tempfile::tempdir().unwrap();
 
     let spec_path = dir.path().join("failed.spec.yaml");
@@ -342,7 +342,7 @@ constraints:
 #[tokio::test]
 async fn run_rejects_incompatible_runner_api_version_before_submitting() {
     let submitted = Arc::new(AtomicUsize::new(0));
-    let url = spawn_mock_runner_with("3.0", submitted.clone()).await;
+    let url = spawn_mock_runner_with("2.1", submitted.clone()).await;
     let dir = tempfile::tempdir().unwrap();
 
     let spec_path = dir.path().join("version.spec.yaml");
@@ -373,7 +373,7 @@ constraints:
     let err =
         orchestrator::run(&loaded_specs, &client, &cfg, CancellationToken::new(), &mut ev_store)
             .await
-            .expect_err("a Runner with API major version 2 must be rejected");
+            .expect_err("a Runner with an incompatible API version must be rejected");
 
     assert!(err.to_string().contains("incompatible"), "unexpected error: {err}");
     assert_eq!(submitted.load(Ordering::SeqCst), 0, "no job may be submitted");
@@ -595,7 +595,7 @@ async fn discovered_documents_and_attachments_are_preserved_verbatim() {
             },
         ],
     };
-    let url = spawn_mock_runner_full("2.1", Arc::new(AtomicUsize::new(0)), Some(docs)).await;
+    let url = spawn_mock_runner_full("3.0", Arc::new(AtomicUsize::new(0)), Some(docs)).await;
     let dir = tempfile::tempdir().unwrap();
     let spec_path = dir.path().join("disc.spec.yaml");
     std::fs::write(
@@ -658,7 +658,7 @@ async fn deleted_requirement_does_not_make_the_run_uncovered() {
         }],
         attachments: vec![],
     };
-    let url = spawn_mock_runner_full("2.1", Arc::new(AtomicUsize::new(0)), Some(docs)).await;
+    let url = spawn_mock_runner_full("3.0", Arc::new(AtomicUsize::new(0)), Some(docs)).await;
     let dir = tempfile::tempdir().unwrap();
     // A spec for the live requirement only: the deleted one has none.
     let spec_path = dir.path().join("del.spec.yaml");
@@ -692,7 +692,7 @@ async fn deleted_requirement_does_not_make_the_run_uncovered() {
 #[tokio::test]
 async fn failed_discovery_stops_the_run_before_any_submission() {
     let submitted = Arc::new(AtomicUsize::new(0));
-    let url = spawn_mock_runner_full("2.1", submitted.clone(), None).await;
+    let url = spawn_mock_runner_full("3.0", submitted.clone(), None).await;
     let dir = tempfile::tempdir().unwrap();
     let spec_path = dir.path().join("disc.spec.yaml");
     std::fs::write(
@@ -756,7 +756,7 @@ async fn run_reproducibility(
 ) -> (outputs::RunOutputs, serde_json::Value) {
     let no_docs = sqt_types::DocsResponse { documents: vec![], attachments: vec![] };
     let url = spawn_mock_runner_job(
-        "2.1",
+        "3.0",
         Arc::new(AtomicUsize::new(0)),
         Some(no_docs),
         job_with_output(result_consistent),
@@ -836,7 +836,7 @@ async fn uncovered_run_after_discovery_keeps_discovery_and_writes_uncovered_matr
         }],
         attachments: vec![],
     };
-    let url = spawn_mock_runner_full("2.1", Arc::new(AtomicUsize::new(0)), Some(docs)).await;
+    let url = spawn_mock_runner_full("3.0", Arc::new(AtomicUsize::new(0)), Some(docs)).await;
     let dir = tempfile::tempdir().unwrap();
     let spec_path = dir.path().join("covered.spec.yaml");
     std::fs::write(
@@ -943,7 +943,7 @@ async fn a_document_without_requirements_is_an_empty_discovery_not_a_coverage_fa
         }],
         attachments: vec![],
     };
-    let url = spawn_mock_runner_full("2.1", Arc::new(AtomicUsize::new(0)), Some(docs)).await;
+    let url = spawn_mock_runner_full("3.0", Arc::new(AtomicUsize::new(0)), Some(docs)).await;
     let dir = tempfile::tempdir().unwrap();
     let spec_path = dir.path().join("project.spec.yaml");
     std::fs::write(
@@ -981,7 +981,7 @@ async fn a_duplicate_requirement_uid_is_one_matrix_row_and_recorded_in_discovery
         ],
         attachments: vec![],
     };
-    let url = spawn_mock_runner_full("2.1", Arc::new(AtomicUsize::new(0)), Some(docs)).await;
+    let url = spawn_mock_runner_full("3.0", Arc::new(AtomicUsize::new(0)), Some(docs)).await;
     let dir = tempfile::tempdir().unwrap();
     let spec_path = dir.path().join("dup.spec.yaml");
     std::fs::write(
@@ -1018,7 +1018,7 @@ async fn a_null_constrained_metric_fails_the_spec_end_to_end() {
     let mut job = completed_job();
     job.metrics = JobMetrics { return_code: Some(0), time_avg_ms: None, ..Default::default() };
     let no_docs = sqt_types::DocsResponse { documents: vec![], attachments: vec![] };
-    let url = spawn_mock_runner_job("2.1", Arc::new(AtomicUsize::new(0)), Some(no_docs), job).await;
+    let url = spawn_mock_runner_job("3.0", Arc::new(AtomicUsize::new(0)), Some(no_docs), job).await;
     let dir = tempfile::tempdir().unwrap();
     let spec_path = dir.path().join("null-metric.spec.yaml");
     std::fs::write(
@@ -1060,7 +1060,7 @@ async fn an_accuracy_constraint_without_reference_labels_fails_with_a_reason() {
         outputs_checksum: None,
     });
     let no_docs = sqt_types::DocsResponse { documents: vec![], attachments: vec![] };
-    let url = spawn_mock_runner_job("2.1", Arc::new(AtomicUsize::new(0)), Some(no_docs), job).await;
+    let url = spawn_mock_runner_job("3.0", Arc::new(AtomicUsize::new(0)), Some(no_docs), job).await;
     let dir = tempfile::tempdir().unwrap();
     // The spec is loaded from YAML: the loader accepts an accuracy constraint
     // without reference labels, and the run records it as failing (SRS-FUNC-017).
@@ -1117,7 +1117,7 @@ async fn spawn_schema_violating_runner() -> (String, Arc<AtomicUsize>) {
             "/api/v1/version",
             get(|| async {
                 AJson(VersionResponse {
-                    api_version: "2.1".into(),
+                    api_version: "3.0".into(),
                     runner_version: "0.1.0-test".into(),
                     target_id: "test-x86".into(),
                     os: "linux".into(),

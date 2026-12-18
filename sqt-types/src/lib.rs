@@ -107,6 +107,7 @@ impl JobStatus {
 
 /// Body for `POST /api/v1/jobs`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobRequest {
     /// Workload type of the job.
     pub use_case: WorkloadType,
@@ -245,6 +246,17 @@ impl Default for HardwareInfo {
 // Unified metrics (all fields nullable; null = tool unavailable)
 // ---------------------------------------------------------------------------
 
+/// Deserialize an `Option` field that must be present on the wire: a missing
+/// key is a schema violation (the contract's `required` lists every
+/// `JobMetrics` key), while an explicit `null` becomes `None` (SRS-IF-007).
+fn deserialize_required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
+}
+
 /// Aggregated metrics returned in `JobStatusResponse`.
 ///
 /// `deny_unknown_fields` implements SRS-IF-007: an unrecognised metric key in
@@ -256,111 +268,198 @@ impl Default for HardwareInfo {
 /// intentional — it enforces that both sides of the API contract are kept
 /// in sync.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct JobMetrics {
     /// Exit code of the last repetition; 0 is success.
+    #[serde(deserialize_with = "deserialize_required_nullable")]
     pub return_code: Option<i64>,
 
     /// Average execution time per repetition in milliseconds: the binary's own
     /// elapsed time, without container overhead.
-    #[serde(rename = "time.avg_ms")]
+    #[serde(rename = "time.avg_ms", deserialize_with = "deserialize_required_nullable")]
     pub time_avg_ms: Option<f64>,
     /// Median latency in milliseconds; needs at least 2 repetitions in latency mode.
-    #[serde(rename = "time.latency_p50_ms")]
+    #[serde(rename = "time.latency_p50_ms", deserialize_with = "deserialize_required_nullable")]
     pub time_latency_p50_ms: Option<f64>,
     /// 95th-percentile latency in milliseconds; needs at least 20 repetitions.
-    #[serde(rename = "time.latency_p95_ms")]
+    #[serde(rename = "time.latency_p95_ms", deserialize_with = "deserialize_required_nullable")]
     pub time_latency_p95_ms: Option<f64>,
     /// 99th-percentile latency in milliseconds; needs at least 100 repetitions.
-    #[serde(rename = "time.latency_p99_ms")]
+    #[serde(rename = "time.latency_p99_ms", deserialize_with = "deserialize_required_nullable")]
     pub time_latency_p99_ms: Option<f64>,
     /// Inferences per second; throughput mode only.
-    #[serde(rename = "time.throughput_fps")]
+    #[serde(rename = "time.throughput_fps", deserialize_with = "deserialize_required_nullable")]
     pub time_throughput_fps: Option<f64>,
     /// Time from process start to the first inference call in milliseconds.
-    #[serde(rename = "time.startup_ms")]
+    #[serde(rename = "time.startup_ms", deserialize_with = "deserialize_required_nullable")]
     pub time_startup_ms: Option<f64>,
     /// Duration of the first (cold) inference call in milliseconds.
-    #[serde(rename = "time.first_inference_ms")]
+    #[serde(
+        rename = "time.first_inference_ms",
+        deserialize_with = "deserialize_required_nullable"
+    )]
     pub time_first_inference_ms: Option<f64>,
 
     /// Average resident set size across repetitions in kilobytes.
-    #[serde(rename = "memory.avg_rss_kb")]
+    #[serde(rename = "memory.avg_rss_kb", deserialize_with = "deserialize_required_nullable")]
     pub memory_avg_rss_kb: Option<f64>,
     /// Peak resident set size across repetitions in kilobytes.
-    #[serde(rename = "memory.peak_rss_kb")]
+    #[serde(rename = "memory.peak_rss_kb", deserialize_with = "deserialize_required_nullable")]
     pub memory_peak_rss_kb: Option<f64>,
     /// Bytes leaked according to Valgrind memcheck; `null` unless the job ran
     /// with `instrumentation: valgrind`.
-    #[serde(rename = "memory.leaks_bytes")]
+    #[serde(rename = "memory.leaks_bytes", deserialize_with = "deserialize_required_nullable")]
     pub memory_leaks_bytes: Option<i64>,
     /// Distinct errors `AddressSanitizer` reported (memory leaks found by
     /// `LeakSanitizer` included); 0 = none. `null` unless the job ran with
     /// `instrumentation: asan`. The errors are listed in
     /// [`JobStatusResponse::asan_findings`].
-    #[serde(rename = "memory.asan_errors")]
+    #[serde(rename = "memory.asan_errors", deserialize_with = "deserialize_required_nullable")]
     pub memory_asan_errors: Option<i64>,
     /// Peak stack usage in kilobytes.
-    #[serde(rename = "memory.stack_kb")]
+    #[serde(rename = "memory.stack_kb", deserialize_with = "deserialize_required_nullable")]
     pub memory_stack_kb: Option<f64>,
     /// Heap allocation calls across all repetitions.
-    #[serde(rename = "memory.heap_allocations")]
+    #[serde(
+        rename = "memory.heap_allocations",
+        deserialize_with = "deserialize_required_nullable"
+    )]
     pub memory_heap_allocations: Option<i64>,
 
     /// Average CPU use as a share of all cores, 0 to 100 %.
-    #[serde(rename = "cpu.avg_normalized_pct")]
+    #[serde(rename = "cpu.avg_normalized_pct", deserialize_with = "deserialize_required_nullable")]
     pub cpu_avg_normalized_pct: Option<f64>,
 
     /// Line coverage, 0 to 100 %; only for `instrumentation: coverage`.
-    #[serde(rename = "coverage.line_pct")]
+    #[serde(rename = "coverage.line_pct", deserialize_with = "deserialize_required_nullable")]
     pub coverage_line_pct: Option<f64>,
     /// Branch coverage, 0 to 100 %; only for `instrumentation: coverage`.
-    #[serde(rename = "coverage.branch_pct")]
+    #[serde(rename = "coverage.branch_pct", deserialize_with = "deserialize_required_nullable")]
     pub coverage_branch_pct: Option<f64>,
     /// Function coverage, 0 to 100 %; only for `instrumentation: coverage`.
-    #[serde(rename = "coverage.function_pct")]
+    #[serde(rename = "coverage.function_pct", deserialize_with = "deserialize_required_nullable")]
     pub coverage_function_pct: Option<f64>,
     /// Source lines executed; only for `instrumentation: coverage`.
-    #[serde(rename = "coverage.lines_covered")]
+    #[serde(rename = "coverage.lines_covered", deserialize_with = "deserialize_required_nullable")]
     pub coverage_lines_covered: Option<i64>,
     /// Instrumented source lines; only for `instrumentation: coverage`.
-    #[serde(rename = "coverage.lines_total")]
+    #[serde(rename = "coverage.lines_total", deserialize_with = "deserialize_required_nullable")]
     pub coverage_lines_total: Option<i64>,
 
     /// Warnings from static analysers such as cppcheck.
-    #[serde(rename = "static.warnings")]
+    #[serde(rename = "static.warnings", deserialize_with = "deserialize_required_nullable")]
     pub static_warnings: Option<i64>,
     /// CRITICAL-severity `SonarQube` issues.
-    #[serde(rename = "static.critical_issues")]
+    #[serde(rename = "static.critical_issues", deserialize_with = "deserialize_required_nullable")]
     pub static_critical_issues: Option<i64>,
     /// MAJOR-severity `SonarQube` issues.
-    #[serde(rename = "static.major_issues")]
+    #[serde(rename = "static.major_issues", deserialize_with = "deserialize_required_nullable")]
     pub static_major_issues: Option<i64>,
 
     /// Size of the binary on disk in kilobytes.
-    #[serde(rename = "binary.size_kb")]
+    #[serde(rename = "binary.size_kb", deserialize_with = "deserialize_required_nullable")]
     pub binary_size_kb: Option<f64>,
 
     /// Harness/Docker overhead (outer `docker run` wall clock − the binary's
     /// own elapsed time), in milliseconds. Diagnostic: lets the reporter see
     /// how much of a naive wall-clock measurement is container lifecycle rather
     /// than the workload (SRS-FUNC-005). `null` when it could not be measured.
-    #[serde(rename = "harness.docker_overhead_ms")]
+    #[serde(
+        rename = "harness.docker_overhead_ms",
+        deserialize_with = "deserialize_required_nullable"
+    )]
     pub harness_docker_overhead_ms: Option<f64>,
 
     /// Average power draw during inference in watts.
-    #[serde(rename = "power.avg_watts")]
+    #[serde(rename = "power.avg_watts", deserialize_with = "deserialize_required_nullable")]
     pub power_avg_watts: Option<f64>,
     /// Peak power draw across repetitions in watts.
-    #[serde(rename = "power.peak_watts")]
+    #[serde(rename = "power.peak_watts", deserialize_with = "deserialize_required_nullable")]
     pub power_peak_watts: Option<f64>,
 
     /// Average die or board temperature in degrees Celsius.
-    #[serde(rename = "hardware.temperature_celsius")]
+    #[serde(
+        rename = "hardware.temperature_celsius",
+        deserialize_with = "deserialize_required_nullable"
+    )]
     pub hardware_temperature_celsius: Option<f64>,
 }
 
 impl JobMetrics {
+    /// Check the numeric bounds of the contract on every non-null metric
+    /// (SRS-IF-007): counts, durations and sizes are non-negative and
+    /// percentages lie in 0..=100. `null` means "not measured" and is always
+    /// accepted. The first violation is returned as a message naming the
+    /// metric and its value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the metric and its value when a non-null
+    /// metric lies outside its contract bound.
+    pub fn validate_bounds(&self) -> Result<(), String> {
+        fn non_negative_f64(name: &str, value: Option<f64>) -> Result<(), String> {
+            match value {
+                Some(v) if !v.is_finite() || v < 0.0 => {
+                    Err(format!("metric `{name}` must be at least 0, got {v}"))
+                }
+                _ => Ok(()),
+            }
+        }
+        fn non_negative_i64(name: &str, value: Option<i64>) -> Result<(), String> {
+            match value {
+                Some(v) if v < 0 => Err(format!("metric `{name}` must be at least 0, got {v}")),
+                _ => Ok(()),
+            }
+        }
+        fn percentage(name: &str, value: Option<f64>) -> Result<(), String> {
+            match value {
+                Some(v) if !(0.0..=100.0).contains(&v) => {
+                    Err(format!("metric `{name}` must be between 0 and 100, got {v}"))
+                }
+                _ => Ok(()),
+            }
+        }
+
+        for (name, value) in [
+            ("time.avg_ms", self.time_avg_ms),
+            ("time.latency_p50_ms", self.time_latency_p50_ms),
+            ("time.latency_p95_ms", self.time_latency_p95_ms),
+            ("time.latency_p99_ms", self.time_latency_p99_ms),
+            ("time.throughput_fps", self.time_throughput_fps),
+            ("time.startup_ms", self.time_startup_ms),
+            ("time.first_inference_ms", self.time_first_inference_ms),
+            ("memory.avg_rss_kb", self.memory_avg_rss_kb),
+            ("memory.peak_rss_kb", self.memory_peak_rss_kb),
+            ("memory.stack_kb", self.memory_stack_kb),
+            ("binary.size_kb", self.binary_size_kb),
+            ("harness.docker_overhead_ms", self.harness_docker_overhead_ms),
+            ("power.avg_watts", self.power_avg_watts),
+            ("power.peak_watts", self.power_peak_watts),
+        ] {
+            non_negative_f64(name, value)?;
+        }
+        for (name, value) in [
+            ("memory.leaks_bytes", self.memory_leaks_bytes),
+            ("memory.asan_errors", self.memory_asan_errors),
+            ("memory.heap_allocations", self.memory_heap_allocations),
+            ("coverage.lines_covered", self.coverage_lines_covered),
+            ("coverage.lines_total", self.coverage_lines_total),
+            ("static.warnings", self.static_warnings),
+            ("static.critical_issues", self.static_critical_issues),
+            ("static.major_issues", self.static_major_issues),
+        ] {
+            non_negative_i64(name, value)?;
+        }
+        for (name, value) in [
+            ("cpu.avg_normalized_pct", self.cpu_avg_normalized_pct),
+            ("coverage.line_pct", self.coverage_line_pct),
+            ("coverage.branch_pct", self.coverage_branch_pct),
+            ("coverage.function_pct", self.coverage_function_pct),
+        ] {
+            percentage(name, value)?;
+        }
+        Ok(())
+    }
     /// Look up a metric value by its wire name. Returns `None` when the field
     /// is absent or the name is unknown.
     #[expect(
@@ -528,7 +627,7 @@ pub struct JobStatusResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VersionResponse {
-    /// API major.minor version string, e.g. `"2.1"`.
+    /// API major.minor version string, e.g. `"3.0"`.
     pub api_version: String,
     /// Crate version of the runner binary (from `CARGO_PKG_VERSION`), with
     /// the build stamp — `git describe` and commit — where the binary carries
@@ -822,6 +921,16 @@ impl std::fmt::Display for JobErrorCode {
 mod tests {
     use super::*;
 
+    /// Every `JobMetrics` key present and null, as the Runner sends it;
+    /// `overrides` sets specific metric values.
+    fn metrics_json(overrides: &[(&str, serde_json::Value)]) -> serde_json::Value {
+        let mut metrics = serde_json::to_value(JobMetrics::default()).unwrap();
+        for (name, value) in overrides {
+            metrics[*name] = value.clone();
+        }
+        metrics
+    }
+
     /// Verifies: SRS-IF-003
     #[test]
     fn job_status_is_terminal() {
@@ -846,7 +955,7 @@ mod tests {
     /// Verifies: SRS-IF-007
     #[test]
     fn job_status_response_deserializes() {
-        let json = r#"{
+        let json = serde_json::json!({
             "job_id": "job-abc123",
             "use_case": "image_classification",
             "mode": "latency",
@@ -855,13 +964,13 @@ mod tests {
             "created_at": "2026-03-06T10:00:00Z",
             "started_at": "2026-03-06T10:00:01Z",
             "completed_at": "2026-03-06T10:00:05Z",
-            "metrics": {
-                "return_code": 0,
-                "time.avg_ms": 87.3,
-                "memory.peak_rss_kb": 4096.0
-            }
-        }"#;
-        let resp: JobStatusResponse = serde_json::from_str(json).unwrap();
+            "metrics": metrics_json(&[
+                ("return_code", serde_json::json!(0)),
+                ("time.avg_ms", serde_json::json!(87.3)),
+                ("memory.peak_rss_kb", serde_json::json!(4096.0)),
+            ]),
+        });
+        let resp: JobStatusResponse = serde_json::from_value(json).unwrap();
         assert_eq!(resp.job_id, "job-abc123");
         assert_eq!(resp.use_case, WorkloadType::ImageClassification);
         assert_eq!(resp.status, JobStatus::Complete);
@@ -875,19 +984,62 @@ mod tests {
     /// Verifies: SRS-IF-007
     #[test]
     fn job_metrics_all_null_deserializes() {
-        let json = r#"{
+        let json = serde_json::json!({
             "job_id": "job-xyz",
             "use_case": "regression",
             "mode": "latency",
             "repetitions": 1,
             "status": "running",
             "created_at": "2026-03-06T10:00:00Z",
-            "metrics": {}
-        }"#;
-        let resp: JobStatusResponse = serde_json::from_str(json).unwrap();
+            "metrics": metrics_json(&[]),
+        });
+        let resp: JobStatusResponse = serde_json::from_value(json).unwrap();
         assert!(resp.metrics.return_code.is_none());
         assert!(resp.metrics.time_avg_ms.is_none());
         assert!(resp.metrics.memory_peak_rss_kb.is_none());
+    }
+
+    /// A `JobMetrics` object missing a key is non-conformant (the contract
+    /// requires every key: "always present"); a missing key is an error even
+    /// though a present key may be null.
+    /// Verifies: SRS-IF-007
+    #[test]
+    fn job_metrics_missing_key_is_rejected() {
+        let mut metrics = serde_json::to_value(JobMetrics::default()).unwrap();
+        metrics.as_object_mut().unwrap().remove("memory.asan_errors");
+        let err = serde_json::from_value::<JobMetrics>(metrics).unwrap_err();
+        assert!(err.to_string().contains("memory.asan_errors"), "{err}");
+    }
+
+    /// Verifies: SRS-IF-007
+    #[test]
+    fn job_metrics_bounds_reject_a_negative_count_and_an_out_of_range_percentage() {
+        let ok = JobMetrics {
+            memory_asan_errors: Some(0),
+            cpu_avg_normalized_pct: Some(100.0),
+            time_avg_ms: Some(0.0),
+            ..Default::default()
+        };
+        assert!(ok.validate_bounds().is_ok());
+        assert!(
+            JobMetrics::default().validate_bounds().is_ok(),
+            "null is not measured, not invalid"
+        );
+
+        let negative_count = JobMetrics { memory_asan_errors: Some(-1), ..Default::default() };
+        let msg = negative_count.validate_bounds().unwrap_err();
+        assert!(msg.contains("memory.asan_errors") && msg.contains("at least 0"), "{msg}");
+
+        for pct in [-0.1, 100.1] {
+            let bad = JobMetrics { cpu_avg_normalized_pct: Some(pct), ..Default::default() };
+            let msg = bad.validate_bounds().unwrap_err();
+            assert!(msg.contains("cpu.avg_normalized_pct"), "{msg}");
+        }
+        let negative_duration = JobMetrics { time_avg_ms: Some(-5.0), ..Default::default() };
+        let msg = negative_duration.validate_bounds().unwrap_err();
+        assert!(msg.contains("time.avg_ms") && msg.contains("at least 0"), "{msg}");
+        let negative_size = JobMetrics { memory_leaks_bytes: Some(-1), ..Default::default() };
+        assert!(negative_size.validate_bounds().is_err());
     }
 
     /// Verifies: SRS-FUNC-005
@@ -1030,13 +1182,23 @@ mod tests {
         assert!(req.input.is_none());
     }
 
+    /// A job request with a field outside the contract is rejected, as the
+    /// contract closes `JobRequest` (`additionalProperties: false`).
+    /// Verifies: SRS-IF-001
+    #[test]
+    fn job_request_rejects_an_unknown_field() {
+        let json = r#"{"use_case":"regression","unknown_field":1}"#;
+        let err = serde_json::from_str::<JobRequest>(json).unwrap_err();
+        assert!(err.to_string().contains("unknown_field"), "{err}");
+    }
+
     // ----- JobStatusResponse edge cases (ARCH §5.5.2) -----------------------
 
     /// Verifies: SRS-IF-007
     #[test]
     fn job_status_response_with_hardware_deserializes() {
         // ARCH §5.5.2 example: hardware descriptor with GR740 fields.
-        let json = r#"{
+        let json = serde_json::json!({
             "job_id": "job-hw-test",
             "use_case": "image_classification",
             "mode": "latency",
@@ -1047,16 +1209,16 @@ mod tests {
                 "type": "cpu",
                 "model": "GR740 Leon4",
                 "cores": 4,
-                "memory_total_kb": 131072,
+                "memory_total_kb": 131_072,
                 "clock_mhz": 250.0,
                 "os": "RTEMS 6"
             },
-            "metrics": {
-                "time.avg_ms": 87.3,
-                "cpu.avg_normalized_pct": 24.3
-            }
-        }"#;
-        let resp: JobStatusResponse = serde_json::from_str(json).unwrap();
+            "metrics": metrics_json(&[
+                ("time.avg_ms", serde_json::json!(87.3)),
+                ("cpu.avg_normalized_pct", serde_json::json!(24.3)),
+            ]),
+        });
+        let resp: JobStatusResponse = serde_json::from_value(json).unwrap();
         let hw = resp.hardware.as_ref().expect("hardware block must be present");
         assert_eq!(hw.hw_type, HardwareType::Cpu);
         assert_eq!(hw.model.as_deref(), Some("GR740 Leon4"));
@@ -1070,21 +1232,21 @@ mod tests {
     fn job_output_result_consistent_field() {
         // ARCH §5.6 (AD-017): result_consistent records whether every repetition
         // produced bit-identical results.
-        let json = r#"{
+        let json = serde_json::json!({
             "job_id": "job-out",
             "use_case": "classification",
             "mode": "latency",
             "repetitions": 5,
             "status": "complete",
             "created_at": "2026-03-06T10:00:00Z",
-            "metrics": {},
+            "metrics": metrics_json(&[]),
             "output": {
                 "type": "classification_labels",
                 "result_consistent": true,
                 "outputs_checksum": "a3f1c2d4"
             }
-        }"#;
-        let resp: JobStatusResponse = serde_json::from_str(json).unwrap();
+        });
+        let resp: JobStatusResponse = serde_json::from_value(json).unwrap();
         let out = resp.output.as_ref().expect("output block must be present");
         assert!(out.result_consistent, "result_consistent must be true");
         assert_eq!(out.outputs_checksum.as_deref(), Some("a3f1c2d4"));
@@ -1095,7 +1257,7 @@ mod tests {
     #[test]
     fn failed_job_carries_error_field() {
         // ARCH §5.5.2: a failed job has an `error` field with a description.
-        let json = r#"{
+        let json = serde_json::json!({
             "job_id": "job-fail",
             "use_case": "regression",
             "mode": "latency",
@@ -1103,9 +1265,9 @@ mod tests {
             "status": "failed",
             "created_at": "2026-03-06T10:00:00Z",
             "error": {"code": "EXECUTION_ERROR", "message": "binary not found: /opt/model.onnx"},
-            "metrics": {}
-        }"#;
-        let resp: JobStatusResponse = serde_json::from_str(json).unwrap();
+            "metrics": metrics_json(&[]),
+        });
+        let resp: JobStatusResponse = serde_json::from_value(json).unwrap();
         assert_eq!(resp.status, JobStatus::Failed);
         let error = resp.error.unwrap();
         assert_eq!(error.code, JobErrorCode::ExecutionError);
@@ -1118,21 +1280,21 @@ mod tests {
         // ARCH §5.5.2: "A complete job may have null metric fields — those indicate
         // unavailable tools, not infrastructure failure."
         // Explicitly null fields must deserialize to None, not error.
-        let json = r#"{
+        let json = serde_json::json!({
             "job_id": "job-partial",
             "use_case": "image_classification",
             "mode": "latency",
             "repetitions": 1,
             "status": "complete",
             "created_at": "2026-03-06T10:00:00Z",
-            "metrics": {
-                "return_code": 0,
-                "time.avg_ms": 87.3,
-                "memory.leaks_bytes": null,
-                "coverage.line_pct": null
-            }
-        }"#;
-        let resp: JobStatusResponse = serde_json::from_str(json).unwrap();
+            "metrics": metrics_json(&[
+                ("return_code", serde_json::json!(0)),
+                ("time.avg_ms", serde_json::json!(87.3)),
+                ("memory.leaks_bytes", serde_json::Value::Null),
+                ("coverage.line_pct", serde_json::Value::Null),
+            ]),
+        });
+        let resp: JobStatusResponse = serde_json::from_value(json).unwrap();
         assert_eq!(resp.metrics.return_code, Some(0));
         assert_eq!(resp.metrics.time_avg_ms, Some(87.3));
         assert!(

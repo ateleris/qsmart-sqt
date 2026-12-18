@@ -32,7 +32,7 @@ use crate::{
 /// Runner response strictly (`deny_unknown_fields`, closed enums, SRS-IF-007),
 /// so a newer minor that adds a field or an enum value would fail every job,
 /// and an older minor lacks the cancel operation the Orchestrator relies on.
-const SUPPORTED_API: (u32, u32) = (2, 1);
+const SUPPORTED_API: (u32, u32) = (3, 0);
 
 type GroupKey = (WorkloadType, Option<String>, Measurement);
 
@@ -856,9 +856,9 @@ fn parse_api_version(api_version: &str) -> Option<(u32, u32)> {
 
 /// Refuse a Runner whose contract version is not the one this Orchestrator
 /// supports (SRS-IF-008). Used at the start of a run and by pre-flight. The
-/// Orchestrator accepts exactly `SUPPORTED_API` (major 2, minor 1): an older
-/// minor lacks the cancel operation, and a newer one may carry response fields
-/// or enum values the strict client validation (SRS-IF-007) would reject.
+/// Orchestrator accepts exactly `SUPPORTED_API` (major 3, minor 0): any other
+/// contract version may differ in a field, enum value or bound the strict client
+/// validation (SRS-IF-007) would reject.
 ///
 /// # Errors
 ///
@@ -1862,7 +1862,8 @@ mod tests {
 
         let mut job: sqt_types::JobStatusResponse = serde_json::from_value(serde_json::json!({
             "job_id": "j1", "use_case": "regression", "mode": "latency", "repetitions": 1,
-            "status": "failed", "created_at": "2026-01-01T00:00:00Z", "metrics": {},
+            "status": "failed", "created_at": "2026-01-01T00:00:00Z",
+            "metrics": serde_json::to_value(sqt_types::JobMetrics::default()).unwrap(),
             "error": {"code": "INFRASTRUCTURE_ERROR", "message": "docker daemon gone"}
         }))
         .unwrap();
@@ -1899,15 +1900,15 @@ mod tests {
     fn version_gate_accepts_exactly_the_known_contract_minor() {
         // The Orchestrator validates responses strictly, so it accepts only
         // the one contract version it was compiled against.
-        assert!(check_api_version(&version_reporting("2.1")).is_ok());
-        for refused in ["2.0", "2.2", "3.0", "1.9", "0.1"] {
+        assert!(check_api_version(&version_reporting("3.0")).is_ok());
+        for refused in ["2.1", "3.1", "4.0", "2.9", "0.1"] {
             assert!(
                 check_api_version(&version_reporting(refused)).is_err(),
                 "{refused} must be refused"
             );
         }
         // A version that is not a `major.minor` pair is malformed, not a match.
-        for malformed in ["2", "2.1.0", "2.x", "", "garbage", "-2.1", "2.", ".1"] {
+        for malformed in ["3", "3.0.0", "3.x", "", "garbage", "-3.0", "3.", ".0"] {
             assert!(
                 check_api_version(&version_reporting(malformed)).is_err(),
                 "{malformed:?} must be refused"

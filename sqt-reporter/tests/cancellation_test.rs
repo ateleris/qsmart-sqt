@@ -63,7 +63,7 @@ async fn spawn_runner(cancel_requested: Arc<AtomicBool>) -> String {
             "/api/v1/version",
             get(|| async {
                 Json(VersionResponse {
-                    api_version: "2.1".into(),
+                    api_version: "3.0".into(),
                     runner_version: "0.1.0-test".into(),
                     target_id: "test-x86".into(),
                     os: "linux".into(),
@@ -232,7 +232,7 @@ async fn spawn_tooling_runner(submitted: Submitted, primary_done: Arc<AtomicBool
             "/api/v1/version",
             get(|| async {
                 Json(VersionResponse {
-                    api_version: "2.1".into(),
+                    api_version: "3.0".into(),
                     runner_version: "0.1.0-test".into(),
                     target_id: "test-x86".into(),
                     os: "linux".into(),
@@ -302,7 +302,7 @@ async fn spawn_tooling_cancel_runner(
             "/api/v1/version",
             get(|| async {
                 Json(VersionResponse {
-                    api_version: "2.1".into(),
+                    api_version: "3.0".into(),
                     runner_version: "0.1.0-test".into(),
                     target_id: "test-x86".into(),
                     os: "linux".into(),
@@ -509,7 +509,7 @@ async fn spawn_cancelled_runner() -> String {
             "/api/v1/version",
             get(|| async {
                 Json(VersionResponse {
-                    api_version: "2.1".into(),
+                    api_version: "3.0".into(),
                     runner_version: "0.1.0-test".into(),
                     target_id: "test-x86".into(),
                     os: "linux".into(),
@@ -614,7 +614,7 @@ async fn spawn_slow_submit_runner(
             "/api/v1/version",
             get(|| async {
                 Json(VersionResponse {
-                    api_version: "2.1".into(),
+                    api_version: "3.0".into(),
                     runner_version: "0.1.0-test".into(),
                     target_id: "test-x86".into(),
                     os: "linux".into(),

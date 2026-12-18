@@ -80,8 +80,8 @@ info:
     order. The sequence is an obligation on the **client**:
 
     1. `GET /api/v1/version`: **first, required.** The client checks
-       `api_version` against the major.minor contract versions it supports and
-       stops on a mismatch, before any other operation (SRS-IF-008).
+       `api_version` against the one major.minor contract version it was built
+       for and stops on any mismatch, before any other operation (SRS-IF-008).
     2. `GET /api/v1/docs`: required before the first job submission. It
        establishes the requirement baseline (SRS-FUNC-018).
     3. `POST /api/v1/jobs` and `GET /api/v1/jobs/{job_id}`: any number of
@@ -115,7 +115,7 @@ info:
     for users who want to reconstruct per-core figures.
   # `api_version` in VersionResponse is the major.minor part of this version;
   # the patch part marks documentation-only changes.
-  version: "2.1.0"
+  version: "3.0.0"
   contact:
     name: Ateleris
 
@@ -255,8 +255,8 @@ paths:
       summary: Get Runner version and API compatibility info
       description: |
         The first call of every session (see "Session Sequence"). SQT Reporter
-        verifies that the Runner's API version is within the set declared by
-        the Reporter binary (SRS-IF-008). An incompatible version causes an
+        verifies that the Runner's API version is exactly the contract version
+        it was built for (SRS-IF-008). An incompatible version causes an
         immediate non-zero exit before any other operation.
 
         The fields `runner_version`, `target_id`, `os`, and
@@ -271,7 +271,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/VersionResponse"
               example:
-                api_version: "2.1"
+                api_version: "3.0"
                 runner_version: "1.2.3"
                 target_id: "x86_64-linux"
                 os: "linux"
@@ -419,9 +419,14 @@ paths:
                       time.latency_p95_ms: 99.2
                       time.latency_p99_ms: 103.4
                       time.throughput_fps: null
+                      time.startup_ms: 10.0
+                      time.first_inference_ms: 12.0
                       memory.avg_rss_kb: 3200.0
                       memory.peak_rss_kb: 4096.0
                       memory.leaks_bytes: null
+                      memory.asan_errors: null
+                      memory.stack_kb: 48.0
+                      memory.heap_allocations: 0
                       cpu.avg_normalized_pct: 24.3
                       coverage.line_pct: null
                       coverage.branch_pct: null
@@ -432,6 +437,10 @@ paths:
                       static.critical_issues: 0
                       static.major_issues: 3
                       binary.size_kb: 412.0
+                      harness.docker_overhead_ms: 180.0
+                      power.avg_watts: 4.2
+                      power.peak_watts: 5.8
+                      hardware.temperature_celsius: 52.3
                     output:
                       type: "classification_labels"
                       result_consistent: true
@@ -463,9 +472,14 @@ paths:
                       time.latency_p95_ms: 14800.0
                       time.latency_p99_ms: 15200.0
                       time.throughput_fps: null
+                      time.startup_ms: 312.5
+                      time.first_inference_ms: 1450.0
                       memory.avg_rss_kb: 524288.0
                       memory.peak_rss_kb: 589824.0
                       memory.leaks_bytes: null
+                      memory.asan_errors: null
+                      memory.stack_kb: 64.0
+                      memory.heap_allocations: 1200
                       cpu.avg_normalized_pct: 12.5
                       coverage.line_pct: null
                       coverage.branch_pct: null
@@ -476,6 +490,10 @@ paths:
                       static.critical_issues: null
                       static.major_issues: null
                       binary.size_kb: 8192.0
+                      harness.docker_overhead_ms: 220.0
+                      power.avg_watts: 12.5
+                      power.peak_watts: 15.8
+                      hardware.temperature_celsius: 61.2
                     output:
                       type: "segmentation_masks"
                       result_consistent: true
@@ -758,6 +776,7 @@ components:
 
     HealthResponse:
       type: object
+      additionalProperties: false
       required: [status, runner_version, target_id, checks]
       properties:
         status:
@@ -772,6 +791,7 @@ components:
           example: "x86_64-linux"
         checks:
           type: object
+          additionalProperties: false
           required: [job_store, workspace, docs_dir]
           description: Per-subsystem check results.
           properties:
@@ -798,6 +818,7 @@ components:
 
     VersionResponse:
       type: object
+      additionalProperties: false
       required: [api_version, runner_version, target_id, os, toolchain_versions]
       description: |
         Runner identity and toolchain inventory. Returned by `GET /api/v1/version`.
@@ -812,21 +833,21 @@ components:
             marks changes to the documentation only (wording, examples) and is
             not reported.
 
-            SQT Reporter checks `api_version` against the contract version it
-            was built for and exits before submitting any job on a mismatch
-            (SRS-IF-008).
+            SQT Reporter checks `api_version` against the one contract version
+            it was built for and exits before submitting any job on any
+            difference (SRS-IF-008).
 
-            Compatibility rule (SRS-IF-007, SRS-IF-008): the client accepts
-            only the minor versions it knows, because it validates every
-            response strictly: response objects are closed (`deny_unknown_fields`)
-            and the enums are closed, so a field or enum value the client does
-            not know is refused (SRS-IF-007). A new response field or enum value
-            therefore needs a new minor version, which a client must adopt
-            before it can talk to that Runner. Within one major version, other
-            changes are additive: new operations, new optional request fields.
-            Removing or renaming a field, changing its type or meaning, or
-            making a request field required needs a new major version.
-          example: "2.1"
+            Compatibility rule (SRS-IF-007, SRS-IF-008): the gate is an exact
+            match on `major.minor`; the client accepts no other version. It
+            validates every response strictly: response objects are closed
+            (`additionalProperties: false` in this contract,
+            `deny_unknown_fields` in the client) and the enums are closed, so
+            a field or enum value the client does not know is refused
+            (SRS-IF-007). Any contract change — a new response field or enum
+            value, a removed or renamed field, a changed type or meaning, a new
+            bound — therefore needs a new contract version, which a client
+            must adopt before it can talk to that Runner.
+          example: "3.0"
         runner_version:
           type: string
           description: Crate version of the Runner binary (from `CARGO_PKG_VERSION`).
@@ -863,7 +884,7 @@ components:
             valgrind: "3.21.0"
             lcov: "1.16"
         max_concurrent_jobs:
-          type: integer
+          type: [integer, "null"]
           minimum: 1
           description: |
             Optional. How many jobs this Runner executes at the same time;
@@ -1014,6 +1035,7 @@ components:
 
     ImageInput:
       type: object
+      additionalProperties: false
       required: [type, images]
       properties:
         type:
@@ -1038,6 +1060,7 @@ components:
 
     DatasetRefInput:
       type: object
+      additionalProperties: false
       required: [type, dataset_ref]
       properties:
         type:
@@ -1053,6 +1076,7 @@ components:
 
     TabularInput:
       type: object
+      additionalProperties: false
       required: [type]
       properties:
         type:
@@ -1074,6 +1098,7 @@ components:
 
     TimeSeriesInput:
       type: object
+      additionalProperties: false
       required: [type]
       properties:
         type:
@@ -1099,6 +1124,7 @@ components:
 
     JobRequest:
       type: object
+      additionalProperties: false
       required: [use_case]
       description: |
         A qualification job request. The AI model, inference engine, and main
@@ -1135,7 +1161,7 @@ components:
         mode:
           $ref: "#/components/schemas/MeasurementMode"
         warmup_repetitions:
-          type: integer
+          type: [integer, "null"]
           minimum: 0
           maximum: 10000
           default: 0
@@ -1149,7 +1175,7 @@ components:
             which mode a spec uses.
           example: 3
         tags:
-          type: object
+          type: [object, "null"]
           additionalProperties:
             type: string
           description: |
@@ -1162,7 +1188,7 @@ components:
             git_sha: "a1b2c3d"
             ci_run_id: "12345"
         timeout_secs:
-          type: integer
+          type: [integer, "null"]
           minimum: 1
           description: |
             Maximum wall-clock time in seconds for the binary's runs: the
@@ -1188,6 +1214,7 @@ components:
 
     JobAccepted:
       type: object
+      additionalProperties: false
       required: [job_id, status, queue_position, created_at]
       properties:
         job_id:
@@ -1214,6 +1241,7 @@ components:
 
     JobStatusResponse:
       type: object
+      additionalProperties: false
       required: [job_id, use_case, mode, repetitions, status, created_at]
       properties:
         job_id:
@@ -1225,13 +1253,13 @@ components:
           $ref: "#/components/schemas/MeasurementMode"
         repetitions:
           type: integer
+          minimum: 1
           description: Number of repetitions requested.
           example: 10
         status:
           $ref: "#/components/schemas/JobStatusEnum"
         queue_position:
-          type: integer
-          nullable: true
+          type: [integer, "null"]
           minimum: 1
           description: |
             Current position in the execution queue. Present and non-null
@@ -1242,20 +1270,22 @@ components:
           type: string
           format: date-time
         started_at:
-          type: string
+          type: [string, "null"]
           format: date-time
           description: When execution started. Absent if still queued.
         completed_at:
-          type: string
+          type: [string, "null"]
           format: date-time
           description: When all repetitions finished. Present only in terminal states.
         error:
-          $ref: "#/components/schemas/JobError"
           description: |
             Why the job did not complete. Present only when `status` is
             `failed`, `timed_out` or `cancelled`.
+          anyOf:
+            - $ref: "#/components/schemas/JobError"
+            - type: "null"
         tags:
-          type: object
+          type: [object, "null"]
           additionalProperties:
             type: string
           description: |
@@ -1265,10 +1295,12 @@ components:
             requirement_uid: "REQ-ML-L-003"
             git_sha: "a1b2c3d"
         hardware:
-          $ref: "#/components/schemas/HardwareInfo"
           description: |
             Descriptor for the hardware that executed the job. Populated
             once execution starts; null while still queued.
+          anyOf:
+            - $ref: "#/components/schemas/HardwareInfo"
+            - type: "null"
         metrics:
           $ref: "#/components/schemas/JobMetrics"
           description: |
@@ -1276,12 +1308,14 @@ components:
             as they become available. All fields are null while the job is
             running (unless a metric is collected incrementally).
         output:
-          $ref: "#/components/schemas/JobOutput"
           description: |
             Model outputs from the repetitions. Null while the job is running.
             Populated (possibly partially) in the terminal response.
+          anyOf:
+            - $ref: "#/components/schemas/JobOutput"
+            - type: "null"
         asan_findings:
-          type: array
+          type: [array, "null"]
           items:
             $ref: "#/components/schemas/AsanFinding"
           description: |
@@ -1291,11 +1325,13 @@ components:
             `instrumentation: asan`, once the job has run; empty when ASan
             reported nothing. Its length is `memory.asan_errors`.
         profile:
-          $ref: "#/components/schemas/Profile"
           description: |
             The profile of the binary's run. Present only for
             `instrumentation: gprof`, once the job has run and when the
             profile could be produced.
+          anyOf:
+            - $ref: "#/components/schemas/Profile"
+            - type: "null"
 
     # -------------------------------------------------------------------------
     # Hardware descriptor
@@ -1303,6 +1339,7 @@ components:
 
     HardwareInfo:
       type: object
+      additionalProperties: false
       description: |
         Description of the hardware that executed the job. Populated by the
         server based on its configured target. Provides context for interpreting
@@ -1319,40 +1356,38 @@ components:
             covers element kinds not in the list; `model` then names it.
           example: "cpu"
         model:
-          type: string
+          type: [string, "null"]
           description: Human-readable hardware model name.
           example: "GR740 Leon4"
         cores:
-          type: integer
-          nullable: true
+          type: [integer, "null"]
+          minimum: 0
           description: |
             Number of compute units (CPU cores, GPU CUDA cores, FPGA logic
             blocks, etc.). Used to interpret `cpu.avg_normalized_pct`.
           example: 4
         memory_total_kb:
-          type: integer
-          nullable: true
+          type: [integer, "null"]
+          minimum: 0
           description: Total available memory in kilobytes.
           example: 131072
         accelerator_model:
-          type: string
-          nullable: true
+          type: [string, "null"]
           description: |
             Name of an attached accelerator (e.g. "Myriad X", "Volta GPU").
             Null when the primary compute element handles inference directly.
           example: null
         clock_mhz:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
+          minimum: 0
           description: |
             Primary compute element clock speed in MHz. Essential context for
             interpreting timing metrics (e.g. GR740 Leon4 @ 250 MHz).
             Null if the server cannot determine clock speed.
           example: 250.0
         os:
-          type: string
-          nullable: true
+          type: [string, "null"]
           description: |
             Operating system or runtime environment on the target.
             Examples: `"RTEMS 6"`, `"Linux 6.8"`, `"baremetal"`, `"FreeRTOS 11"`.
@@ -1367,6 +1402,36 @@ components:
 
     JobMetrics:
       type: object
+      additionalProperties: false
+      required:
+        - return_code
+        - time.avg_ms
+        - time.latency_p50_ms
+        - time.latency_p95_ms
+        - time.latency_p99_ms
+        - time.throughput_fps
+        - time.startup_ms
+        - time.first_inference_ms
+        - memory.avg_rss_kb
+        - memory.peak_rss_kb
+        - memory.leaks_bytes
+        - memory.asan_errors
+        - memory.stack_kb
+        - memory.heap_allocations
+        - cpu.avg_normalized_pct
+        - coverage.line_pct
+        - coverage.branch_pct
+        - coverage.function_pct
+        - coverage.lines_covered
+        - coverage.lines_total
+        - static.warnings
+        - static.critical_issues
+        - static.major_issues
+        - binary.size_kb
+        - harness.docker_overhead_ms
+        - power.avg_watts
+        - power.peak_watts
+        - hardware.temperature_celsius
       description: |
         Fixed-schema metrics aggregated across all repetitions.
         All fields are always present in a terminal response. `null` means the
@@ -1385,8 +1450,7 @@ components:
         See `hardware.cores` for the raw core count.
       properties:
         return_code:
-          type: integer
-          nullable: true
+          type: [integer, "null"]
           description: |
             Process exit code of the last repetition. 0 = success.
             Non-zero does not automatically fail the job - the constraint
@@ -1394,9 +1458,9 @@ components:
           example: 0
 
         time.avg_ms:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
+          minimum: 0
           description: |
             Average wall-clock execution time per measured repetition, in
             milliseconds: the binary's own execution time, without the
@@ -1405,36 +1469,36 @@ components:
           example: 87.3
 
         time.latency_p50_ms:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
+          minimum: 0
           description: |
             50th percentile (median) latency across repetitions, in milliseconds.
             Null in `throughput` mode or when `repetitions < 2`.
           example: 85.1
 
         time.latency_p95_ms:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
+          minimum: 0
           description: |
             95th percentile latency across repetitions, in milliseconds.
             Null in `throughput` mode or when `repetitions < 20`.
           example: 99.2
 
         time.latency_p99_ms:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
+          minimum: 0
           description: |
             99th percentile latency across repetitions, in milliseconds.
             Null in `throughput` mode or when `repetitions < 100`.
           example: 103.4
 
         time.throughput_fps:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
+          minimum: 0
           description: |
             Throughput in inferences per second, populated in `throughput`
             mode only (null in `latency` mode):
@@ -1446,24 +1510,24 @@ components:
           example: null
 
         memory.avg_rss_kb:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
+          minimum: 0
           description: |
             Average resident set size across repetitions, in kilobytes.
           example: 3200.0
 
         memory.peak_rss_kb:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
+          minimum: 0
           description: |
             Peak resident set size observed across all repetitions, in kilobytes.
           example: 4096.0
 
         memory.leaks_bytes:
-          type: integer
-          nullable: true
+          type: [integer, "null"]
+          minimum: 0
           description: |
             Total bytes leaked according to Valgrind memcheck.
             0 = no leaks detected.
@@ -1471,8 +1535,7 @@ components:
           example: 0
 
         memory.asan_errors:
-          type: integer
-          nullable: true
+          type: [integer, "null"]
           minimum: 0
           description: |
             Number of distinct errors AddressSanitizer reported across all
@@ -1482,9 +1545,10 @@ components:
           example: 0
 
         cpu.avg_normalized_pct:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
+          minimum: 0
+          maximum: 100
           description: |
             Average CPU utilisation normalised to total available compute.
             Formula: (avg CPU used across all cores) / (core_count * 100) * 100
@@ -1494,9 +1558,10 @@ components:
           example: 24.3
 
         coverage.line_pct:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
+          minimum: 0
+          maximum: 100
           description: |
             Line coverage percentage (0–100) of the binary's runs.
             Reported only when `instrumentation` is `coverage`; null
@@ -1504,39 +1569,41 @@ components:
           example: 87.2
 
         coverage.branch_pct:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
+          minimum: 0
+          maximum: 100
           description: |
             Branch coverage percentage (0–100). Only for `instrumentation: coverage`; null otherwise,
             and when the program has no branches.
           example: 72.1
 
         coverage.function_pct:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
+          minimum: 0
+          maximum: 100
           description: |
             Function coverage percentage (0–100). Only for `instrumentation: coverage`; null otherwise.
           example: 95.0
 
         coverage.lines_covered:
-          type: integer
-          nullable: true
+          type: [integer, "null"]
+          minimum: 0
           description: |
             Absolute number of source lines executed. Only for `instrumentation: coverage`; null otherwise.
           example: 1234
 
         coverage.lines_total:
-          type: integer
-          nullable: true
+          type: [integer, "null"]
+          minimum: 0
           description: |
             Total number of instrumented source lines. Only for `instrumentation: coverage`; null otherwise.
           example: 1416
 
         static.warnings:
-          type: integer
-          nullable: true
+          type: [integer, "null"]
+          minimum: 0
           description: |
             Total warnings from static analysers (cppcheck, clang-tidy, etc.).
             The analysis depends only on the binary and its source, not on the
@@ -1546,8 +1613,8 @@ components:
           example: 1
 
         static.critical_issues:
-          type: integer
-          nullable: true
+          type: [integer, "null"]
+          minimum: 0
           description: |
             Count of CRITICAL-severity SonarQube issues. Like
             `static.warnings`, measured once per binary and reported in every
@@ -1556,8 +1623,8 @@ components:
           example: 0
 
         static.major_issues:
-          type: integer
-          nullable: true
+          type: [integer, "null"]
+          minimum: 0
           description: |
             Count of MAJOR-severity SonarQube issues. Like
             `static.warnings`, measured once per binary and reported in every
@@ -1566,16 +1633,16 @@ components:
           example: 3
 
         binary.size_kb:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
+          minimum: 0
           description: Binary size on disk in kilobytes.
           example: 412.0
 
         harness.docker_overhead_ms:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
+          minimum: 0
           description: |
             Harness/Docker overhead in milliseconds: the outer container
             wall clock minus the binary's own elapsed time (which is what
@@ -1586,9 +1653,9 @@ components:
           example: 180.0
 
         time.startup_ms:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
+          minimum: 0
           description: |
             Time from process start to first inference call, in milliseconds.
             Captures model loading, runtime initialisation, and memory
@@ -1597,9 +1664,9 @@ components:
           example: 312.5
 
         time.first_inference_ms:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
+          minimum: 0
           description: |
             Wall-clock time of the very first inference call (cold path),
             in milliseconds. Differs from `time.avg_ms` when JIT compilation
@@ -1608,9 +1675,9 @@ components:
           example: 145.2
 
         memory.stack_kb:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
+          minimum: 0
           description: |
             Peak stack usage in kilobytes. Critical for RTEMS/baremetal targets
             with fixed stack allocations. Null if the platform does not expose
@@ -1618,8 +1685,8 @@ components:
           example: 48.0
 
         memory.heap_allocations:
-          type: integer
-          nullable: true
+          type: [integer, "null"]
+          minimum: 0
           description: |
             Total number of heap allocation calls (malloc/new) across all
             repetitions. Safety-critical and real-time code often requires
@@ -1628,27 +1695,26 @@ components:
           example: 0
 
         power.avg_watts:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
+          minimum: 0
           description: |
             Average power draw during inference, in watts. Null if the
             target hardware does not expose power monitoring.
           example: 4.2
 
         power.peak_watts:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
+          minimum: 0
           description: |
             Peak power draw observed across all repetitions, in watts.
             Null if the target hardware does not expose power monitoring.
           example: 5.8
 
         hardware.temperature_celsius:
-          type: number
+          type: [number, "null"]
           format: double
-          nullable: true
           description: |
             Average die/board temperature during the run, in degrees Celsius.
             Null if the target does not expose temperature sensors.
@@ -1660,6 +1726,7 @@ components:
 
     JobOutput:
       type: object
+      additionalProperties: false
       required: [type, result_consistent]
       description: |
         Model outputs from the qualification run.
@@ -1695,15 +1762,13 @@ components:
             non-determinism, numeric instability, or hardware faults).
           example: true
         outputs:
-          type: array
-          nullable: true
+          type: [array, "null"]
           description: |
             One output entry per input item. Null while the job is still
             running. Each entry's schema depends on `type` (see above).
           items: {}
         outputs_checksum:
-          type: string
-          nullable: true
+          type: [string, "null"]
           description: |
             SHA-256 of the `outputs` array, as 64 lower-case hex characters.
             The hash is computed over the UTF-8 bytes of the canonical JSON
@@ -1717,6 +1782,7 @@ components:
 
     AsanFinding:
       type: object
+      additionalProperties: false
       required: [type, summary]
       description: One distinct error AddressSanitizer reported.
       properties:
@@ -1728,11 +1794,11 @@ components:
             `memory-leak` for a leak LeakSanitizer found.
           example: heap-buffer-overflow
         access:
-          type: string
+          type: [string, "null"]
           description: The faulting access, where ASan reports one.
           example: READ of size 4
         location:
-          type: string
+          type: [string, "null"]
           description: |
             Where the error happened: function and `file:line` of the first
             frame in the program, when symbols are available.
@@ -1744,6 +1810,7 @@ components:
 
     Profile:
       type: object
+      additionalProperties: false
       required: [format, content]
       description: A profile of the binary's run.
       properties:
@@ -1795,6 +1862,7 @@ components:
 
     DocsResponse:
       type: object
+      additionalProperties: false
       required: [documents, attachments]
       properties:
         documents:
@@ -1819,6 +1887,7 @@ components:
 
     StrictdocDocument:
       type: object
+      additionalProperties: false
       required: [filename, content]
       properties:
         filename:
@@ -1830,8 +1899,7 @@ components:
             the client side.
           example: "ml-l-requirements.sdoc"
         title:
-          type: string
-          nullable: true
+          type: [string, "null"]
           description: |
             Document title as declared in the `[DOCUMENT] TITLE:` field.
             Provided as a convenience so that SQT Reporter can display it
@@ -1852,6 +1920,7 @@ components:
 
     Attachment:
       type: object
+      additionalProperties: false
       required: [filename, content_type, data]
       properties:
         filename:
@@ -1922,7 +1991,10 @@ components:
           type: string
           description: Human-readable description.
         details:
-          $ref: "#/components/schemas/ErrorDetails"
+          description: Optional structured context of the job error.
+          anyOf:
+            - $ref: "#/components/schemas/ErrorDetails"
+            - type: "null"
       example:
         code: "TOOL_ERROR"
         message: "valgrind failed: no leak summary in the valgrind log"
@@ -1931,10 +2003,12 @@ components:
 
     ErrorResponse:
       type: object
+      additionalProperties: false
       required: [error]
       properties:
         error:
           type: object
+          additionalProperties: false
           required: [code, message, timestamp]
           properties:
             code:
@@ -1955,7 +2029,10 @@ components:
               type: string
               description: Human-readable error description.
             details:
-              $ref: "#/components/schemas/ErrorDetails"
+              description: Optional structured context of the error.
+              anyOf:
+                - $ref: "#/components/schemas/ErrorDetails"
+                - type: "null"
             timestamp:
               type: string
               format: date-time

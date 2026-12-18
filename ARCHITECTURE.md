@@ -1195,13 +1195,15 @@ verbatim. The contract has no such operation yet; how it is expressed is open
 
 **Session start protocol (SRS-IF-008):** Before submitting any job, the Reporter
 calls `GET /api/v1/version` to verify the Runner's API contract version is
-exactly the one declared by the Reporter binary (major 2, minor 1). An
+exactly the one declared by the Reporter binary (major 3, minor 0). An
 incompatible version causes an immediate non-zero exit with a clear mismatch
 message.
 
 **Response schema validation (SRS-IF-007):** Every Runner response is validated
-against the published contract schema before consumption. A non-conformant response
-causes the affected job to be recorded as infrastructure-failed.
+against the published contract schema before consumption: closed objects,
+required fields, types and nullability, enumerations, numeric bounds and
+timestamp formats. A non-conformant response causes the affected job to be
+recorded as infrastructure-failed.
 
 **Transient error retry (SRS-FUNC-020):** transient failures are retried up to
 `runner.retry_max` more times, with back-off doubling from
@@ -1405,7 +1407,7 @@ Called before any job submission to verify API contract compatibility (SRS-IF-00
 **Response** (200 OK):
 ```json
 {
-  "api_version": "2.1",
+  "api_version": "3.0",
   "runner_version": "1.2.3",
   "target_id": "x86_64-linux",
   "os": "Ubuntu 22.04",
@@ -1419,11 +1421,12 @@ Called before any job submission to verify API contract compatibility (SRS-IF-00
 ```
 
 The Reporter declares the one contract version it supports at compile time: the
-`api_version` must be exactly major 2, minor 1. A mismatch causes immediate
+`api_version` must be exactly major 3, minor 0. A mismatch causes immediate
 non-zero exit before any job is submitted. The gate is strict because response
-validation is strict (SRS-IF-007): a newer minor may add a response field or an
-enum value the client would refuse, and an older minor lacks the cancel
-operation. The Runner-supplied
+validation is strict (SRS-IF-007): response objects and enums are closed, so a
+new field or enum value would be refused, and any other change — a removed or
+renamed field, a changed type or bound — needs a new contract version that the
+client must adopt. The Runner-supplied
 fields (`runner_version`, `target_id`, `os`, `toolchain_versions`) are stamped
 into every report for provenance (SRS-DATA-003). `runner_version` is the
 Runner's crate version with its build stamp (`git describe` and commit), so the
@@ -1551,7 +1554,7 @@ could not run to the end; SQT records it as INFRA_ERROR. Both carry `error`, a `
 | `EXECUTION_ERROR` | `failed` | The binary-under-test could not be built or started |
 | `TOOL_ERROR` | `failed` | The tool of the job's `instrumentation` failed after the binary ran successfully; `details.tool` names it |
 | `INFRASTRUCTURE_ERROR` | `failed` | The Runner's own infrastructure failed (container engine, workspace, configuration) |
-| `CANCELLED` | `cancelled` | The client cancelled the job (contract 2.1, #63) |
+| `CANCELLED` | `cancelled` | The client cancelled the job (contract 3.0, #63) |
 
 A tool that fails after a *failed* run does not fail the job: the binary may have left
 nothing to read, so the figure is null and the job reports the run's `return_code`. Static
@@ -1565,7 +1568,7 @@ metric, instead of the exit code and wall clock of the failed start. A binary th
 with 125 to 127 itself is an ordinary run: the evidence on stderr, never the code alone,
 decides.
 
-**Cancellation** (`POST /api/v1/jobs/{job_id}/cancel`, contract 2.1, SRS-OPS-008): a queued
+**Cancellation** (`POST /api/v1/jobs/{job_id}/cancel`, contract 3.0, SRS-OPS-008): a queued
 job leaves the queue at once (200, `cancelled`); a running one is stopped (202, still
 `running`) and ends `cancelled` within moments; a finished one is left as it is (200). The
 request is idempotent. A cancelled job reports no metrics or output. The reference Runner

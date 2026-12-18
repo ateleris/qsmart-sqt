@@ -38,7 +38,7 @@ async fn spawn_echoing_runner() -> String {
                 let mut toolchain = std::collections::HashMap::new();
                 toolchain.insert("cc".to_owned(), format!("gcc {TOKEN}"));
                 Json(VersionResponse {
-                    api_version: "2.1".into(),
+                    api_version: "3.0".into(),
                     runner_version: format!("0.1.0-{TOKEN}"),
                     target_id: format!("target-{TOKEN}"),
                     os: format!("linux {TOKEN}"),
