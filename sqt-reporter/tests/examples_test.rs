@@ -17,10 +17,11 @@ fn examples() -> &'static Path {
 fn example_configuration_and_every_example_spec_load() {
     let cfg = config::load_config(&examples().join("sqt-reporter.example.yaml"))
         .expect("examples/sqt-reporter.example.yaml loads");
-    let loaded = specs::loader::load_specs(
+    let loaded = specs::loader::load_specs_with_profile(
         &cfg.test_specs.files,
         cfg.runner.job_timeout_secs,
         cfg.runner.job_safety_timeout_secs,
+        cfg.api_profile_loaded.as_ref().map(|profile| &profile.profile),
     )
     .expect("every spec listed in the example configuration loads");
     assert_eq!(loaded.len(), cfg.test_specs.files.len(), "one specification per file");
@@ -29,8 +30,13 @@ fn example_configuration_and_every_example_spec_load() {
     for entry in std::fs::read_dir(examples().join("specs")).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|e| e == "yaml") {
-            specs::loader::load_specs(std::slice::from_ref(&path), 60, 14_400)
-                .unwrap_or_else(|e| panic!("{} does not load: {e:#}", path.display()));
+            specs::loader::load_specs_with_profile(
+                std::slice::from_ref(&path),
+                60,
+                14_400,
+                cfg.api_profile_loaded.as_ref().map(|profile| &profile.profile),
+            )
+            .unwrap_or_else(|e| panic!("{} does not load: {e:#}", path.display()));
         }
     }
 }

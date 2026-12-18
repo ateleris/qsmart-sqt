@@ -54,6 +54,11 @@ fn committed_schemas_match_the_generated_output() {
             schema::spec_schema_json(),
             "cargo run -p sqt-reporter -- schema spec > schemas/sqt-spec.schema.json",
         ),
+        (
+            "sqt-api-profile.schema.json",
+            schema::api_profile_schema_json(),
+            "cargo run -p sqt-reporter -- schema api-profile > schemas/sqt-api-profile.schema.json",
+        ),
     ] {
         let committed = read_committed(name);
         assert_eq!(
@@ -68,8 +73,10 @@ fn committed_schemas_match_the_generated_output() {
 fn every_example_validates_against_its_schema() {
     let config_schema = schema::config_schema();
     let spec_schema = schema::spec_schema();
+    let profile_schema = schema::api_profile_schema();
     let config_validator = validator(&config_schema);
     let spec_validator = validator(&spec_schema);
+    let profile_validator = validator(&profile_schema);
 
     // The reporter configuration example(s).
     let mut configs = 0;
@@ -101,6 +108,22 @@ fn every_example_validates_against_its_schema() {
         }
     }
     assert!(specs >= 1, "no example spec found");
+
+    // The API profile example(s).
+    let mut profiles = 0;
+    for entry in std::fs::read_dir(repo_root().join("examples")).unwrap() {
+        let path = entry.unwrap().path();
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if path.extension().is_some_and(|e| e == "yaml") && file_name.contains("api-profile") {
+            profiles += 1;
+            assert_valid(
+                &profile_validator,
+                &yaml_to_json(&path),
+                &format!("{} (API profile schema)", path.display()),
+            );
+        }
+    }
+    assert!(profiles >= 1, "no example API profile found");
 }
 
 /// Verifies: SRS-FUNC-013
@@ -164,10 +187,19 @@ fn assert_described(schema: &Value, path: &str) {
 fn schemas_document_descriptions_defaults_units_enums_and_bounds() {
     let config = schema::config_schema();
     let spec = schema::spec_schema();
+    let profile = schema::api_profile_schema();
 
-    // Every property of every object in both schemas carries a description.
+    // Every property of every object in all three schemas carries a description.
     assert_described(&config, "config");
     assert_described(&spec, "spec");
+    assert_described(&profile, "api-profile");
+
+    assert_eq!(config["properties"]["api_profile"]["type"], serde_json::json!(["string", "null"]));
+    assert_eq!(profile["properties"]["elements"]["minItems"], 1);
+    assert_eq!(profile["properties"]["elements"]["items"]["$ref"], "#/$defs/ApiElement");
+    assert_eq!(profile["$defs"]["ApiElement"]["properties"]["id"]["minLength"], 1);
+    assert_eq!(profile["$defs"]["ApiElement"]["required"], serde_json::json!(["id"]));
+    assert_eq!(spec["properties"]["exercises"]["items"]["type"], "string");
 
     let runner = &config["$defs"]["RunnerConfig"]["properties"];
     assert_eq!(runner["max_concurrent_jobs"]["default"], 8);
@@ -214,9 +246,42 @@ fn schemas_document_descriptions_defaults_units_enums_and_bounds() {
 
 /// Verifies: SRS-FUNC-013
 #[test]
+fn schema_accepts_inline_input_and_rejects_the_old_forms() {
+    let spec_validator = validator(&schema::spec_schema());
+    let base_spec = serde_json::json!({
+        "requirement_uid": "REQ-X",
+        "use_case": "regression",
+        "constraints": [
+            {"metric": "return_code", "operator": "eq", "value": 0}
+        ]
+    });
+
+    // Contract 3.0 inline input: `{ file }` or `{ text }`.
+    for input in [serde_json::json!({"text": "sample\n"}), serde_json::json!({"file": "data.bin"})]
+    {
+        let mut with_input = base_spec.clone();
+        with_input["input"] = input;
+        assert_valid(&spec_validator, &with_input, "inline input");
+    }
+
+    for (what, input) in [
+        ("plain string input", serde_json::json!("data.bin")),
+        ("unknown input key", serde_json::json!({"path": "data.bin"})),
+        ("both input keys", serde_json::json!({"file": "a", "text": "b"})),
+        ("non-string input file", serde_json::json!({"file": 1})),
+    ] {
+        let mut bad_input = base_spec.clone();
+        bad_input["input"] = input;
+        assert!(!spec_validator.is_valid(&bad_input), "spec schema accepted {what}");
+    }
+}
+
+/// Verifies: SRS-FUNC-013
+#[test]
 fn schema_rejects_inputs_the_loader_rejects() {
     let spec_validator = validator(&schema::spec_schema());
     let config_validator = validator(&schema::config_schema());
+    let profile_validator = validator(&schema::api_profile_schema());
 
     let base_spec = serde_json::json!({
         "requirement_uid": "REQ-X",
@@ -227,25 +292,7 @@ fn schema_rejects_inputs_the_loader_rejects() {
     });
     assert_valid(&spec_validator, &base_spec, "minimal spec");
 
-    // Contract 3.0 inline input: `{ file }` or `{ text }`.
-    for input in [serde_json::json!({"text": "sample\n"}), serde_json::json!({"file": "data.bin"})]
-    {
-        let mut with_input = base_spec.clone();
-        with_input["input"] = input;
-        assert_valid(&spec_validator, &with_input, "inline input");
-    }
-
     let mut invalid_specs: Vec<(&str, Value)> = Vec::new();
-    for (what, input) in [
-        ("plain string input", serde_json::json!("data.bin")),
-        ("unknown input key", serde_json::json!({"path": "data.bin"})),
-        ("both input keys", serde_json::json!({"file": "a", "text": "b"})),
-        ("non-string input file", serde_json::json!({"file": 1})),
-    ] {
-        let mut bad_input = base_spec.clone();
-        bad_input["input"] = input;
-        invalid_specs.push((what, bad_input));
-    }
     let mut repetitions_zero = base_spec.clone();
     repetitions_zero["repetitions"] = serde_json::json!(0);
     invalid_specs.push(("repetitions 0", repetitions_zero));
@@ -289,6 +336,14 @@ fn schema_rejects_inputs_the_loader_rejects() {
     negative_tolerance["precision_tolerance"] = serde_json::json!(-0.1);
     invalid_specs.push(("negative precision_tolerance", negative_tolerance));
 
+    let mut exercises = base_spec.clone();
+    exercises["exercises"] = serde_json::json!(["load_model", "run_inference"]);
+    assert_valid(&spec_validator, &exercises, "spec with exercises");
+
+    let mut exercises_not_strings = base_spec.clone();
+    exercises_not_strings["exercises"] = serde_json::json!([1]);
+    invalid_specs.push(("exercises with a non-string", exercises_not_strings));
+
     for (what, instance) in &invalid_specs {
         assert!(!spec_validator.is_valid(instance), "spec schema accepted {what}");
     }
@@ -316,4 +371,24 @@ fn schema_rejects_inputs_the_loader_rejects() {
     let mut unknown_field = base_config.clone();
     unknown_field["runner"]["retires"] = serde_json::json!(3);
     assert!(!config_validator.is_valid(&unknown_field), "config accepted an unknown key");
+
+    let mut with_profile = base_config.clone();
+    with_profile["api_profile"] = serde_json::json!("./api-profile.yaml");
+    assert_valid(&config_validator, &with_profile, "config with api_profile");
+
+    let base_profile = serde_json::json!({
+        "name": "P",
+        "version": "1",
+        "elements": [{"id": "load_model", "description": "Load a model"}]
+    });
+    assert_valid(&profile_validator, &base_profile, "minimal API profile");
+    let mut empty_elements = base_profile.clone();
+    empty_elements["elements"] = serde_json::json!([]);
+    assert!(!profile_validator.is_valid(&empty_elements), "profile accepted no elements");
+    let mut empty_id = base_profile.clone();
+    empty_id["elements"][0]["id"] = serde_json::json!("");
+    assert!(!profile_validator.is_valid(&empty_id), "profile accepted an empty element id");
+    let mut unknown_profile_key = base_profile.clone();
+    unknown_profile_key["element"] = serde_json::json!([]);
+    assert!(!profile_validator.is_valid(&unknown_profile_key), "profile accepted an unknown key");
 }

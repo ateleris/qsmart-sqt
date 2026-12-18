@@ -20,6 +20,15 @@ pub struct SqtConfig {
     pub project: ProjectConfig,
     /// The test specification files to load.
     pub test_specs: TestSpecsConfig,
+    /// Optional declared API profile (SRS-FUNC-021): path to the profile YAML
+    /// file, relative to the configuration file like the spec files. Without
+    /// it no profile is recorded and specifications must not use `exercises`.
+    #[serde(default)]
+    pub api_profile: Option<PathBuf>,
+    /// The loaded API profile, filled by validation from `api_profile`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub api_profile_loaded: Option<crate::api_profile::LoadedApiProfile>,
     /// Runner endpoint, authentication, concurrency, timeouts and retry.
     pub runner: RunnerConfig,
     /// Where the run outputs go.
@@ -289,6 +298,7 @@ impl SqtConfig {
     /// runner setting is out of range, or the bearer token env var is
     /// missing/empty (SRS-IF-010).
     pub fn validate(&mut self, config_dir: &Path) -> Result<()> {
+        self.api_profile_loaded = None;
         if self.project.name.is_empty() {
             bail!("project.name must not be empty");
         }
@@ -338,6 +348,19 @@ impl SqtConfig {
         if self.report.output_dir.is_relative() {
             self.report.output_dir = config_dir.join(&self.report.output_dir);
         }
+        if let Some(path) = &mut self.api_profile {
+            if path.as_os_str().is_empty() {
+                bail!(
+                    "api_profile must not be empty; omit it to run without a declared API profile"
+                );
+            }
+            if path.is_relative() {
+                *path = config_dir.join(&*path);
+            }
+            let loaded = crate::api_profile::load_api_profile(path)
+                .map_err(|e| anyhow::anyhow!("api_profile: {e:#}"))?;
+            self.api_profile_loaded = Some(loaded);
+        }
         if let Some(path) = &mut self.runner.ca_cert
             && path.is_relative()
         {
@@ -372,6 +395,15 @@ impl SqtConfig {
         );
         tracing::info!("Job safety timeout: {}s", self.runner.job_safety_timeout_secs);
         tracing::info!("Report output dir: {}", self.report.output_dir.display());
+        if let Some(profile) = &self.api_profile_loaded {
+            tracing::info!(
+                "API profile: {} {} ({}, {} element(s))",
+                profile.profile.name,
+                profile.profile.version,
+                profile.id,
+                profile.profile.elements.len()
+            );
+        }
     }
 }
 
@@ -948,6 +980,50 @@ report:
             load(&with_ca_cert(&ca.display().to_string())).expect("a PEM CA certificate loads");
         assert_eq!(cfg.runner.ca_cert.as_deref(), Some(ca.as_path()));
         assert!(cfg.runner.ca_cert_pem().unwrap().is_some());
+    }
+
+    /// Verifies: SRS-FUNC-021
+    #[test]
+    fn api_profile_path_is_resolved_and_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile_path = dir.path().join("api-profile.yaml");
+        std::fs::write(
+            &profile_path,
+            "name: Test API\nversion: '1.2'\nelements:\n  - id: load_model\n  - id: run_inference\n",
+        )
+        .unwrap();
+        let config_path = dir.path().join("sqt-reporter.yaml");
+        std::fs::write(&config_path, format!("{MINIMAL_YAML}api_profile: ./api-profile.yaml\n"))
+            .unwrap();
+        let cfg = super::super::load_config(&config_path).unwrap();
+        assert_eq!(cfg.api_profile.as_deref(), Some(profile_path.as_path()));
+        let loaded = cfg.api_profile_loaded.expect("the profile is loaded during validation");
+        assert_eq!(loaded.profile.name, "Test API");
+        assert_eq!(loaded.profile.version, "1.2");
+        assert_eq!(loaded.profile.elements.len(), 2);
+        assert_eq!(loaded.id, crate::api_profile::profile_id(&loaded.profile));
+        assert!(loaded.id.starts_with("sha256:"));
+    }
+
+    /// Verifies: SRS-FUNC-021
+    #[test]
+    fn missing_or_invalid_api_profile_is_refused_naming_the_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = format!("{MINIMAL_YAML}api_profile: ./missing-profile.yaml\n");
+        let msg = format!("{:#}", load(&missing).unwrap_err());
+        assert!(msg.contains("api_profile"), "error must name the field: {msg}");
+        assert!(msg.contains("missing-profile.yaml"), "{msg}");
+
+        let bad_profile = dir.path().join("bad-profile.yaml");
+        std::fs::write(&bad_profile, "name: P\nversion: '1'\nelements: []\n").unwrap();
+        let yaml = format!("{MINIMAL_YAML}api_profile: {}\n", bad_profile.display());
+        let msg = format!("{:#}", load(&yaml).unwrap_err());
+        assert!(msg.contains("api_profile"), "{msg}");
+        assert!(msg.contains("at least one element"), "{msg}");
+
+        let empty = format!("{MINIMAL_YAML}api_profile: \"\"\n");
+        let msg = format!("{:#}", load(&empty).unwrap_err());
+        assert!(msg.contains("api_profile"), "{msg}");
     }
 
     /// Verifies: SRS-OPS-005

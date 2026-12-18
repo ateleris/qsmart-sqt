@@ -195,6 +195,7 @@ async fn one_failing_workload_type_fails_the_requirement() {
                 max_concurrent_jobs_configured: 1,
                 runner_max_concurrent_jobs: None,
             },
+            api_profile: None,
         },
     );
     let json = serde_json::to_value(&rep).unwrap();
@@ -237,6 +238,7 @@ async fn spec_with_use_case_submits_exactly_one_job() {
                 max_concurrent_jobs_configured: 1,
                 runner_max_concurrent_jobs: None,
             },
+            api_profile: None,
         },
     ))
     .unwrap();

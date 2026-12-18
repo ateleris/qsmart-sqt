@@ -13,14 +13,15 @@ use anyhow::anyhow;
 use crate::config::SqtConfig;
 use crate::progress::{self, Step};
 use crate::specs::TestSpec;
-use crate::specs::loader::load_specs;
+use crate::specs::loader::load_specs_with_profile;
 use crate::{api::ApiClient, console};
 use sqt_types::DocsResponse;
 
 /// Run all pre-flight checks.
 ///
 /// Checks performed (in order, matching the first steps of a run's process):
-/// 1. Load spec files from `config.test_specs.files`
+/// 1. Load the declared API profile (when configured, SRS-FUNC-021) and the
+///    spec files from `config.test_specs.files`
 /// 2. `GET /api/v1/version` — Runner connectivity and auth, the contract
 ///    version (SRS-IF-008, ADD LLR-017), and the Runner's `max_input_bytes`:
 ///    a specification whose inline input exceeds it is refused here, as a run
@@ -70,10 +71,20 @@ pub async fn preflight(config: &SqtConfig, client: &ApiClient) -> anyhow::Result
 
 /// Step 1: load the spec files (SRS-FUNC-002, SRS-FUNC-013).
 fn check_specs(config: &SqtConfig) -> Option<Vec<TestSpec>> {
-    match load_specs(
+    if let Some(profile) = &config.api_profile_loaded {
+        console::line(format_args!(
+            "  [OK]   API profile: {} {} ({}, {} element(s))",
+            profile.profile.name,
+            profile.profile.version,
+            profile.id,
+            profile.profile.elements.len()
+        ));
+    }
+    match load_specs_with_profile(
         &config.test_specs.files,
         config.runner.job_timeout_secs,
         config.runner.job_safety_timeout_secs,
+        config.api_profile_loaded.as_ref().map(|loaded| &loaded.profile),
     ) {
         Ok(specs) => {
             console::line(format_args!(

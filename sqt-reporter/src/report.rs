@@ -41,10 +41,12 @@ use sqt_types::WorkloadType;
 /// `warmup_repetitions`, `mode`), the discovery duplicate list, the extended
 /// config summary (SRS-DATA-003) and the optional `note` field recording that
 /// no requirement baseline was available (#158).
+/// 3.1 adds the optional `provenance.api_profile` record (SRS-FUNC-021): the
+/// declared API profile's name, version, stable id and element count.
 ///
 /// The per-specification evidence files (`evidence/outcomes/*.json`) carry the
 /// same version in their own `schema_version` field (#157).
-pub const SCHEMA_VERSION: &str = "3.0";
+pub const SCHEMA_VERSION: &str = "3.1";
 
 // ---------------------------------------------------------------------------
 // Provenance
@@ -77,6 +79,33 @@ pub struct ConfigSummary {
     pub runner_max_concurrent_jobs: Option<u32>,
 }
 
+/// The declared API profile recorded in the provenance of every run
+/// (SRS-FUNC-021): its name, version, stable content identifier and number of
+/// elements. The elements themselves are copied into the evidence; the report
+/// names the profile, not its API.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ApiProfileSummary {
+    /// `name` of the declared API profile.
+    pub name: String,
+    /// `version` of the declared API profile.
+    pub version: String,
+    /// Stable identifier: `sha256:<hex>` of the canonical JSON of the profile.
+    pub id: String,
+    /// Number of elements the profile enumerates.
+    pub element_count: usize,
+}
+
+impl From<&crate::api_profile::LoadedApiProfile> for ApiProfileSummary {
+    fn from(loaded: &crate::api_profile::LoadedApiProfile) -> Self {
+        Self {
+            name: loaded.profile.name.clone(),
+            version: loaded.profile.version.clone(),
+            id: loaded.id.clone(),
+            element_count: loaded.profile.elements.len(),
+        }
+    }
+}
+
 /// Provenance information recorded at the start of every qualification run.
 ///
 /// Fields are populated from the `VersionResponse` returned by the Runner's
@@ -98,6 +127,10 @@ pub struct RunProvenance {
     pub runner_toolchain_versions: HashMap<String, String>,
     /// Sanitised config summary — no token values.
     pub config_summary: ConfigSummary,
+    /// Declared API profile, when the configuration names one (SRS-FUNC-021).
+    /// Omitted from the JSON when no profile is configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_profile: Option<ApiProfileSummary>,
 }
 
 // ---------------------------------------------------------------------------
@@ -792,6 +825,13 @@ pub fn render_terminal(report: &Report, run_dir: &Path) -> String {
     if let Some(note) = &report.note {
         let _ = writeln!(out, "Note: {note}");
     }
+    if let Some(profile) = &report.provenance.api_profile {
+        let _ = writeln!(
+            out,
+            "API profile: {} {} ({}, {} element(s))",
+            profile.name, profile.version, profile.id, profile.element_count
+        );
+    }
     render_counts(&mut out, report);
     if !report.summary.output_errors.is_empty() {
         let _ = writeln!(
@@ -1034,6 +1074,14 @@ fn report_lines(report: &Report) -> Vec<PdfLine> {
             p.sqt_version, p.runner_version, p.runner_target_id, p.runner_os
         )),
         PdfLine::normal(format!("Runner URL: {}", p.config_summary.runner_url)),
+    ];
+    if let Some(profile) = &p.api_profile {
+        lines.push(PdfLine::normal(format!(
+            "API profile: {} {} ({}, {} element(s))",
+            profile.name, profile.version, profile.id, profile.element_count
+        )));
+    }
+    lines.extend([
         PdfLine::blank(),
         PdfLine::bold(
             format!(
@@ -1054,7 +1102,7 @@ fn report_lines(report: &Report) -> Vec<PdfLine> {
             s.passed, s.total, s.failed, s.not_supported, s.cancelled, s.infra_errors
         )),
         PdfLine::blank(),
-    ];
+    ]);
     if let Some(note) = &report.note {
         lines.push(PdfLine::normal(format!("Note: {note}")));
         lines.push(PdfLine::blank());
@@ -1198,6 +1246,7 @@ mod tests {
                 max_concurrent_jobs_configured: 8,
                 runner_max_concurrent_jobs: None,
             },
+            api_profile: None,
         }
     }
 
@@ -2137,5 +2186,42 @@ mod tests {
             let wire = serde_json::to_value(&workload).unwrap();
             assert_eq!(wire.as_str(), Some(workload_name(&workload)));
         }
+    }
+
+    /// Verifies: SRS-FUNC-021, SRS-DATA-003
+    #[test]
+    fn declared_api_profile_is_in_provenance_terminal_and_pdf_lines() {
+        let mut provenance = make_provenance();
+        provenance.api_profile = Some(ApiProfileSummary {
+            name: "Example ML Inference API".to_string(),
+            version: "1.0.0".to_string(),
+            id: "sha256:0123456789abcdef".to_string(),
+            element_count: 4,
+        });
+        let report = Report::from_run_result(
+            &make_run_result(vec![passing_spec_result("REQ-001", "/bin/app")]),
+            provenance,
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        let profile = &json["provenance"]["api_profile"];
+        assert_eq!(profile["name"], "Example ML Inference API");
+        assert_eq!(profile["version"], "1.0.0");
+        assert_eq!(profile["id"], "sha256:0123456789abcdef");
+        assert_eq!(profile["element_count"], 4);
+
+        let expected = "API profile: Example ML Inference API 1.0.0 \
+                        (sha256:0123456789abcdef, 4 element(s))";
+        let terminal = render_terminal(&report, Path::new("/out"));
+        assert!(terminal.contains(expected), "{terminal}");
+        let pdf_lines: String =
+            report_lines(&report).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
+        assert!(pdf_lines.contains(expected), "{pdf_lines}");
+
+        // Without a declared profile the field is omitted from the JSON.
+        let without = Report::from_run_result(
+            &make_run_result(vec![passing_spec_result("REQ-001", "/bin/app")]),
+            make_provenance(),
+        );
+        assert!(serde_json::to_value(&without).unwrap()["provenance"].get("api_profile").is_none());
     }
 }

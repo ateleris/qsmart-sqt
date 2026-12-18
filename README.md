@@ -125,14 +125,32 @@ that constrains `return_code` itself is judged by that constraint alone (for
 example `return_code eq 3` passes on exit code 3). With repetitions,
 `return_code` is the last measured run's code.
 
-The configuration (`sqt-reporter.yaml`) and test specification (`*.sqt.yaml`)
-formats have JSON Schemas (draft 2020-12) with descriptions, units, defaults,
-allowed values and the loader's bounds (SRS-FUNC-013). Committed copies live in
-[`schemas/sqt-reporter.schema.json`](schemas/sqt-reporter.schema.json) and
-[`schemas/sqt-spec.schema.json`](schemas/sqt-spec.schema.json); print them with
-`sqt-reporter schema config` or `sqt-reporter schema spec` (for example for an
-editor's YAML language server, as the `# yaml-language-server: $schema=...`
-hints in the examples do).
+A qualification may declare an **API profile** (SRS-FUNC-021): a
+version-controllable YAML file `{name, version, elements: [{id, description}]}`
+naming the API elements inside the qualification boundary, referenced from
+`sqt-reporter.yaml` as `api_profile: <path>` (relative to the configuration file,
+like the spec files). Its elements are opaque names — the SQT neither selects
+the API nor interprets them. A specification may declare `exercises: [element
+ids]`; an unknown element id, or `exercises` without a configured profile, is
+refused at load. The profile's stable identifier is `sha256:<hex>` of the
+canonical JSON (RFC 8785) of the parsed profile, so formatting and comment
+changes do not change it. Every run copies the profile file into the evidence
+(hashed in the manifest), records `provenance.api_profile` (`name`, `version`,
+`id`, `element_count`) in `report.json` and the traceability matrix, prints it
+in the PDF and terminal summary, and bundles it in the QDP; pre-flight prints
+the profile's name, version and id. `examples/api-profile.yaml` is a generic
+example, not the APCO profile.
+
+The configuration (`sqt-reporter.yaml`), test specification (`*.sqt.yaml`) and
+API profile formats have JSON Schemas (draft 2020-12) with descriptions, units,
+defaults, allowed values and the loader's bounds (SRS-FUNC-013,
+SRS-FUNC-021). Committed copies live in
+[`schemas/sqt-reporter.schema.json`](schemas/sqt-reporter.schema.json),
+[`schemas/sqt-spec.schema.json`](schemas/sqt-spec.schema.json) and
+[`schemas/sqt-api-profile.schema.json`](schemas/sqt-api-profile.schema.json);
+print them with `sqt-reporter schema config`, `sqt-reporter schema spec` or
+`sqt-reporter schema api-profile` (for example for an editor's YAML language
+server, as the `# yaml-language-server: $schema=...` hints in the examples do).
 
 The report and the traceability matrix both carry the run's provenance (SQT
 version, Runner version/target/OS/toolchain, project name/version and the
@@ -174,7 +192,9 @@ specification coverage check, job execution and measurement, external
 verification-activity triggering, API-profile qualification, constraint
 evaluation, and report/evidence/traceability/QDP. The two activities the SQT
 does not perform yet — triggering verification activities and API-profile
-qualification — are named as `NOT PERFORMED` where a run reaches them.
+qualification (the declared API profile itself is accepted and recorded, but
+the generic workload set and coverage report are pending) — are named as
+`NOT PERFORMED` where a run reaches them.
 
 A blocked step says why the run stopped and names the intervention: a coverage
 check lists the requirement UIDs that need a specification; a failed job points
@@ -194,8 +214,8 @@ submitted`. The lines share the reporter's log output; `-q` silences them.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — branches, checks, test tagging and the release procedure.
 - [`REVIEW_FINDINGS.md`](REVIEW_FINDINGS.md) — backlog and SRS compliance.
 - [`job-api.openapi.yaml`](job-api.openapi.yaml) — the runner ↔ reporter contract.
-- [`schemas/`](schemas) — JSON Schemas for the Reporter configuration and test specifications
-  (`sqt-reporter schema config|spec`).
+- [`schemas/`](schemas) — JSON Schemas for the Reporter configuration, test
+  specifications and API profile (`sqt-reporter schema config|spec|api-profile`).
 
 Additional strictdoc project at https://github.com/ateleris/qsmart-sqt-documentation.  
 Can be linked in:

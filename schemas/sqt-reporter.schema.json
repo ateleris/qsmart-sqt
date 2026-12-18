@@ -178,6 +178,13 @@
   "additionalProperties": false,
   "description": "The whole configuration of a qualification run (SRS-FUNC-001).\n\nUnknown keys are refused at every level: a misspelt key is a load error\nnaming the key, never silently ignored.",
   "properties": {
+    "api_profile": {
+      "description": "Optional declared API profile (SRS-FUNC-021): path to the profile YAML\nfile, relative to the configuration file like the spec files. Without\nit no profile is recorded and specifications must not use `exercises`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "project": {
       "$ref": "#/$defs/ProjectConfig",
       "description": "Project identity, stamped into the report."

@@ -8,6 +8,12 @@ project:
   name: "AI ML-L Qualification"
   version: "1.0.0"
 
+# Optional declared API profile (SRS-FUNC-021). Relative to this file, like the
+# spec files. When set, specs may declare `exercises: [element ids]` naming
+# elements of this profile; the profile and its stable id are recorded in the
+# evidence and the report of every run.
+api_profile: ./api-profile.yaml
+
 test_specs:
   files:                            # one or more spec files; relative paths resolved against this file
     - ./specs/example.sqt.yaml      # REQ-ML-L-001: exit code + execution time

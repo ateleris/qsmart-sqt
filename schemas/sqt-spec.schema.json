@@ -324,6 +324,14 @@
       "minItems": 1,
       "type": "array"
     },
+    "exercises": {
+      "default": [],
+      "description": "API-profile element ids this workload exercises (SRS-FUNC-021), each\nnaming an element of the configured `api_profile`. Opaque names: the\nReporter neither selects nor interprets them. Refused when no profile\nis configured or an id is not in the profile.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
     "input": {
       "anyOf": [
         {

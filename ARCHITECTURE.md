@@ -364,6 +364,12 @@ test_specs:
     - "./specs/REQ-ML-L-003.sqt.yaml"
     - "./specs/REQ-ML-L-004.sqt.yaml"
 
+# Optional declared API profile (SRS-FUNC-021): version-controllable YAML file
+# enumerating the API elements inside the qualification boundary. Relative path
+# resolves against this config file's directory. Without it no profile is
+# recorded and specs must not use `exercises`.
+# api_profile: "./api-profile.yaml"
+
 # SQT Runner connection + operational tuning
 runner:
   url: "https://runner-host:8080"   # https:// for any remote Runner; plain http:// only
@@ -402,20 +408,22 @@ machine-readable JSON report, a PDF summary, the traceability matrix (`.json` +
 which of these to emit, alternate PDF engines, HTML) is not a config surface today
 — all outputs are always produced. See §9.
 
-**Self-describing schemas (SRS-FUNC-013).** Both this configuration format and
-the `*.sqt.yaml` specification format are published as JSON Schemas (draft
-2020-12) under `schemas/sqt-reporter.schema.json` and
-`schemas/sqt-spec.schema.json`. They are generated (`schemars`) from the Rust
-types the loaders deserialise (`sqt-reporter/src/config/schema.rs`,
-`sqt-reporter/src/specs/loader.rs`) and carry a description for every field,
-units (`x-unit`), loader defaults and bounds, and the allowed values of every
-enumeration: workload types, measurement modes, instrumentation, operators and
-the closed metric vocabulary (including `ml.*` and `output.result_consistent`,
-from the single metric list in `constraint/mod.rs`). `sqt schema config` and
-`sqt schema spec` print them, tests keep the committed copies equal to the
-generated output, and the example files point editors at them with
-`# yaml-language-server: $schema=...` comments. `sqt-reporter.yaml` and spec
-files remain the authoring format; the schemas are the reference.
+**Self-describing schemas (SRS-FUNC-013).** The configuration format, the
+`*.sqt.yaml` specification format and the declared API profile (SRS-FUNC-021)
+are published as JSON Schemas (draft 2020-12) under
+`schemas/sqt-reporter.schema.json`, `schemas/sqt-spec.schema.json` and
+`schemas/sqt-api-profile.schema.json`. They are generated (`schemars`) from the
+Rust types the loaders deserialise (`sqt-reporter/src/config/schema.rs`,
+`sqt-reporter/src/specs/loader.rs`, `sqt-reporter/src/api_profile.rs`) and
+carry a description for every field, units (`x-unit`), loader defaults and
+bounds, and the allowed values of every enumeration: workload types, measurement
+modes, instrumentation, operators and the closed metric vocabulary (including
+`ml.*` and `output.result_consistent`, from the single metric list in
+`constraint/mod.rs`). `sqt schema config`, `sqt schema spec` and
+`sqt schema api-profile` print them, tests keep the committed copies equal to
+the generated output, and the example files point editors at them with
+`# yaml-language-server: $schema=...` comments. `sqt-reporter.yaml`, spec files
+and the API profile remain the authoring format; the schemas are the reference.
 
 > **Diagnostic verbosity** (SRS-OPS-002) is currently driven by the `RUST_LOG`
 > environment variable (`tracing` env-filter), not a config key or CLI flag.
@@ -837,6 +845,7 @@ Each spec file names the requirement it covers:
 # specs/REQ-ML-L-001.sqt.yaml
 requirement_uid: REQ-ML-L-001
 use_case: image_classification      # workload type (SRS-FUNC-019)
+exercises: [load_model, run_inference]   # optional: API-profile elements (SRS-FUNC-021)
 constraints:
   - metric: return_code
     operator: eq
@@ -898,6 +907,7 @@ Test spec files are listed explicitly in the Reporter config (see §3.1):
 # specs/REQ-ML-L-003.sqt.yaml
 requirement_uid: REQ-ML-L-003
 use_case: image_classification        # workload type (SRS-FUNC-019)
+exercises: [run_inference]            # optional; API-profile elements (SRS-FUNC-021)
 input:                                # optional inline input (contract 3.0):
   file: datasets/reference_mnist.bin  #   read relative to this spec file; or `text: "..."` (sent as utf8)
 timeout_secs: 120                     # optional; overrides project-default (SRS-PERF-004)
@@ -1127,8 +1137,10 @@ different verification modes.
 
 ### 4.7 API-Profile Qualification
 
-*Target design for SQT-SW-1 (SRS-FUNC-021 to SRS-FUNC-023; ADD components C-ORC-02,
-C-ORC-04, C-ORC-07, C-ORC-08 and LLR-035). Not implemented in SQT-SW-0.*
+*Design for SQT-SW-1 (SRS-FUNC-021 to SRS-FUNC-023; ADD components C-ORC-02,
+C-ORC-04, C-ORC-07, C-ORC-08 and LLR-035). SRS-FUNC-021 (the declared API
+profile) is implemented (#161); the generic workload set (SRS-FUNC-022) and the
+coverage report (SRS-FUNC-023) are not implemented yet.*
 
 The SQT qualifies the ML-L against a **declared API profile**: the API elements
 inside the qualification boundary. The SQT does not select the API or its elements
@@ -1136,10 +1148,21 @@ and is not tied to a particular API or model format; the selection is made and
 justified in the ML Space Profile and the API and ML-L analysis (ML-TN-T1/T2,
 APCO, WP100).
 
-- **Declared API profile** (SRS-FUNC-021): a version-controllable artefact with a
-  stable identifier, registered in the Reporter configuration like a test
-  specification. The Reporter treats its elements as opaque names and records the
-  profile with its identifier in the evidence of every run.
+- **Declared API profile** (SRS-FUNC-021): a version-controllable YAML artefact
+  `{name, version, elements: [{id, description}]}` referenced from
+  `sqt-reporter.yaml` as `api_profile: <path>` (relative to the config file,
+  like the spec files). Element ids are non-empty and unique; at least one
+  element is required; unknown keys are refused. Its stable identifier is
+  `sha256:<hex>` of the canonical JSON (RFC 8785) of the parsed profile, so
+  formatting and comment changes do not change it. Specifications may declare
+  `exercises: [element ids]`; an unknown id, or `exercises` without a declared
+  profile, is refused at load. The Reporter treats the elements as opaque names
+  and records the profile, with its identifier, in the evidence of every run:
+  the profile file is copied into `evidence/api_profile/` and hashed in the
+  manifest, and `provenance.api_profile` (`name`, `version`, `id`,
+  `element_count`) is in the report and the traceability matrix, the PDF and
+  terminal summary, and the QDP archive. Pre-flight prints the profile's name,
+  version and id. `sqt schema api-profile` prints its JSON Schema.
 - **Workload set** (SRS-FUNC-022): the SQT is delivered with a generic,
   representative workload set covering the workload types of the ML Space Profile
   (§5.2), as test specifications plus the data they reference, so it runs against
@@ -2534,7 +2557,7 @@ copy never prevents the artefacts in the run directory from being written (#157)
 
 ```text
 <report.output_dir>/runs/<run_id>/       run_id = UTC timestamp, e.g. 20261022T101530123Z
-    report.json                          run report, schema 3.0 (SRS-FUNC-009)
+    report.json                          run report, schema 3.1 (SRS-FUNC-009)
     report.pdf
     traceability.json, traceability.txt  always: union of the Runner baseline and
                                          project results, or project_declared
@@ -2550,6 +2573,8 @@ copy never prevents the artefacts in the run directory from being written (#157)
         outcomes/NNN-<requirement_uid>[-<workload>].json   constraint outcomes per spec
                                          (carrying `schema_version`); the workload type is
                                          named for a fanned-out spec
+        api_profile/<profile-file>.yaml  the declared API profile file copied verbatim
+                                         (SRS-FUNC-021), when one is configured
 ```
 
 Every output file is written atomically: temporary file in the same directory,
@@ -2591,7 +2616,9 @@ responses received so far and the manifest are still written.
   plus run metadata: `schema_version` (SRS-DATA-001), provenance (SQT version —
   crate version, `git describe` and commit, SRS-CDR-001; Runner
   version/target/OS/toolchain; project name/version; the
-  effective/configured/Runner-declared concurrency bound — SRS-DATA-003), the
+  effective/configured/Runner-declared concurrency bound; the declared API
+  profile's `name`, `version`, `id` and `element_count` when one is configured —
+  SRS-DATA-003, SRS-FUNC-021), the
   `interrupted` flag (SRS-OPS-008), and `summary.output_errors` when a write
   failed (#157). An `INFRA_ERROR` or `CANCELLED` specification reports one
   outcome per declared constraint (metric, operator, threshold, outcome kind,
@@ -2608,7 +2635,8 @@ responses received so far and the manifest are still written.
   changing the outcome rows of an unevaluated specification are not additive;
   the new optional fields (project identity, measurement settings, discovery
   duplicates, and `note` when no requirement baseline was available) are
-  included. The per-spec outcome evidence files carry the same
+  included. 3.1 adds the optional `provenance.api_profile` record
+  (SRS-FUNC-021). The per-spec outcome evidence files carry the same
   version
 
 #### PDF Report (ECSS-oriented summary)
@@ -2645,14 +2673,16 @@ responses received so far and the manifest are still written.
   (SRS-DATA-002, SRS-DATA-003).
 - `traceability.json` carries its own `schema_version` (3.0, #158: the new
   `unclassified` and `project_declared` status values are not additive to a
-  closed enum, so it is a major bump); the summary counts a cancelled,
+  closed enum, so it is a major bump; 3.1 adds the optional
+  `provenance.api_profile` record, SRS-FUNC-021); the summary counts a cancelled,
   not-supported, unclassified or project-declared requirement apart
 
 #### Terminal Summary
 - Printed at the end of every run: per-spec PASS / FAIL / NOT_SUPPORTED / CANCELLED / INFRA_ERROR with counts
-  and evidence location (SRS-OPS-003); failed output writes are listed below the
-  counts, and writing to a closed stdout (`EPIPE`, e.g. `| head`) is ignored so
-  the exit code stays 0/1/2 (#157)
+  and evidence location (SRS-OPS-003); the declared API profile and its id are
+  shown when one is configured (SRS-FUNC-021); failed output writes are listed
+  below the counts, and writing to a closed stdout (`EPIPE`, e.g. `| head`) is
+  ignored so the exit code stays 0/1/2 (#157)
 
 #### QDP (Quality Data Package)
 - `qdp.zip` bundling the whole run directory (report, PDF, traceability and
@@ -2664,7 +2694,8 @@ responses received so far and the manifest are still written.
 #### API-profile coverage (SQT-SW-1)
 - Per declared profile element: exercised, with the outcomes of the workloads
   exercising it, or not exercised (SRS-FUNC-023, ADD LLR-035, §4.7). Not
-  implemented yet.
+  implemented yet (the declared profile itself is recorded since #161; the
+  coverage section is the later task).
 
 > **HTML report**: not implemented. It is a possible future developer-facing
 > output; it is not an SRS requirement and no code path emits it today. Earlier
@@ -2738,7 +2769,7 @@ it (§9.1, §9.4).
 
 ```
 Validation Report - Klepsydra AI ML-L v1.0.0
-schema_version: 3.0
+schema_version: 3.1
 ═══════════════════════════════════════════════════════════════
 
 Provenance (SRS-DATA-003):
@@ -3035,8 +3066,9 @@ qsmart-sqt/                       # Cargo workspace root (ADD ids: §2.4)
 ├── sqt-reporter/                 # Client CLI (orchestration + evaluation + reporting)
 │   ├── build.rs                  # stamps the commit into the binary (SRS-CDR-001)
 │   └── src/
-│       ├── main.rs               # clap CLI: `run` / `preflight`
+│       ├── main.rs               # clap CLI: `run` / `preflight` / `schema`
 │       ├── config/               # SqtConfig schema + loader/validator
+│       ├── api_profile.rs        # declared API profile + canonical id (SRS-FUNC-021)
 │       ├── specs/                # spec model + loader.rs (explicit-file YAML spec loading)
 │       ├── constraint/           # Constraint, Op, Value, evaluator
 │       ├── orchestrator/         # session protocol → submit → poll → evaluate

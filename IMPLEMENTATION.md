@@ -49,8 +49,10 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
 
 ## sqt-reporter — Implemented
 
-- **Config** (`config/`): `SqtConfig` (`project`, `test_specs.files`, `runner`,
-  `report`); validates before any network call; resolves relative paths; rejects
+- **Config** (`config/`): `SqtConfig` (`project`, `test_specs.files`, optional
+  `api_profile`, `runner`, `report`); validates before any network call;
+  resolves relative paths (including the `api_profile` path, loaded and
+  validated at config load, SRS-FUNC-021); rejects
   empty required fields, bad URL scheme, a `runner.url` carrying a user name or
   password (credentials belong in `token_env`; SRS-OPS-005), empty spec list,
   and a set-but-empty
@@ -64,13 +66,15 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   Unknown keys are refused at every level (`deny_unknown_fields`), naming the
   key instead of silently ignoring it.
 - **Self-describing schemas** (`schema.rs`, `schemas/`): JSON Schemas (draft
-  2020-12) for `sqt-reporter.yaml` and `*.sqt.yaml`, generated with `schemars`
-  from the types the loaders deserialise; every field has a description,
-  defaults and loader bounds, units, and the allowed values of the workload,
-  mode, instrumentation, operator and metric enumerations (metrics from the
-  single `constraint::METRICS` list). `sqt schema <config|spec>` prints them,
-  committed copies under `schemas/` are checked against the generated output, and
-  every example validates against its schema (SRS-FUNC-013).
+  2020-12) for `sqt-reporter.yaml`, `*.sqt.yaml` and the declared API profile,
+  generated with `schemars` from the types the loaders deserialise; every field
+  has a description, defaults and loader bounds, units, and the allowed values
+  of the workload, mode, instrumentation, operator and metric enumerations
+  (metrics from the single `constraint::METRICS` list). `sqt schema
+  <config|spec|api-profile>` prints them, committed copies under `schemas/`
+  (`sqt-reporter`, `sqt-spec`, `sqt-api-profile`) are checked against the
+  generated output, and every example validates against its schema
+  (SRS-FUNC-013, SRS-FUNC-021).
 - **Spec loading** (`specs/loader.rs`): refuses unknown keys, so a misspelt
   `use_case` is an error rather than a fan-out; reads only the files in
   `test_specs.files` — no directory scan (SRS-MAINT-002). A file's metadata is
@@ -83,7 +87,9 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   `repetitions`/`warmup_repetitions`/`mode`/`timeout_secs` (sent with the job,
   SRS-IF-002; specs that differ in them run as separate jobs),
   `instrumentation: [...]` (one tooling job per requested instrumentation,
-  #103), `constraints`, and
+  #103), `exercises: [...]` (API-profile element ids, validated against the
+  configured `api_profile`; an unknown id or `exercises` without a profile is
+  refused with the spec file, UID and id, SRS-FUNC-021), `constraints`, and
   `precision_reference`/`precision_tolerance` + `reference_outputs`. Load-time
   validation refuses non-finite thresholds (including unit-conversion overflow),
   fractional thresholds on integer-count metrics, booleans for numeric metrics,
@@ -105,6 +111,17 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   (partial SRS-FUNC-004 — see gaps). A spec without `use_case` is expanded into
   one spec per workload type of the ML Space Profile, so one job runs per type
   (SRS-FUNC-019).
+- **Declared API profile** (`api_profile.rs`): optional `api_profile: <path>`
+  in `sqt-reporter.yaml` pointing at a version-controllable YAML file
+  `{name, version, elements: [{id, description}]}` (unknown keys refused,
+  non-empty name/version, at least one element, non-empty unique ids). Its
+  stable identifier is `sha256:<hex>` of the canonical JSON (RFC 8785) of the
+  parsed profile, unchanged by formatting or comments (SRS-FUNC-021). Every
+  run copies the profile file byte for byte into `evidence/api_profile/` with
+  its SHA-256 in the manifest, records `provenance.api_profile` (`name`,
+  `version`, `id`, `element_count`) in the report and traceability matrix and
+  prints it in the PDF and terminal summary; pre-flight prints its name,
+  version and id. The Reporter treats the elements as opaque names.
 - **Constraint evaluation** (`constraint/`): typed `Constraint`/`Op`/`Value`;
   closed metric vocabulary via `Constraint::from_name`. `eq`/`ne` compare with a
   relative tolerance of 1e-9 and an absolute floor of 1e-12 near zero; the other
@@ -272,12 +289,13 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   sanitised evidence names get a numeric suffix so the manifest has no
   duplicate ids, and a run directory ends with a `COMPLETE` marker (run id +
   manifest SHA-256) written last and only when every output was written;
-  `Report` (schema 3.0, #158) with run id, manifest, per-spec evidence ids and
+  `Report` (schema 3.1, #158/#161) with run id, manifest, per-spec evidence ids and
   workload type, specification and requirement counts (cancelled and
   not-supported counted apart), and
   provenance (SRS-DATA-001/003) carrying the SQT build stamp (`sqt_version`:
-  crate version, `git describe` and commit, #166), project name/version and the
-  sanitised config summary; each spec entry carries its measurement settings
+  crate version, `git describe` and commit, #166), project name/version, the
+  sanitised config summary and the declared API profile record when configured
+  (`name`, `version`, `id`, `element_count`, SRS-FUNC-021); each spec entry carries its measurement settings
   (`repetitions`, `warmup_repetitions`, `mode`) and the always-empty
   `target.binary` is gone (#158); when the Runner declared no requirement
   baseline the report carries a `note` and the PDF and terminal summary print
@@ -291,7 +309,7 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   `summary.output_errors`, which fails the gate (exit 1, or 2 if interrupted)
   while the remaining outputs are still written (#157); JSON + PDF (`printpdf`,
   long lines word-wrapped) + terminal outputs; dual-audience traceability
-  matrix (schema 3.0) built from the report and the requirement set as the
+  matrix (schema 3.1) built from the report and the requirement set as the
   union of declared requirements and result UIDs — `unclassified` and
   `project_declared` rows included, a compliant-by-declaration requirement's
   spec results shown and a `FAIL` counted, per-requirement constraint values
@@ -552,9 +570,12 @@ and the Runner-declared concurrency bound, SRS-FUNC-014/015 and the closed
 instrumentation set, LLR-DER-004 and instrumentation refusal).
 
 **SQT-SW-1 requirements without a test yet** (the fulfilment matrix lists them on
-in every CI run): FUNC-014, FUNC-021, FUNC-022, FUNC-023. Among them:
-- API-profile qualification (SRS-FUNC-021 to SRS-FUNC-023): declared API profile,
-  generic workload set, coverage report; target design in `ARCHITECTURE.md` §4.7.
+in every CI run): FUNC-014, FUNC-022, FUNC-023. Among them:
+- API-profile qualification: SRS-FUNC-021 (declared API profile, its stable
+  identifier, spec `exercises` validation, evidence/profile copy, report
+  provenance and QDP) is implemented and tested (#161); the generic workload set
+  (SRS-FUNC-022) and the coverage report section (SRS-FUNC-023) are still open
+  (target design in `ARCHITECTURE.md` §4.7).
 - Triggering verification activities through the Runner API (SRS-FUNC-014/015):
   needs a contract change.
 - Closed metric/constraint vocabulary versus SRS-FUNC-006(a): decided to open the

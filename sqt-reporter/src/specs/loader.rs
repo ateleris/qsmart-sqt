@@ -22,6 +22,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use sqt_types::{InputEncoding, JobInput, MeasurementMode, WorkloadType};
 
+use crate::api_profile::{ApiProfile, profile_id};
 use crate::constraint::{Constraint, MetricKind, Op, metric_kind};
 use crate::metrics::{SpecInput, Target};
 use crate::specs::{Measurement, TestSpec, UnreconcilableConstraint};
@@ -241,6 +242,12 @@ pub(crate) struct RawTestSpec {
     #[serde(default)]
     #[schemars(with = "Vec<String>")]
     instrumentation: Vec<sqt_types::Instrumentation>,
+    /// API-profile element ids this workload exercises (SRS-FUNC-021), each
+    /// naming an element of the configured `api_profile`. Opaque names: the
+    /// Reporter neither selects nor interprets them. Refused when no profile
+    /// is configured or an id is not in the profile.
+    #[serde(default)]
+    exercises: Vec<String>,
 }
 
 /// The `instrumentation` list of a specification, without duplicates. `none`
@@ -551,6 +558,7 @@ fn convert_spec(
     spec_dir: &Path,
     default_timeout_secs: u64,
     job_safety_timeout_secs: u64,
+    api_profile: Option<&ApiProfile>,
 ) -> anyhow::Result<Vec<TestSpec>> {
     let mut errors: Vec<String> = Vec::new();
 
@@ -808,6 +816,33 @@ fn convert_spec(
         None => None,
     };
 
+    // SRS-FUNC-021: a specification may only exercise elements of the
+    // declared API profile, and only when one is configured.
+    if !raw.exercises.is_empty() && api_profile.is_none() {
+        errors.push(format!(
+            "spec '{uid}' declares exercises {:?} but no api_profile is configured in \
+             sqt-reporter.yaml; set api_profile to the declared profile or remove exercises",
+            raw.exercises
+        ));
+    }
+    for (i, element) in raw.exercises.iter().enumerate() {
+        if element.trim().is_empty() {
+            errors.push(format!("exercises[{i}] in spec '{uid}' must not be empty"));
+            continue;
+        }
+        if let Some(profile) = api_profile
+            && !profile.elements.iter().any(|declared| declared.id == *element)
+        {
+            errors.push(format!(
+                "spec '{uid}' exercises unknown API profile element '{element}'; the configured \
+                 profile '{}' {} ({}) declares no such element",
+                profile.name,
+                profile.version,
+                profile_id(profile)
+            ));
+        }
+    }
+
     if !errors.is_empty() {
         bail!("invalid specification:\n{}", errors.join("\n"));
     }
@@ -826,6 +861,7 @@ fn convert_spec(
         precision_reference: raw.precision_reference.map(Arc::new),
         precision_tolerance: raw.precision_tolerance,
         instrumentation,
+        exercises: raw.exercises,
     };
     if declared.is_some() {
         return Ok(vec![spec]);
@@ -905,10 +941,27 @@ pub fn load_specs(
     default_timeout_secs: u64,
     job_safety_timeout_secs: u64,
 ) -> anyhow::Result<Vec<TestSpec>> {
+    load_specs_with_profile(files, default_timeout_secs, job_safety_timeout_secs, None)
+}
+
+/// Load test specs with the declared API profile `api_profile` (SRS-FUNC-021):
+/// every `exercises` element id of a specification must name an element of the
+/// profile, and `exercises` is refused when no profile is configured.
+///
+/// # Errors
+///
+/// As [`load_specs`], plus an `exercises` list that names an element the
+/// profile does not declare, or that is given without a profile.
+pub fn load_specs_with_profile(
+    files: &[PathBuf],
+    default_timeout_secs: u64,
+    job_safety_timeout_secs: u64,
+    api_profile: Option<&ApiProfile>,
+) -> anyhow::Result<Vec<TestSpec>> {
     let mut specs = Vec::with_capacity(files.len());
     let mut errors = Vec::new();
     for path in files {
-        match load_one_spec(path, default_timeout_secs, job_safety_timeout_secs) {
+        match load_one_spec(path, default_timeout_secs, job_safety_timeout_secs, api_profile) {
             Ok(loaded) => specs.extend(loaded),
             Err(e) => {
                 errors.push(format!("failed to load spec file '{}': {e:#}", path.display()));
@@ -925,6 +978,7 @@ fn load_one_spec(
     path: &Path,
     default_timeout_secs: u64,
     job_safety_timeout_secs: u64,
+    api_profile: Option<&ApiProfile>,
 ) -> anyhow::Result<Vec<TestSpec>> {
     let metadata = std::fs::metadata(path)
         .with_context(|| format!("reading metadata of '{}'", path.display()))?;
@@ -944,6 +998,7 @@ fn load_one_spec(
         path.parent().unwrap_or_else(|| Path::new(".")),
         default_timeout_secs,
         job_safety_timeout_secs,
+        api_profile,
     )
 }
 
@@ -968,7 +1023,12 @@ mod tests {
         job_safety_timeout_secs: u64,
     ) -> anyhow::Result<Vec<TestSpec>> {
         let raw: RawTestSpec = serde_saphyr::from_str(yaml).with_context(|| "parsing test YAML")?;
-        convert_spec(raw, Path::new("."), default_timeout_secs, job_safety_timeout_secs)
+        convert_spec(raw, Path::new("."), default_timeout_secs, job_safety_timeout_secs, None)
+    }
+
+    fn parse_yaml_with_profile(yaml: &str, profile: &ApiProfile) -> anyhow::Result<Vec<TestSpec>> {
+        let raw: RawTestSpec = serde_saphyr::from_str(yaml).with_context(|| "parsing test YAML")?;
+        convert_spec(raw, Path::new("."), 300, 14_400, Some(profile))
     }
 
     /// The first specification of a YAML string; for files that declare a `use_case`.
@@ -1488,7 +1548,7 @@ constraints:
     value: 0
 ";
         let raw: RawTestSpec = serde_saphyr::from_str(yaml).unwrap();
-        let spec = convert_spec(raw, Path::new("."), 600, 14_400).unwrap().remove(0);
+        let spec = convert_spec(raw, Path::new("."), 600, 14_400, None).unwrap().remove(0);
         assert_eq!(spec.target.timeout, Duration::from_mins(10));
     }
 
@@ -1701,7 +1761,10 @@ constraints:
         .iter()
         .map(|f| dir.join(f))
         .collect();
-        let specs = load_specs(&files, 300, 14_400).unwrap();
+        let profile_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/api-profile.yaml");
+        let profile = crate::api_profile::load_api_profile(&profile_path).unwrap();
+        let specs = load_specs_with_profile(&files, 300, 14_400, Some(&profile.profile)).unwrap();
         assert_eq!(specs.len(), 4);
         for spec in &specs {
             assert!(
@@ -2044,6 +2107,64 @@ constraints:
         let msg = format!("{err:#}");
         assert!(msg.contains("size budget"), "{msg}");
         assert!(msg.contains("huge.sqt.yaml"), "{msg}");
+    }
+
+    fn test_profile() -> ApiProfile {
+        crate::api_profile::parse_api_profile(
+            "name: Test API\nversion: '1'\nelements:\n  - id: load_model\n  - id: run_inference\n",
+        )
+        .unwrap()
+    }
+
+    /// Verifies: SRS-FUNC-021
+    #[test]
+    fn exercises_of_declared_elements_are_kept() {
+        let profile = test_profile();
+        let yaml = "requirement_uid: REQ-EX\nuse_case: regression\nexercises: [load_model, \
+                    run_inference]\nconstraints:\n  - metric: return_code\n    operator: eq\n    \
+                    value: 0\n";
+        let spec = parse_yaml_with_profile(yaml, &profile).unwrap().remove(0);
+        assert_eq!(spec.exercises, ["load_model", "run_inference"]);
+        // A spec without exercises is still valid with a profile configured.
+        let plain = parse_yaml_with_profile(
+            &yaml.replace("exercises: [load_model, run_inference]\n", ""),
+            &profile,
+        )
+        .unwrap()
+        .remove(0);
+        assert!(plain.exercises.is_empty());
+    }
+
+    /// Verifies: SRS-FUNC-021
+    #[test]
+    fn exercises_without_a_profile_are_refused() {
+        let yaml = "requirement_uid: REQ-EX\nuse_case: regression\nexercises: [load_model]\n\
+                    constraints:\n  - metric: return_code\n    operator: eq\n    value: 0\n";
+        let err = parse_yaml_all(yaml).expect_err("exercises need a configured profile");
+        let message = format!("{err:#}");
+        assert!(message.contains("REQ-EX"), "{message}");
+        assert!(message.contains("api_profile"), "{message}");
+        assert!(message.contains("load_model"), "{message}");
+    }
+
+    /// Verifies: SRS-FUNC-021
+    #[test]
+    fn unknown_exercised_element_is_refused_naming_file_and_uid_and_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad-exercises.sqt.yaml");
+        std::fs::write(
+            &path,
+            "requirement_uid: REQ-EX-BAD\nuse_case: regression\nexercises: [not_an_element]\n\
+             constraints:\n  - metric: return_code\n    operator: eq\n    value: 0\n",
+        )
+        .unwrap();
+        let profile = test_profile();
+        let err = load_specs_with_profile(std::slice::from_ref(&path), 300, 14_400, Some(&profile))
+            .expect_err("an unknown exercised element must be refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("bad-exercises.sqt.yaml"), "{message}");
+        assert!(message.contains("REQ-EX-BAD"), "{message}");
+        assert!(message.contains("not_an_element"), "{message}");
     }
 
     /// Verifies: SRS-FUNC-013

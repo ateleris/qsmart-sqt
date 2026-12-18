@@ -28,7 +28,9 @@ use crate::report::{OutcomeKind, Report, RunProvenance, SpecReport};
 /// matrix carries the run provenance (SRS-DATA-003), per-requirement
 /// constraint values (SRS-FUNC-010) and the per-specification measurement
 /// settings. The two representations are rendered from the same facts.
-pub const SCHEMA_VERSION: &str = "3.0";
+/// 3.1 adds the optional `provenance.api_profile` record (SRS-FUNC-021) in
+/// step with the report schema.
+pub const SCHEMA_VERSION: &str = "3.1";
 
 /// Note carried by a matrix built without a Runner-declared requirement
 /// baseline (#158): the project's specifications are listed as
@@ -460,6 +462,16 @@ impl TraceabilityMatrix {
                 bound.to_string(),
             );
         }
+        if let Some(profile) = &p.api_profile {
+            push("provenance.api_profile.name", "API profile", profile.name.clone());
+            push("provenance.api_profile.version", "API profile version", profile.version.clone());
+            push("provenance.api_profile.id", "API profile id", profile.id.clone());
+            push(
+                "provenance.api_profile.element_count",
+                "API profile elements",
+                profile.element_count.to_string(),
+            );
+        }
 
         let s = &self.summary;
         for (path, label, value) in [
@@ -691,6 +703,7 @@ mod tests {
                 max_concurrent_jobs_configured: 8,
                 runner_max_concurrent_jobs: Some(4),
             },
+            api_profile: None,
         }
     }
 
