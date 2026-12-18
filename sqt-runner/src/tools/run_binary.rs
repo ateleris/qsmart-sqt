@@ -630,4 +630,28 @@ mod tests {
         assert_eq!(summary.chars().count(), 401, "400 characters and the ellipsis");
         assert!(summary.ends_with('…'));
     }
+
+    /// GNU time's report is at the end of stderr; truncating a verbose
+    /// binary's stderr to its head and tail keeps that report parseable
+    /// (#146).
+    /// Verifies: SRS-RES-003, SRS-FUNC-005
+    #[test]
+    fn truncated_stderr_still_yields_the_gnu_time_report() {
+        let mut stderr = Vec::new();
+        stderr.extend_from_slice(b"warning: noisy binary\n");
+        stderr.extend(std::iter::repeat_n(b'x', 100_000));
+        stderr.extend_from_slice(b"\n");
+        stderr.extend_from_slice(
+            b"\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:01.50\n\
+              \tMaximum resident set size (kbytes): 4242\n\
+              \tPercent of CPU this job got: 250%\n",
+        );
+        let captured = crate::docker::capture(std::io::Cursor::new(stderr), 512, true);
+        assert!(captured.truncated_bytes > 0);
+        let report = String::from_utf8_lossy(&captured.bytes);
+        assert!(report.contains("[truncated"), "{report}");
+        assert_eq!(parse_time_field(&report, "Maximum resident set size (kbytes):"), Some(4242.0));
+        assert_eq!(parse_time_field(&report, "Percent of CPU this job got:"), Some(250.0));
+        assert_eq!(parse_elapsed_ms(&report), Some(1500.0));
+    }
 }

@@ -14,8 +14,9 @@ use std::{
 use anyhow::Context as _;
 use axum::{
     Json,
+    body::Bytes,
     extract::{Path, State, rejection::JsonRejection},
-    http::StatusCode,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use sqt_types::{
@@ -43,6 +44,11 @@ pub struct AppState {
     pub keep_job_workspaces: bool,
     /// Finished jobs kept in the store; older ones are evicted (F-M5).
     pub max_finished_jobs: usize,
+    /// Accepted jobs that may wait in the queue; further submissions are
+    /// refused (#146).
+    pub max_queued_jobs: usize,
+    /// Largest `timeout_secs` a job may ask for (#146).
+    pub max_timeout_secs: u64,
     /// The backend that executes jobs and describes the target.
     pub executor: Arc<dyn ExecutionBackend>,
     /// Limits concurrent job execution to `max_concurrent_jobs` (a
@@ -56,6 +62,9 @@ pub struct AppState {
     pub job_queue: Arc<JobQueue>,
     /// Directory scanned by GET /api/v1/docs (`.sdoc` → documents, rest → attachments).
     pub docs_dir: Option<PathBuf>,
+    /// Cached encoded response of GET /api/v1/docs, rebuilt when a file's
+    /// mtime/size or the directory listing changes (#146).
+    pub docs_cache: Arc<Mutex<DocsCache>>,
     /// Runner crate version, populated from `env!("CARGO_PKG_VERSION")` at startup.
     pub runner_version: String,
     /// Operating system name, e.g. `"linux"`.
@@ -83,26 +92,28 @@ struct QueuedJob {
 /// at construction, so every `AppState` — the server's and the tests' — runs
 /// its jobs without extra wiring.
 pub struct JobQueue {
-    /// Sends an accepted job to the dispatcher.
-    sender: mpsc::UnboundedSender<QueuedJob>,
+    /// Sends an accepted job to the dispatcher; bounded by `max_queued_jobs`
+    /// so the queue itself can never grow without bound (#146).
+    sender: mpsc::Sender<QueuedJob>,
     /// The dispatcher's end of the queue; taken when it starts.
-    receiver: Mutex<Option<mpsc::UnboundedReceiver<QueuedJob>>>,
+    receiver: Mutex<Option<mpsc::Receiver<QueuedJob>>>,
 }
 
 impl JobQueue {
-    /// An empty queue. The dispatcher starts with the first job submitted.
-    pub fn new() -> Self {
-        let (sender, receiver) = mpsc::unbounded_channel();
+    /// An empty queue that holds at most `max_queued_jobs` jobs. The
+    /// dispatcher starts with the first job submitted.
+    pub fn new(max_queued_jobs: usize) -> Self {
+        let (sender, receiver) = mpsc::channel(max_queued_jobs.max(1));
         Self { sender, receiver: Mutex::new(Some(receiver)) }
     }
 
     /// Queue `job` and make sure the dispatcher is running. `create_job` calls
     /// this with the store's write lock held, so the queue order is the
-    /// submission order.
-    fn submit(&self, state: &AppState, job: QueuedJob) {
+    /// submission order. Returns `false` when the queue is full, in which case
+    /// the job was not queued.
+    fn submit(&self, state: &AppState, job: QueuedJob) -> bool {
         self.start_dispatcher(state);
-        // The receiver lives as long as the Runner, so the send cannot fail.
-        let _ = self.sender.send(job);
+        self.sender.try_send(job).is_ok()
     }
 
     /// Start the only dispatcher, once: it takes one submission after another
@@ -147,7 +158,7 @@ impl JobQueue {
 
 impl Default for JobQueue {
     fn default() -> Self {
-        Self::new()
+        Self::new(64)
     }
 }
 
@@ -162,15 +173,18 @@ impl Default for JobQueue {
 /// the size limit is refused with 413 `PAYLOAD_TOO_LARGE`; malformed JSON, a
 /// wrong content type, a missing or unknown field value, a `repetitions`
 /// outside 1..=[`MAX_REPETITIONS`], a `warmup_repetitions` above it, a
-/// `timeout_secs` of 0 and a request the backend cannot run as asked (e.g. an
-/// `instrumentation` it has no tool for) are refused with 400
-/// `VALIDATION_ERROR`.
+/// `timeout_secs` of 0 or above the Runner's `max_timeout_secs` (#146) and a
+/// request the backend cannot run as asked (e.g. an `instrumentation` it has
+/// no tool for) are refused with 400 `VALIDATION_ERROR`. A submission while
+/// `max_queued_jobs` jobs are already waiting is refused with the closest
+/// response the contract defines for this operation, 500 `INTERNAL_ERROR`
+/// (neither 429 nor 503 is defined here).
 pub async fn create_job(
     State(state): State<AppState>,
     body: Result<Json<JobRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<JobAccepted>), (StatusCode, Json<ErrorResponse>)> {
     let Json(req) = body.map_err(|r| reject_body(&r))?;
-    validate_request(&req, state.executor.as_ref())?;
+    validate_request(&req, state.executor.as_ref(), state.max_timeout_secs)?;
     let job_id = Uuid::new_v4().to_string();
 
     tracing::info!(
@@ -184,14 +198,22 @@ pub async fn create_job(
     // The job's place in the store and its place in the dispatcher's queue are
     // taken under one write lock, so the submission order, the reported queue
     // positions and the order the jobs start all agree, even for simultaneous
-    // submissions (SRS-PERF-005).
+    // submissions (SRS-PERF-005). Counting the waiting jobs under the same
+    // lock bounds both the queue and the store (#146).
     let (created_at, queue_position) = {
         let mut store = state.store.write().await;
+        let waiting = store.values().filter(|j| j.status == JobStatus::Accepted).count();
+        if waiting >= state.max_queued_jobs {
+            return Err(queue_full(state.max_queued_jobs));
+        }
         let job = store::JobState::new(job_id.clone(), &req);
         let created_at = job.created_at.clone();
         store.insert(job_id.clone(), job);
         let queue_position = store::queue_position(&store, &job_id).unwrap_or(1);
-        state.job_queue.submit(&state, QueuedJob { id: job_id.clone(), request: req });
+        if !state.job_queue.submit(&state, QueuedJob { id: job_id.clone(), request: req }) {
+            store.remove(&job_id);
+            return Err(queue_full(state.max_queued_jobs));
+        }
         (created_at, queue_position)
     };
 
@@ -199,6 +221,18 @@ pub async fn create_job(
         StatusCode::ACCEPTED,
         Json(JobAccepted { job_id, status: AcceptedStatus::Accepted, queue_position, created_at }),
     ))
+}
+
+/// A submission while the queue is full: refused with the closest response the
+/// contract defines for `POST /api/v1/jobs`, 500 `INTERNAL_ERROR` (#146).
+fn queue_full(max_queued_jobs: usize) -> (StatusCode, Json<ErrorResponse>) {
+    refuse(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        ErrorCode::InternalError,
+        format!(
+            "the job queue is full: {max_queued_jobs} jobs are already waiting; try again later"
+        ),
+    )
 }
 
 /// Run one job the dispatcher started: create its workspace, execute the
@@ -415,6 +449,7 @@ fn reject_body(rejection: &JsonRejection) -> (StatusCode, Json<ErrorResponse>) {
 fn validate_request(
     req: &JobRequest,
     executor: &dyn ExecutionBackend,
+    max_timeout_secs: u64,
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
     let problem = if !(1..=MAX_REPETITIONS).contains(&req.repetitions) {
         Some(format!(
@@ -425,6 +460,8 @@ fn validate_request(
         Some(format!("warmup_repetitions must be at most {MAX_REPETITIONS}, got {w}"))
     } else if req.timeout_secs == Some(0) {
         Some("timeout_secs must be at least 1, got 0".to_string())
+    } else if let Some(t) = req.timeout_secs.filter(|&t| t > max_timeout_secs) {
+        Some(format!("timeout_secs must be at most {max_timeout_secs}, got {t}"))
     } else {
         executor.check_request(req).err().map(|e| format!("{e:#}"))
     };
@@ -541,9 +578,11 @@ pub async fn cancel_job(
     let (code, response) = {
         let mut store = state.store.write().await;
         let job = store.get_mut(&job_id).ok_or_else(|| not_found(&job_id))?;
+        let mut left_the_queue = false;
         let code = match job.status {
             JobStatus::Accepted => {
                 mark_cancelled(job, "cancelled while queued");
+                left_the_queue = true;
                 StatusCode::OK
             }
             JobStatus::Running => {
@@ -552,6 +591,16 @@ pub async fn cancel_job(
             }
             _ => StatusCode::OK,
         };
+        // A job cancelled while queued becomes terminal without ever running,
+        // so it would otherwise never go through `run_job`'s eviction: evict
+        // here too, or cancelled jobs could grow the store without bound
+        // (#146).
+        if left_the_queue {
+            let evicted = store::evict_finished(&mut store, state.max_finished_jobs);
+            if evicted > 0 {
+                tracing::debug!(evicted, "dropped the oldest finished jobs from the store");
+            }
+        }
         (code, status_response(&store, &job_id).ok_or_else(|| not_found(&job_id))?)
     };
     tracing::info!(job_id = %job_id, status = ?response.status, "POST /api/v1/jobs/{job_id}/cancel");
@@ -648,6 +697,9 @@ pub async fn get_health(State(state): State<AppState>) -> (StatusCode, Json<Heal
 /// `GET /api/v1/docs`: the `.sdoc` files of the docs directory as documents
 /// and every other file as a base64 attachment; an empty set when no
 /// directory is configured (SRS-FUNC-018).
+///
+/// The scanned and encoded response is cached and rebuilt only when a file's
+/// size or mtime or the directory listing changes (#146).
 pub async fn get_docs(State(state): State<AppState>) -> Response {
     // A Runner without documents declares no requirements: an empty set, not
     // an error (the contract defines only 200, 401 and 500 here).
@@ -657,17 +709,15 @@ pub async fn get_docs(State(state): State<AppState>) -> Response {
     };
 
     let dir = docs_dir.clone();
-    let scan_result = tokio::task::spawn_blocking(move || scan_docs_dir(&dir)).await;
+    let cache = state.docs_cache.clone();
+    let scan_result = tokio::task::spawn_blocking(move || cached_docs(&dir, &cache)).await;
 
     match scan_result {
-        Ok(Ok(response)) => {
-            tracing::info!(
-                documents = response.documents.len(),
-                attachments = response.attachments.len(),
-                "GET /api/v1/docs - serving docs"
-            );
-            Json(response).into_response()
-        }
+        Ok(Ok(body)) => (
+            [(header::CONTENT_TYPE, "application/json")],
+            axum::body::Body::from(body.as_ref().clone()),
+        )
+            .into_response(),
         Ok(Err(e)) => {
             tracing::error!(error = %e, "GET /api/v1/docs - failed to scan docs directory");
             (
@@ -701,6 +751,71 @@ pub async fn get_docs(State(state): State<AppState>) -> Response {
                 .into_response()
         }
     }
+}
+
+/// The cached response of `GET /api/v1/docs` (#146): the encoded JSON body
+/// and the fingerprint of the directory it was built from.
+#[derive(Default)]
+pub struct DocsCache {
+    /// Name, size and mtime of every docs file when the body was built.
+    fingerprint: Vec<DocFile>,
+    /// The encoded response body, shared with every request served from the
+    /// cache.
+    body: Option<Arc<Bytes>>,
+}
+
+/// One file of the docs directory, as the cache fingerprint sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DocFile {
+    /// File name.
+    name: std::ffi::OsString,
+    /// Size in bytes.
+    len: u64,
+    /// Modification time, when the file system reports one.
+    modified: Option<std::time::SystemTime>,
+}
+
+/// The fingerprint of `dir`: the sorted docs files with their size and mtime.
+/// Any added, removed, renamed, resized or modified file changes it.
+fn docs_fingerprint(dir: &std::path::Path) -> anyhow::Result<Vec<DocFile>> {
+    let mut files: Vec<DocFile> = std::fs::read_dir(dir)
+        .with_context(|| format!("cannot read docs directory: {}", dir.display()))?
+        .filter_map(std::result::Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            Some(DocFile { name: e.file_name(), len: meta.len(), modified: meta.modified().ok() })
+        })
+        .collect();
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(files)
+}
+
+/// The encoded response of `GET /api/v1/docs`, from `cache` when the directory
+/// fingerprint is unchanged and freshly scanned and encoded otherwise (#146).
+fn cached_docs(dir: &std::path::Path, cache: &Mutex<DocsCache>) -> anyhow::Result<Arc<Bytes>> {
+    let fingerprint = docs_fingerprint(dir)?;
+    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(body) = &cache.body
+        && cache.fingerprint == fingerprint
+    {
+        tracing::debug!("GET /api/v1/docs - serving cached docs");
+        return Ok(body.clone());
+    }
+    let response = scan_docs_dir(dir)?;
+    let documents = response.documents.len();
+    let attachments = response.attachments.len();
+    let encoded = serde_json::to_vec(&response).context("encoding the docs response")?;
+    let body = Arc::new(Bytes::from(encoded));
+    tracing::info!(
+        documents,
+        attachments,
+        bytes = body.len(),
+        "GET /api/v1/docs - docs scanned and cached"
+    );
+    cache.fingerprint = fingerprint;
+    cache.body = Some(body.clone());
+    Ok(body)
 }
 
 /// Scan `dir` for docs files (non-recursive).
@@ -975,6 +1090,8 @@ mod tests {
         Tool,
         /// The Runner's own set-up is broken.
         Infrastructure,
+        /// The container wrote more stdout than the capture limit (#146).
+        OutputLimit,
     }
 
     /// A backend whose job ends without completing, as [`Ending`] says: a
@@ -1011,6 +1128,10 @@ mod tests {
                     message: "no leak summary".into(),
                 }),
                 Ending::Infrastructure => anyhow::anyhow!("no run image configured"),
+                Ending::OutputLimit => anyhow::Error::new(crate::docker::OutputLimitExceeded {
+                    container: "sqt-1".into(),
+                    limit: 4096,
+                }),
             };
             Err(error.context("running the binary"))
         }
@@ -1032,11 +1153,14 @@ mod tests {
             workspace: std::path::PathBuf::from("/tmp"),
             keep_job_workspaces: true,
             max_finished_jobs: 1000,
+            max_queued_jobs: 64,
+            max_timeout_secs: 86_400,
             executor,
             job_semaphore: Arc::new(Semaphore::new(1)),
             max_concurrent_jobs: 1,
-            job_queue: Arc::new(JobQueue::new()),
+            job_queue: Arc::new(JobQueue::new(64)),
             docs_dir,
+            docs_cache: Arc::new(Mutex::new(DocsCache::default())),
             runner_version: "0.0.0-test".to_string(),
             os: "linux".to_string(),
         };
@@ -1272,11 +1396,14 @@ mod tests {
             workspace: std::path::PathBuf::from("/tmp"),
             keep_job_workspaces: true,
             max_finished_jobs: 1000,
+            max_queued_jobs: 64,
+            max_timeout_secs: 86_400,
             executor: Arc::new(StubExecutor),
             job_semaphore: Arc::new(Semaphore::new(1)),
             max_concurrent_jobs: 1,
-            job_queue: Arc::new(JobQueue::new()),
+            job_queue: Arc::new(JobQueue::new(64)),
             docs_dir: None,
+            docs_cache: Arc::new(Mutex::new(DocsCache::default())),
             runner_version: "0.0.0-test".to_string(),
             os: "linux".to_string(),
         };
@@ -1321,11 +1448,14 @@ mod tests {
             workspace: std::path::PathBuf::from("/tmp"),
             keep_job_workspaces: true,
             max_finished_jobs: 1000,
+            max_queued_jobs: 64,
+            max_timeout_secs: 86_400,
             executor: Arc::new(StubExecutor),
             job_semaphore: Arc::new(Semaphore::new(1)),
             max_concurrent_jobs: 1,
-            job_queue: Arc::new(JobQueue::new()),
+            job_queue: Arc::new(JobQueue::new(64)),
             docs_dir: None,
+            docs_cache: Arc::new(Mutex::new(DocsCache::default())),
             runner_version: "0.0.0-test".to_string(),
             os: "linux".to_string(),
         };
@@ -1618,11 +1748,14 @@ mod tests {
             workspace: std::path::PathBuf::from("/nonexistent/workspace/zzz"),
             keep_job_workspaces: true,
             max_finished_jobs: 1000,
+            max_queued_jobs: 64,
+            max_timeout_secs: 86_400,
             executor: Arc::new(StubExecutor),
             job_semaphore: Arc::new(Semaphore::new(1)),
             max_concurrent_jobs: 1,
-            job_queue: Arc::new(JobQueue::new()),
+            job_queue: Arc::new(JobQueue::new(64)),
             docs_dir: None,
+            docs_cache: Arc::new(Mutex::new(DocsCache::default())),
             runner_version: "0.0.0-test".to_string(),
             os: "linux".to_string(),
         };
@@ -1649,11 +1782,14 @@ mod tests {
             workspace,
             keep_job_workspaces: keep,
             max_finished_jobs: max_finished,
+            max_queued_jobs: 64,
+            max_timeout_secs: 86_400,
             executor: Arc::new(StubExecutor),
             job_semaphore: Arc::new(Semaphore::new(permits)),
             max_concurrent_jobs: u32::try_from(permits).unwrap(),
-            job_queue: Arc::new(JobQueue::new()),
+            job_queue: Arc::new(JobQueue::new(64)),
             docs_dir: None,
+            docs_cache: Arc::new(Mutex::new(DocsCache::default())),
             runner_version: "0.0.0-test".to_string(),
             os: "linux".to_string(),
         }
@@ -1731,6 +1867,7 @@ mod tests {
             (Ending::NeverRan, "failed", "EXECUTION_ERROR", "never ran"),
             (Ending::Tool, "failed", "TOOL_ERROR", "valgrind failed: no leak summary"),
             (Ending::Infrastructure, "failed", "INFRASTRUCTURE_ERROR", "no run image configured"),
+            (Ending::OutputLimit, "failed", "EXECUTION_ERROR", "4096"),
         ] {
             let mut state = queue_state(std::path::PathBuf::from("/tmp"), true, 1000, 1);
             state.executor = Arc::new(EndingExecutor { ending });
@@ -1981,6 +2118,118 @@ mod tests {
         // `/` is never a host path to hide: every path in a message starts with it.
         assert_eq!(redact("no such file: /etc/passwd"), "no such file: /etc/passwd");
         assert_eq!(redact("timeout of 1s exceeded"), "timeout of 1s exceeded");
+    }
+
+    // --- Resource bounds (#146) ---------------------------------------------
+
+    /// A `timeout_secs` above the Runner's configured maximum is refused with
+    /// 400 `VALIDATION_ERROR`; `u64::MAX` is refused, not a panic (#146).
+    /// Verifies: SRS-RES-003, SRS-IF-002
+    #[tokio::test]
+    async fn post_job_with_a_timeout_above_the_maximum_returns_400() {
+        for timeout in [86_401_u64, u64::MAX] {
+            let body = serde_json::json!({ "use_case": "regression", "timeout_secs": timeout });
+            let resp = post_jobs(test_app(None), "application/json", body.to_string()).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{timeout}");
+            let json = body_json(resp.into_body()).await;
+            assert_eq!(json["error"]["code"], "VALIDATION_ERROR", "{json}");
+            let message = json["error"]["message"].as_str().unwrap();
+            assert!(message.contains("timeout_secs") && message.contains("86400"), "{message}");
+        }
+
+        // The configured maximum is what counts.
+        let mut state = queue_state(std::path::PathBuf::from("/tmp"), true, 1000, 1);
+        state.max_timeout_secs = 60;
+        let body = serde_json::json!({ "use_case": "regression", "timeout_secs": 61 });
+        let resp = post_jobs(jobs_app(state), "application/json", body.to_string()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// A submission while `max_queued_jobs` jobs already wait is refused and
+    /// the store does not grow with queued jobs (#146).
+    /// Verifies: SRS-RES-003, SRS-REL-003
+    #[tokio::test]
+    async fn a_submission_when_the_queue_is_full_is_refused() {
+        let mut state = queue_state(std::path::PathBuf::from("/tmp"), true, 1000, 0);
+        state.max_queued_jobs = 2;
+        state.job_queue = Arc::new(JobQueue::new(2));
+        let app = jobs_app(state.clone());
+        assert_eq!(submit(&app).await["queue_position"], 1);
+        assert_eq!(submit(&app).await["queue_position"], 2);
+
+        let resp =
+            post_jobs(app.clone(), "application/json", r#"{"use_case":"regression"}"#.to_string())
+                .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let json = body_json(resp.into_body()).await;
+        assert_eq!(json["error"]["code"], "INTERNAL_ERROR", "{json}");
+        assert!(json["error"]["message"].as_str().unwrap().contains("queue is full"), "{json}");
+        assert_eq!(state.store.read().await.len(), 2, "the refused job is not stored");
+    }
+
+    /// Cancelling queued jobs does not grow the store past `max_finished_jobs`:
+    /// they become terminal without ever running, so eviction happens then
+    /// too (#146).
+    /// Verifies: SRS-RES-003, SRS-OPS-008
+    #[tokio::test]
+    async fn cancelled_queued_jobs_are_evicted_like_finished_ones() {
+        let state = queue_state(std::path::PathBuf::from("/tmp"), true, 2, 0);
+        let app = jobs_app(state.clone());
+        let mut ids = Vec::new();
+        for _ in 0..5 {
+            let id = submit(&app).await["job_id"].as_str().unwrap().to_string();
+            let (code, json) = cancel(&app, &id).await;
+            assert_eq!(code, StatusCode::OK, "{json}");
+            assert_eq!(json["status"], "cancelled");
+            ids.push(id);
+        }
+        assert_eq!(state.store.read().await.len(), 2, "only the newest finished jobs stay");
+        assert_eq!(status_of(&app, &ids[0]).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(status_of(&app, &ids[4]).await.0, StatusCode::OK);
+    }
+
+    /// Unchanged docs are served from the cache; a changed file size or mtime
+    /// and an added or removed file each rebuild it (#146).
+    /// Verifies: SRS-RES-003, SRS-INST-001
+    #[tokio::test]
+    async fn docs_cache_is_reused_and_invalidated_by_file_or_listing_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("reqs.sdoc");
+        std::fs::write(&docs, "[DOCUMENT]\nTITLE: One\n").unwrap();
+        let cache = Mutex::new(DocsCache::default());
+        let first = cached_docs(dir.path(), &cache).unwrap();
+        let second = cached_docs(dir.path(), &cache).unwrap();
+        assert!(Arc::ptr_eq(&first, &second), "unchanged docs are served from the cache");
+
+        // A new mtime with the same size rebuilds the cache.
+        let mtime =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options().write(true).open(&docs).unwrap().set_modified(mtime).unwrap();
+        let third = cached_docs(dir.path(), &cache).unwrap();
+        assert!(!Arc::ptr_eq(&first, &third), "a changed mtime rebuilds the cache");
+        let body: serde_json::Value = serde_json::from_slice(&third).unwrap();
+        assert_eq!(body["documents"][0]["title"], "One");
+
+        // A resized (and changed) file rebuilds it.
+        std::fs::write(&docs, "[DOCUMENT]\nTITLE: Two\n").unwrap();
+        let fourth = cached_docs(dir.path(), &cache).unwrap();
+        assert!(!Arc::ptr_eq(&third, &fourth));
+        let body: serde_json::Value = serde_json::from_slice(&fourth).unwrap();
+        assert_eq!(body["documents"][0]["title"], "Two");
+
+        // A new file in the listing rebuilds it.
+        std::fs::write(dir.path().join("extra.txt"), "hello").unwrap();
+        let fifth = cached_docs(dir.path(), &cache).unwrap();
+        assert!(!Arc::ptr_eq(&fourth, &fifth));
+        let body: serde_json::Value = serde_json::from_slice(&fifth).unwrap();
+        assert_eq!(body["attachments"][0]["filename"], "extra.txt");
+
+        // A removed file rebuilds it.
+        std::fs::remove_file(dir.path().join("extra.txt")).unwrap();
+        let sixth = cached_docs(dir.path(), &cache).unwrap();
+        assert!(!Arc::ptr_eq(&fifth, &sixth));
+        let body: serde_json::Value = serde_json::from_slice(&sixth).unwrap();
+        assert!(body["attachments"].as_array().unwrap().is_empty());
     }
 
     /// A job that fails with the Runner's own paths in its error reports the

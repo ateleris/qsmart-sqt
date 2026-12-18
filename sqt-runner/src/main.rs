@@ -254,6 +254,7 @@ async fn main() {
         .expect("invalid job_input.allowed_dirs; check the configuration");
     log_config(&server_config, &allowed_input_dirs);
     docker::configure_container(docker::ContainerSettings::from(&server_config.docker.container));
+    docker::configure_output_limits(docker::OutputLimits::from(&server_config.output_limits));
 
     let auth_token = resolve_auth_token(server_config.auth.as_ref());
 
@@ -283,12 +284,15 @@ async fn main() {
         workspace: server_config.workspace,
         keep_job_workspaces: server_config.keep_job_workspaces,
         max_finished_jobs: server_config.max_finished_jobs,
+        max_queued_jobs: server_config.max_queued_jobs,
+        max_timeout_secs: server_config.max_timeout_secs,
         executor,
         // One job at a time, so that measurements do not disturb each other.
         job_semaphore: Arc::new(Semaphore::new(JOBS_AT_A_TIME as usize)),
         max_concurrent_jobs: JOBS_AT_A_TIME,
-        job_queue: Arc::new(handlers::JobQueue::new()),
+        job_queue: Arc::new(handlers::JobQueue::new(server_config.max_queued_jobs)),
         docs_dir: server_config.docs.map(|d| d.directory),
+        docs_cache: Arc::new(std::sync::Mutex::new(handlers::DocsCache::default())),
         runner_version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
     };
@@ -325,7 +329,7 @@ async fn main() {
         tls::serve(listener, app, tls_config).await;
     } else {
         tracing::info!("sqt-runner listening on http://{addr}");
-        axum::serve(listener, app).await.unwrap();
+        tls::serve_plain(listener, app).await;
     }
 }
 

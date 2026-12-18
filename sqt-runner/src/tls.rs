@@ -8,7 +8,16 @@
 //! crypto provider (no OpenSSL). The certificate and key are loaded and
 //! checked at start-up, so a bad file stops the Runner before it binds.
 
-use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    future::Future as _,
+    io::ErrorKind,
+    net::SocketAddr,
+    path::Path,
+    pin::Pin,
+    sync::Arc,
+    task::{Context as TaskContext, Poll},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use axum::Router;
@@ -18,7 +27,11 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-use tokio::{net::TcpListener, sync::Semaphore};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::TcpListener,
+    sync::Semaphore,
+};
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::TlsConfig;
@@ -56,7 +69,7 @@ fn read_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     Ok(certs)
 }
 
-/// Limits that keep slow or idle clients from tying up the Runner.
+/// Limits that keep slow or idle clients from tying up the Runner (#145, #146).
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// Most connections served at once; further clients wait in the listen
@@ -66,15 +79,29 @@ pub struct Limits {
     pub handshake_timeout: Duration,
     /// Time a client has to send the headers of an HTTP/1 request.
     pub header_read_timeout: Duration,
+    /// Time a connection may sit without reading or writing a single byte
+    /// (HTTP/1 keep-alive and HTTP/2 alike) before it is closed, freeing its
+    /// connection slot (#146).
+    pub idle_timeout: Duration,
+    /// How often an idle HTTP/2 connection is pinged to check that the client
+    /// is still there (#146).
+    pub h2_keep_alive_interval: Duration,
+    /// How long an HTTP/2 keep-alive ping may stay unanswered before the
+    /// connection is closed (#146).
+    pub h2_keep_alive_timeout: Duration,
 }
 
 impl Default for Limits {
-    /// 256 connections, 10 s for the handshake, 30 s for request headers.
+    /// 256 connections, 10 s for the handshake, 30 s for request headers,
+    /// 60 s of idleness, HTTP/2 pinged every 30 s with a 10 s answer window.
     fn default() -> Self {
         Self {
             max_connections: 256,
             handshake_timeout: Duration::from_secs(10),
             header_read_timeout: Duration::from_secs(30),
+            idle_timeout: Duration::from_mins(1),
+            h2_keep_alive_interval: Duration::from_secs(30),
+            h2_keep_alive_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -83,6 +110,14 @@ impl Default for Limits {
 /// long as the process runs.
 pub async fn serve(listener: TcpListener, app: Router, tls: Arc<rustls::ServerConfig>) {
     serve_with(listener, app, tls, Limits::default()).await;
+}
+
+/// Serve `app` over plain HTTP on `listener` with the default [`Limits`], for
+/// as long as the process runs. The same connection limits as the HTTPS path
+/// apply: a client that sends no request, or sends slow headers, loses its
+/// connection (#146).
+pub async fn serve_plain(listener: TcpListener, app: Router) {
+    serve_loop(listener, app, None, Limits::default()).await;
 }
 
 /// Serve `app` over HTTPS on `listener` within `limits`.
@@ -100,8 +135,16 @@ pub async fn serve_with(
     tls: Arc<rustls::ServerConfig>,
     limits: Limits,
 ) {
-    let acceptor = TlsAcceptor::from(tls);
-    let slots = Arc::new(Semaphore::new(limits.max_connections));
+    serve_loop(listener, app, Some(TlsAcceptor::from(tls)), limits).await;
+}
+
+async fn serve_loop(
+    listener: TcpListener,
+    app: Router,
+    acceptor: Option<TlsAcceptor>,
+    limits: Limits,
+) {
+    let slots = Arc::new(Semaphore::new(limits.max_connections.max(1)));
     loop {
         let Ok(slot) = slots.clone().acquire_owned().await else {
             return; // the semaphore is never closed
@@ -109,7 +152,7 @@ pub async fn serve_with(
         let (stream, peer) = match listener.accept().await {
             Ok(conn) => conn,
             Err(e) => {
-                tracing::warn!(error = %e, "tls: accepting a connection failed");
+                tracing::warn!(error = %e, "accepting a connection failed");
                 tokio::time::sleep(accept_backoff(&e)).await;
                 continue;
             }
@@ -117,7 +160,11 @@ pub async fn serve_with(
         let acceptor = acceptor.clone();
         let app = app.clone();
         tokio::spawn(async move {
-            handle(acceptor, stream, peer, app, limits).await;
+            if let Some(acceptor) = acceptor {
+                handle_tls(acceptor, stream, peer, app, limits).await;
+            } else {
+                serve_connection(stream, peer, app, limits).await;
+            }
             drop(slot);
         });
     }
@@ -135,7 +182,7 @@ fn accept_backoff(e: &std::io::Error) -> Duration {
     }
 }
 
-async fn handle(
+async fn handle_tls(
     acceptor: TlsAcceptor,
     stream: tokio::net::TcpStream,
     peer: SocketAddr,
@@ -154,11 +201,137 @@ async fn handle(
             return;
         }
     };
+    serve_connection(stream, peer, app, limits).await;
+}
+
+/// Serve one connection with the protocol limits: HTTP/1 header read timeout,
+/// HTTP/2 keep-alive pings, and the idle timeout that closes a connection
+/// that stops talking altogether (#146).
+async fn serve_connection<S>(stream: S, peer: SocketAddr, app: Router, limits: Limits)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let service = TowerToHyperService::new(app);
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder.http1().timer(TokioTimer::new()).header_read_timeout(limits.header_read_timeout);
-    if let Err(e) = builder.serve_connection(TokioIo::new(stream), service).await {
-        tracing::debug!(%peer, error = %e, "HTTPS connection ended with an error");
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(limits.h2_keep_alive_interval)
+        .keep_alive_timeout(limits.h2_keep_alive_timeout);
+    let io = TokioIo::new(IdleTimeout::new(stream, limits.idle_timeout));
+    if let Err(e) = builder.serve_connection(io, service).await {
+        tracing::debug!(%peer, error = %e, "connection ended with an error");
+    }
+}
+
+/// A connection stream that fails with `TimedOut` once it has been idle —
+/// read or written no byte — for `idle`. Hyper polls the connection for the
+/// next request while a keep-alive connection waits, so the timeout fires
+/// there and the connection closes, freeing its slot (#146).
+struct IdleTimeout<S> {
+    inner: S,
+    idle: Duration,
+    sleep: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<S> IdleTimeout<S> {
+    fn new(inner: S, idle: Duration) -> Self {
+        let deadline = tokio::time::Instant::now() + idle;
+        Self { inner, idle, sleep: Box::pin(tokio::time::sleep_until(deadline)) }
+    }
+
+    fn touch(&mut self) {
+        let deadline = tokio::time::Instant::now() + self.idle;
+        self.sleep.as_mut().reset(deadline);
+    }
+
+    /// `Ready` with the error once the idle deadline has passed, `Pending`
+    /// with the timer's waker registered otherwise.
+    fn poll_expired(&mut self, cx: &mut TaskContext<'_>) -> Poll<std::io::Error> {
+        if self.sleep.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "connection idle timeout",
+            ));
+        }
+        Poll::Pending
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for IdleTimeout<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let me = self.as_mut().get_mut();
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut me.inner).poll_read(cx, buf);
+        match polled {
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() > before {
+                    me.touch();
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => match me.poll_expired(cx) {
+                Poll::Ready(err) => Poll::Ready(Err(err)),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeout<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let me = self.as_mut().get_mut();
+        let polled = Pin::new(&mut me.inner).poll_write(cx, buf);
+        match polled {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    me.touch();
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => match me.poll_expired(cx) {
+                Poll::Ready(err) => Poll::Ready(Err(err)),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        let me = self.as_mut().get_mut();
+        let polled = Pin::new(&mut me.inner).poll_flush(cx);
+        match polled {
+            Poll::Pending => match me.poll_expired(cx) {
+                Poll::Ready(err) => Poll::Ready(Err(err)),
+                Poll::Pending => Poll::Pending,
+            },
+            other @ Poll::Ready(_) => other,
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let me = self.as_mut().get_mut();
+        let polled = Pin::new(&mut me.inner).poll_shutdown(cx);
+        match polled {
+            Poll::Pending => match me.poll_expired(cx) {
+                Poll::Ready(err) => Poll::Ready(Err(err)),
+                Poll::Pending => Poll::Pending,
+            },
+            other @ Poll::Ready(_) => other,
+        }
     }
 }
 
@@ -344,5 +517,68 @@ mod tests {
         let (tls_b, _) = self_signed(b.path());
         let mixed = TlsConfig { cert: tls_a.cert, key: tls_b.key };
         assert!(load_server_config(&mixed).is_err());
+    }
+
+    // --- Idle timeout and header timeout (#146) -----------------------------
+
+    /// The idle timeout closes a quiet stream, and traffic resets it — the
+    /// mechanism that keeps HTTP/1 keep-alive and HTTP/2 connections from
+    /// holding their slot forever (#146).
+    /// Verifies: SRS-RES-003, SRS-INST-001
+    #[tokio::test]
+    async fn the_idle_timeout_closes_a_quiet_stream_and_activity_resets_it() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (near, mut far) = tokio::io::duplex(64);
+        let mut io = IdleTimeout::new(near, Duration::from_millis(150));
+        // Activity every 60 ms keeps it alive well past the idle timeout.
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            far.write_all(b"x").await.unwrap();
+            let mut byte = [0u8; 1];
+            io.read_exact(&mut byte).await.unwrap();
+            assert_eq!(byte, [b'x']);
+        }
+        // Silence: the next read fails with TimedOut instead of hanging.
+        let mut byte = [0u8; 1];
+        let err = io.read(&mut byte).await.expect_err("an idle stream times out");
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+    }
+
+    /// On the plain-HTTP path a client that sends nothing, and a keep-alive
+    /// connection that stops sending requests, are both closed after the idle
+    /// timeout (#146).
+    /// Verifies: SRS-RES-003, SRS-INST-001
+    #[tokio::test]
+    async fn a_plain_http_connection_idle_is_closed_after_the_idle_timeout() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route("/api/v1/health", get(|| async { "ok" }));
+        let limits = Limits { idle_timeout: Duration::from_millis(200), ..Limits::default() };
+        tokio::spawn(serve_loop(listener, app, None, limits));
+
+        let mut idle = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut buf = [0u8; 32];
+        let read = tokio::time::timeout(Duration::from_secs(3), idle.read(&mut buf))
+            .await
+            .expect("an idle connection must be closed");
+        assert_eq!(read.unwrap_or(0), 0, "closed, not answered");
+
+        let mut conn = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        conn.write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+        let mut response = Vec::new();
+        let mut chunk = [0u8; 256];
+        while !response.ends_with(b"ok") {
+            let n = tokio::time::timeout(Duration::from_secs(3), conn.read(&mut chunk))
+                .await
+                .expect("the response arrives")
+                .unwrap();
+            assert!(n > 0, "the server answered and kept the connection alive");
+            response.extend_from_slice(&chunk[..n]);
+        }
+        let after = tokio::time::timeout(Duration::from_secs(3), conn.read(&mut chunk))
+            .await
+            .expect("a keep-alive connection is closed after the idle timeout");
+        assert_eq!(after.unwrap_or(0), 0, "closed after the response");
     }
 }

@@ -439,6 +439,14 @@ binary:
 # Per-job scratch directory for tool output (valgrind XML, coverage data, etc.)
 workspace: /var/sqt/workspace         # default: /tmp/sqt-dev-server
 
+# Resource bounds (#146). Every default is shown; all are optional.
+max_finished_jobs: 1000               # finished jobs kept for GET /api/v1/jobs/{id}
+max_queued_jobs: 64                   # accepted jobs allowed to wait; a further POST is refused
+max_timeout_secs: 86400               # largest timeout_secs a job may ask for (24 h)
+output_limits:                        # captured container output; the pipes are always drained
+  max_stdout_bytes: 67108864          # 64 MiB; more stdout fails the job with EXECUTION_ERROR
+  max_stderr_bytes: 16777216          # 16 MiB; kept as first + last half with a "[truncated N bytes]" marker
+
 # Which host directories a job's `input` path may come from (#145). The input
 # is a client-supplied path: it is canonicalised, must lie under one of these
 # directories and is mounted read-only. Anything else — `/` included — is
@@ -505,7 +513,8 @@ runner_hardware:
 # Qualification documents served via GET /api/v1/docs (optional).
 # When absent the endpoint serves an empty set (200, empty arrays): the
 # Runner declares no requirements. The runner scans this directory
-# (non-recursively) at request time:
+# (non-recursively) and caches the encoded response until a file's size or
+# mtime or the directory listing changes (#146):
 #   *.sdoc -> documents[]   (raw UTF-8 text, parsed client-side by the Reporter)
 #   *.*    -> attachments[] (base64 blobs)
 docs:
@@ -542,6 +551,40 @@ capability beyond these: Valgrind memcheck runs unprivileged, ASan needs none
 and lcov/cppcheck only read the mounted host directories. The limits are
 recorded in `sqt-runner/METRICS.md` because they bound the measurement
 environment.
+
+**Runner resource bounds (#146).** The Runner must not be exhausted by a
+runaway binary or a flood of requests:
+- **Output capture.** `run_container` drains stdout and stderr to their end so
+  the child never blocks on a full pipe, but keeps at most
+  `output_limits.max_stdout_bytes` (64 MiB) and
+  `output_limits.max_stderr_bytes` (16 MiB) in memory. Stdout beyond its cap
+  fails the job with `EXECUTION_ERROR` and a message naming the cap (no
+  truncation field in the contract); stderr beyond its cap keeps the first and
+  last half of the cap with a `[truncated N bytes]` marker between them, so
+  GNU time's report at the end is still parsed. Logs carry the byte size and
+  SHA-256 of the streams, never their text at INFO (DEBUG logs a bounded
+  prefix).
+- **Job queue and store.** The queue is bounded (`max_queued_jobs`, default
+  64, counted under the store lock): a submission while 64 jobs already wait is
+  refused. The contract defines only 202/400/401/413/500 for `POST
+  /api/v1/jobs`, so the refusal is 500 `INTERNAL_ERROR` — the closest defined
+  response; a future contract revision may define 429/503. Finished jobs are
+  evicted per `max_finished_jobs`, so neither the queue nor the store grows
+  without bound.
+- **Job timeouts.** `timeout_secs` must be at most `max_timeout_secs` (default
+  86400, 24 h): above it is 400 `VALIDATION_ERROR`. The deadline is computed
+  with checked arithmetic, so even a huge `timeout_secs` never panics on
+  `Instant + Duration`.
+- **Server timeouts.** Both the HTTPS and the plain-HTTP listener cap the
+  connection count (256), the TLS handshake (10 s) and HTTP/1 header reading
+  (30 s); a connection idle for 60 s (no byte read or written, HTTP/1
+  keep-alive and HTTP/2 alike) is closed, releasing its slot; HTTP/2
+  connections are pinged every 30 s with a 10 s answer window. Idle clients
+  therefore cannot hold every connection slot forever.
+- **`/docs` cache.** The scanned, base64-encoded and serialized `DocsResponse`
+  is cached by the file listing with each file's size and mtime; unchanged
+  directories are served from memory, and any added/removed/resized/modified
+  file rebuilds it.
 
 ### 3.2 Configuration Validation
 
@@ -1179,7 +1222,9 @@ a rebuilt binary is analysed again, and a failed analysis is retried by the next
 job. Static analysis checks the directory of that file.
 
 A job's `timeout_secs` bounds only the binary's runs, warm-up included (#68);
-without it the reference Runner uses 60 s. Building the binary has its own
+without it the reference Runner uses 60 s, and a value above `max_timeout_secs`
+(default 24 h) is refused at submission with 400 `VALIDATION_ERROR` (#146).
+Building the binary has its own
 bound (`build.compile_timeout_secs`), and every measurement tool (Valgrind,
 coverage, the ASan reports, gprof, static analysis) has one of 10 min, so a
 slow tool cannot make the ML-L look too slow. When the runs exceed the bound,
@@ -1552,7 +1597,7 @@ cpu.avg_normalized_pct = (average CPU used across all cores) / (core_count * 100
 - `TIMEOUT`: Reserved; no route returns it (a job that outlasts its timeout ends `timed_out` with `error.code` `TIMEOUT`, not an `ErrorResponse`)
 - `UNAUTHORIZED`: Missing or invalid Bearer token
 - `PAYLOAD_TOO_LARGE`: The request body exceeds the Runner's size limit (413); the reference Runner's limit is 2 MiB
-- `INTERNAL_ERROR`: Internal server error
+- `INTERNAL_ERROR`: Internal server error; also the refusal of a `POST /api/v1/jobs` when the queue is full (#146; the contract defines no 429/503 for that operation)
 
 `details` is an optional object with free-form keys (contract 2.0; a string before).
 The reference Runner fills it for a failed tool's `JobError` (`details.tool`) only;
@@ -1617,6 +1662,8 @@ once per qualification session before any jobs are submitted.
 ```
 
 - `documents` may be an empty array if the server has no requirements documents configured.
+- The reference Runner caches the encoded response and rebuilds it only when a
+  file's size or mtime or the directory listing changes (#146).
 - `content` is the full raw StrictDoc text, UTF-8 encoded with LF line endings.
 - `title` is provided as a convenience; SQT Reporter parses `content` authoritatively.
 

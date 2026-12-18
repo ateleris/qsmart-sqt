@@ -151,16 +151,25 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   one job at a time (`Semaphore::new(1)`); blocking work runs on
   `spawn_blocking`. A job's working directory is removed when it finishes, and
   only the newest `max_finished_jobs` finished jobs are kept (default 1000).
-  A refused submission answers an `ErrorResponse`: an unreadable or oversized
-  body is 400 `VALIDATION_ERROR` or 413 `PAYLOAD_TOO_LARGE`, `timeout_secs: 0`
-  and an out-of-range `repetitions` are 400, and an instrumentation the backend
-  cannot provide is 400 (SRS-FUNC-005, SRS-REL-003).
+  The waiting queue is bounded by `max_queued_jobs` (default 64, counted under
+  the store lock): a submission beyond it is refused with 500 `INTERNAL_ERROR`,
+  the closest response the contract defines for `POST /api/v1/jobs` (no
+  429/503 there, #146). `timeout_secs` is validated against `max_timeout_secs`
+  (default 86400, 24 h) at submission; job deadlines use checked arithmetic, so
+  a huge value cannot panic. `GET /api/v1/docs` caches the scanned, encoded
+  response and rebuilds it when a file's size or mtime or the directory listing
+  changes (#146). A refused submission answers an `ErrorResponse`: an unreadable
+  or oversized body is 400 `VALIDATION_ERROR` or 413 `PAYLOAD_TOO_LARGE`,
+  `timeout_secs: 0` or above the maximum and an out-of-range `repetitions` are
+  400, and an instrumentation the backend cannot provide is 400 (SRS-FUNC-005,
+  SRS-REL-003).
 - **Config** (`config.rs`): `backend:` discriminant + `docker:` section (tools +
   optional build step + `container` limits), `binary`, `workspace`,
+  `max_finished_jobs`, `max_queued_jobs`, `max_timeout_secs`, `output_limits`,
   `job_input.allowed_dirs`, `hardware`, `runner_hardware`, optional `docs`. All
   paths resolved to absolute at load. `job_input.allowed_dirs` defaults to the
   directory of `binary.path` (of `build.source` in build mode); `"/"` is
-  refused at load.
+  refused at load; the numeric bounds must be at least 1.
 - **Execution backend** (`executor/`): object-safe `ExecutionBackend` +
   ergonomic `LifecycleBackend` (prepare/run/collect/teardown) with a blanket impl;
   `DockerExecutor` is the shipped backend; `build_executor` factory keyed on
@@ -213,15 +222,24 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   extensions in any letter case. A finished job's working directory is removed on a blocking thread;
   root-owned tool output is deleted through a short-lived container of the run
   image.
-- **TLS** (`tls.rs`): with a `tls:` section the Runner serves HTTPS only
-  (rustls, ring provider, no OpenSSL), with the configured certificate chain
-  and key, checked at start-up (SRS-IF-010). Without it, plain HTTP, which is
-  allowed only on a loopback bind; a plain-HTTP bind to any other address is
-  refused at startup before the socket is opened.
+- **TLS and connection limits** (`tls.rs`): with a `tls:` section the Runner
+  serves HTTPS only (rustls, ring provider, no OpenSSL), with the configured
+  certificate chain and key, checked at start-up (SRS-IF-010). Without it,
+  plain HTTP, which is allowed only on a loopback bind; a plain-HTTP bind to
+  any other address is refused at startup before the socket is opened. Both
+  paths share the connection limits (#146): at most 256 connections, a 10 s
+  TLS handshake timeout, a 30 s HTTP/1 header-read timeout, a 60 s idle
+  timeout (no byte read or written — HTTP/1 keep-alive and HTTP/2 alike) after
+  which the connection closes and frees its slot, and HTTP/2 keep-alive pings
+  every 30 s with a 10 s answer window.
 - **Docker helpers** (`docker.rs`): container run with timeout enforcement and
-  kill-on-timeout; reader threads avoid pipe-buffer deadlock; `DockerRun::docker_args`
-  builds the hardened `docker run` line and `Mount` marks a bind mount read-only
-  or writable.
+  kill-on-timeout; reader threads drain stdout/stderr so the pipes never block,
+  keeping at most `output_limits.max_stdout_bytes` (64 MiB) / `max_stderr_bytes`
+  (16 MiB) and discarding the rest (#146); stdout over its cap fails the job
+  with `EXECUTION_ERROR` naming the cap, stderr over its cap keeps first + last
+  half with a `[truncated N bytes]` marker; logs carry size and SHA-256, not the
+  text at INFO. `DockerRun::docker_args` builds the hardened `docker run` line
+  and `Mount` marks a bind mount read-only or writable.
 
 ## sqt-types — Implemented
 
@@ -251,7 +269,7 @@ instrumentation set, LLR-DER-004 and instrumentation refusal).
 
 **SQT-SW-1 requirements without a test yet** (the fulfilment matrix lists them on
 in every CI run): FUNC-011, FUNC-012, FUNC-013, FUNC-014, FUNC-021, FUNC-022,
-FUNC-023, RES-003, HF-002. Among them:
+FUNC-023, HF-002. Among them:
 - API-profile qualification (SRS-FUNC-021 to SRS-FUNC-023): declared API profile,
   generic workload set, coverage report; target design in `ARCHITECTURE.md` §4.7.
 - Triggering verification activities through the Runner API (SRS-FUNC-014/015):
@@ -265,6 +283,13 @@ uid:gid, so a Runner started as root starts root containers — the configuratio
 is the operator's; and Valgrind needs a sane file-descriptor limit inside the
 container, which is the Docker host's (`--ulimit nofile`) and is not set by the
 Runner.
+
+**Runner resource bounds (#146).** Captured output, the waiting queue, the
+largest job timeout and the HTTP connection limits are bounded; logs carry
+output digests instead of the text; `/docs` is cached by file listing, size and
+mtime. A full queue is refused with 500 `INTERNAL_ERROR`, the closest response
+the contract defines for `POST /api/v1/jobs` (it defines no 429/503 there);
+defining one would be a contract change. `sqt-runner` tests cite SRS-RES-003.
 
 **Known limitations of `v0.1.0`**, recorded in the SRelD and carried into SW-1:
 - Runner responses are validated by type, required fields and enumerations, not

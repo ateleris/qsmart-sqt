@@ -397,8 +397,9 @@ impl LifecycleBackend for DockerExecutor {
         let workspace = ctx.workspace;
         // `timeout_secs` bounds the binary's runs, warm-up included (#68);
         // each run gets what is left. The tools after them have their own
-        // bound, `TOOL_TIMEOUT`.
-        let deadline = Instant::now() + ctx.timeout;
+        // bound, `TOOL_TIMEOUT`. Checked arithmetic, so a huge timeout can
+        // never panic on `Instant + Duration` (#146).
+        let deadline = deadline_after(ctx.timeout)?;
 
         // --- Execution metrics -----------------------------------------------
         let run_image = config
@@ -690,6 +691,15 @@ fn instrumentation_tool<T>(
 /// Time left until `deadline`; zero once it has passed.
 fn time_left(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
+}
+
+/// `Instant::now() + timeout`, without panicking when `timeout` is too large
+/// for the monotonic clock (#146). Submission already refuses a `timeout_secs`
+/// above the Runner's maximum; this is the last line of defence.
+fn deadline_after(timeout: Duration) -> Result<Instant> {
+    Instant::now().checked_add(timeout).ok_or_else(|| {
+        anyhow::anyhow!("timeout of {}s is too large for the monotonic clock", timeout.as_secs())
+    })
 }
 
 /// Run the binary `warmup_repetitions` times unmeasured, then `repetitions`
@@ -1086,7 +1096,7 @@ mod tests {
         // Warm-up runs take 1000 ms, measured runs 10, 20, 30 ms.
         let mut times = vec![1000.0, 1000.0, 10.0, 20.0, 30.0].into_iter();
         let mut calls = 0;
-        let r = run_repeated(&ctx, Instant::now() + ctx.timeout, |_| {
+        let r = run_repeated(&ctx, deadline_after(ctx.timeout).unwrap(), |_| {
             calls += 1;
             Ok(fake_run(times.next().unwrap(), "[1]"))
         })
@@ -1103,9 +1113,10 @@ mod tests {
         let ctx =
             JobContext { request: &req, workspace: &workspace, timeout: Duration::from_mins(1) };
         // 2 runs of 500 ms, 3 items each: 6 items in 1 s.
-        let r =
-            run_repeated(&ctx, Instant::now() + ctx.timeout, |_| Ok(fake_run(500.0, "[1,2,3]")))
-                .unwrap();
+        let r = run_repeated(&ctx, deadline_after(ctx.timeout).unwrap(), |_| {
+            Ok(fake_run(500.0, "[1,2,3]"))
+        })
+        .unwrap();
         assert_eq!(r.throughput_fps, Some(6.0));
     }
 
@@ -1117,7 +1128,7 @@ mod tests {
         let ctx =
             JobContext { request: &req, workspace: &workspace, timeout: Duration::from_millis(50) };
         let mut budgets = Vec::new();
-        let err = run_repeated(&ctx, Instant::now() + ctx.timeout, |budget| {
+        let err = run_repeated(&ctx, deadline_after(ctx.timeout).unwrap(), |budget| {
             budgets.push(budget);
             std::thread::sleep(Duration::from_millis(20));
             Ok(fake_run(20.0, ""))
@@ -1138,7 +1149,7 @@ mod tests {
             JobContext { request: &req, workspace: &workspace, timeout: Duration::from_mins(1) };
         // The warm-up run's different output does not count.
         let mut outputs = vec!["[9]", "[1]", "[1]", "[1]"].into_iter();
-        let r = run_repeated(&ctx, Instant::now() + ctx.timeout, |_| {
+        let r = run_repeated(&ctx, deadline_after(ctx.timeout).unwrap(), |_| {
             Ok(fake_run(1.0, outputs.next().unwrap()))
         })
         .unwrap();
@@ -1149,7 +1160,7 @@ mod tests {
         let req = request(3, None, MeasurementMode::Latency);
         let ctx =
             JobContext { request: &req, workspace: &workspace, timeout: Duration::from_mins(1) };
-        let r = run_repeated(&ctx, Instant::now() + ctx.timeout, |_| {
+        let r = run_repeated(&ctx, deadline_after(ctx.timeout).unwrap(), |_| {
             Ok(fake_run(1.0, outputs.next().unwrap()))
         })
         .unwrap();
@@ -1165,7 +1176,7 @@ mod tests {
         let ctx =
             JobContext { request: &req, workspace: &workspace, timeout: Duration::from_mins(1) };
         let mut n = 0;
-        let err = run_repeated(&ctx, Instant::now() + ctx.timeout, |_| {
+        let err = run_repeated(&ctx, deadline_after(ctx.timeout).unwrap(), |_| {
             n += 1;
             if n == 2 {
                 anyhow::bail!("docker failed");
@@ -1184,7 +1195,7 @@ mod tests {
         let workspace = std::env::temp_dir();
         let ctx =
             JobContext { request: &req, workspace: &workspace, timeout: Duration::from_millis(30) };
-        let err = run_repeated(&ctx, Instant::now() + ctx.timeout, |budget| {
+        let err = run_repeated(&ctx, deadline_after(ctx.timeout).unwrap(), |budget| {
             // As run_container does: the container is killed when its budget ends.
             std::thread::sleep(budget);
             anyhow::bail!("docker container 'sqt-1' timed out after {:.1}s", budget.as_secs_f64())
@@ -1254,5 +1265,15 @@ mod tests {
         assert_eq!(cpu_count(None, None, 2), 2);
         assert_eq!(cpu_count(None, Some(0), 0), 1);
         assert!(local_cpu_count() >= 1);
+    }
+
+    /// A timeout too large for the monotonic clock is an error, never a panic
+    /// on `Instant + Duration` (#146).
+    /// Verifies: SRS-RES-003
+    #[test]
+    fn a_huge_timeout_is_an_error_not_a_panic() {
+        let err = deadline_after(Duration::from_secs(u64::MAX)).expect_err("too large");
+        assert!(format!("{err:#}").contains("too large"), "{err:#}");
+        assert!(deadline_after(Duration::from_mins(1)).is_ok());
     }
 }
