@@ -115,6 +115,7 @@ wall-clock envelope.
 
 ### F-H4 — Closed metric/constraint vocabulary vs SRS-FUNC-006 (decision)
 **Decided** at the ADD review for PDR: SRS-FUNC-006 stands and the ADD designs an open namespace (C-ORC-05, LLR-019). Implementation in SQT-SW-1, issue #17. See D-1.
+**Partly fixed** (#153, #167): `output.result_consistent` can be declared as a constraint, and the reference Runner has a collector extension point (`sqt-runner/EXTENDING.md`); the open namespace itself is still #17.
 
 `JobMetrics` `deny_unknown_fields` + `Constraint::from_name` hardcoded list means a
 new project metric requires editing `sqt-types` **and** `sqt-reporter`. Also
@@ -185,7 +186,8 @@ workspace root. SOW requires ESA Software Community Licence Permissive v2.4.
   the requirement passes only if every workload type passed.
 - **F-M8** Traceability matrix lacks provenance (SRS-DATA-003 wants it on *every*
   output) and omits actual constraint values; `evidence_paths` holds evidence-map
-  values, not artefact paths.
+  values, not artefact paths. **Fixed** (#158): the matrix carries the report's
+  provenance and the evaluated constraint values.
 - **F-M9** Unit reconciliation is load-time only and aborts the run on an
   irreconcilable unit (`specs/loader.rs:137,146`) instead of failing that
   constraint with a message (SRS-FUNC-004); the evaluator itself is unit-blind.
@@ -319,6 +321,33 @@ test-gap and documentation tasks of their own branches).
 - **#126** — the report's concurrency bound is the effective one (configured,
   lowered to the Runner's declared value), with the configured and declared values
   recorded beside it, and a declared 0 is refused (SRS-PERF-002, SRS-DATA-003).
+
+## End-to-end review stack (2026-12) — FIXED
+
+The end-to-end review of 2026-12-17 (`dev` at `f8276c3`) filed #144–#168; this
+stack fixes the ones that needed no decision. Details per issue are in
+`IMPLEMENTATION.md`.
+
+- **Runner:** a binary that never ran fails the job (#144, Runner side); hardened
+  tool containers and allow-listed, read-only job input (#145); bounded output,
+  queue, timeouts and idle connections (#146); strict configuration and
+  constant-time auth on the real router (#147); no hangs, orphans or lost
+  cancellations, graceful shutdown and startup sweep (#148); measurement
+  accuracy — Valgrind input and exit, exact wall clock, content-keyed caches
+  (#149); a metric-collector extension point (#167).
+- **Reporter:** macro-averaged precision/recall/F1 (#150); specs that cannot be
+  evaluated are refused at load (#152); `output.result_consistent` constraint
+  (#153); JSON Schemas for config and spec (#164); Runner-side cancellation fails
+  the gate, poll and signal errors kept (#154); credentials redacted from every
+  output (#155); bounded memory (#156); atomic outputs and a `COMPLETE` marker
+  (#157); traceability matrix content and provenance, schema 3.0 (#158, partly);
+  operator progress per process step (#168).
+- **Verification and release:** the fulfilment matrix counts only tests that ran
+  and passed (#165); the binaries name their commit (#166, code part).
+
+Still open, waiting for a decision: #144 (Reporter exit-code gate), #151, #158
+(matrix without declared documents), #159, #160, #161–#163, #166 (GitHub
+settings).
 
 ---
 

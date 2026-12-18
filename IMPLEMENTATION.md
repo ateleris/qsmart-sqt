@@ -3,11 +3,12 @@
 **Status**: Working end-to-end (reporter + reference runner). First release
 `v0.1.0` (SQT-SW-0) tagged and published on 2026-11-19; SQT-SW-1 (`v0.2.0`) in
 progress on `dev`.
-**Date**: 2026-12-17 (`dev` at `97e80b5`, after stack #142: PRs #131–#141,
-issues #115–#130); checked against the approved SRS (REVISION 3) and the ADD
-**Tests**: 485 tests plus the Docker end-to-end test, every one naming the SRS
-requirement it verifies; all CI gates green (rustfmt, clippy, doc,
-supply-chain, test, e2e)
+**Date**: 2026-12-17 (`dev` at `f8276c3` plus the end-to-end review stack:
+issues #144–#168 that needed no decision); checked against the approved SRS
+(REVISION 3) and the ADD
+**Tests**: 725 tests plus 8 Docker end-to-end tests, every one naming the SRS
+requirement it verifies (or `none` with a reason); all CI gates green
+(rustfmt, clippy, doc, supply-chain, test, e2e)
 
 Every PR that changes behaviour updates this file in the same PR, including
 this header.
