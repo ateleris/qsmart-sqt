@@ -900,6 +900,8 @@ mod tests {
         Timeout,
         /// The binary cannot be built.
         Build,
+        /// The binary never ran (#144).
+        NeverRan,
         /// The instrumentation's tool fails.
         Tool,
         /// The Runner's own set-up is broken.
@@ -931,6 +933,9 @@ mod tests {
                 )),
                 Ending::Build => anyhow::Error::new(crate::executor::BuildFailed(
                     "compilation failed (exit 1)".into(),
+                )),
+                Ending::NeverRan => anyhow::Error::new(crate::executor::BinaryNotRun(
+                    "the binary './app' never ran: GNU time could not execute the binary".into(),
                 )),
                 Ending::Tool => anyhow::Error::new(crate::executor::ToolFailed {
                     tool: "valgrind",
@@ -1654,6 +1659,7 @@ mod tests {
         for (ending, status, code, message) in [
             (Ending::Timeout, "timed_out", "TIMEOUT", "timeout of 1s exceeded"),
             (Ending::Build, "failed", "EXECUTION_ERROR", "compilation failed"),
+            (Ending::NeverRan, "failed", "EXECUTION_ERROR", "never ran"),
             (Ending::Tool, "failed", "TOOL_ERROR", "valgrind failed: no leak summary"),
             (Ending::Infrastructure, "failed", "INFRASTRUCTURE_ERROR", "no run image configured"),
         ] {

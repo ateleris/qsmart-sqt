@@ -164,7 +164,12 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   `backend:`.
 - **Tools** (`tools/`): `run_binary` (time/RSS/CPU via `/usr/bin/time -v`;
   `time.avg_ms` is the binary's own elapsed time, the Docker overhead goes to
-  `harness.docker_overhead_ms`; arguments and stdin target are shell-quoted),
+  `harness.docker_overhead_ms`; arguments and stdin target are shell-quoted;
+  a run in which docker, the run container's shell or GNU time could not start
+  the binary — docker exit 125 to 127 with that tool's own error on stderr,
+  e.g. a missing or non-executable binary or a missing or bad image — fails
+  the job with `EXECUTION_ERROR` instead of reporting metrics, while a binary
+  that exits 125 to 127 itself is an ordinary run, #144),
   `repetition` (the binary runs `warmup_repetitions` times unmeasured, then
   `repetitions` times; the runs are bounded by the job timeout, the measurement
   tools are not; mean, p50/p95/p99 latency,
@@ -238,6 +243,10 @@ FUNC-023, RES-003, HF-002. Among them:
   against the ranges and patterns of the OpenAPI schema (IF-007).
 
 **Contract / behaviour:**
+- A non-zero `return_code` fails a spec only when the spec constrains
+  `return_code`; the Reporter has no implicit exit-code gate. The Runner half
+  of #144 is done (a binary that never ran fails the job with
+  `EXECUTION_ERROR`), the Reporter half is still open.
 - `input`: the OpenAPI `JobInput` union versus the free-form value the code
   accepts is still a pending contract decision (rest of F-H2).
 - SRS-IF-010 is implemented on the Orchestrator and the reference Runner: a

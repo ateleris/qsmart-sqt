@@ -430,14 +430,22 @@ async fn a_stopped_run_keeps_the_runner_version_and_the_signal() {
     assert_eq!(provenance.runner_target_id, "test-x86");
 }
 
-/// Wait until the mock has accepted `n` submissions, then cancel `token`.
-fn cancel_after_submissions(m: &Arc<Mock>, n: usize, token: &CancellationToken) {
-    let (m, token) = (m.clone(), token.clone());
+/// Wait until the Reporter has polled `n` jobs, then cancel `tokens` in order.
+///
+/// Waiting for the poll, not the submission, makes sure the Reporter holds
+/// the job id when the signal arrives. A signal while the submit response is
+/// still on its way makes the Reporter cancel that job on arrival, which is a
+/// different path (`cancellation_test`).
+fn cancel_after_polled(m: &Arc<Mock>, n: usize, tokens: &[&CancellationToken]) {
+    let m = m.clone();
+    let tokens: Vec<CancellationToken> = tokens.iter().map(|t| (*t).clone()).collect();
     tokio::spawn(async move {
-        while m.submitted.load(Ordering::SeqCst) < n {
+        while m.polls.lock().unwrap().len() < n {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        token.cancel();
+        for token in tokens {
+            token.cancel();
+        }
     });
 }
 
@@ -456,7 +464,7 @@ async fn a_termination_signal_awaits_the_running_jobs_and_submits_no_more() {
         evidence::EvidenceStore::new(evidence::RunDir::create(&cfg.report.output_dir).unwrap())
             .unwrap();
     let shutdown = CancellationToken::new();
-    cancel_after_submissions(&m, 1, &shutdown);
+    cancel_after_polled(&m, 1, &[&shutdown]);
 
     let (result, _) = orchestrator::run(&specs, &client, &cfg, shutdown, &mut store).await.unwrap();
 
@@ -485,8 +493,7 @@ async fn a_second_signal_stops_waiting_for_running_jobs() {
         evidence::EvidenceStore::new(evidence::RunDir::create(&cfg.report.output_dir).unwrap())
             .unwrap();
     let (shutdown, abort) = (CancellationToken::new(), CancellationToken::new());
-    cancel_after_submissions(&m, 1, &shutdown);
-    cancel_after_submissions(&m, 1, &abort);
+    cancel_after_polled(&m, 1, &[&shutdown, &abort]);
 
     let run = orchestrator::run_with_abort(&specs, &client, &cfg, shutdown, abort, &mut store);
     let (result, _) = tokio::time::timeout(Duration::from_secs(20), run)

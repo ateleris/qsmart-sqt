@@ -1314,6 +1314,14 @@ A tool that fails after a *failed* run does not fail the job: the binary may hav
 nothing to read, so the figure is null and the job reports the run's `return_code`. Static
 analysis and SonarQube are not instrumentations; their failure leaves their figures null.
 
+A binary that never started is not a measurement either (#144). When `docker run` ends with
+docker's failure code (125 to 127) and docker, the container's shell or GNU time says on
+stderr that it could not start the binary — a missing or non-executable binary, a missing or
+bad image, `exec format error` — the job ends `failed` with `EXECUTION_ERROR` and reports no
+metric, instead of the exit code and wall clock of the failed start. A binary that exits
+with 125 to 127 itself is an ordinary run: the evidence on stderr, never the code alone,
+decides.
+
 **Cancellation** (`POST /api/v1/jobs/{job_id}/cancel`, contract 2.1, SRS-OPS-008): a queued
 job leaves the queue at once (200, `cancelled`); a running one is stopped (202, still
 `running`) and ends `cancelled` within moments; a finished one is left as it is (200). The

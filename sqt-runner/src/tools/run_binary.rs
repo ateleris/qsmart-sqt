@@ -9,6 +9,7 @@ use std::{path::Path, time::Duration};
 use anyhow::{Context, Result};
 
 use crate::config::{BinaryConfig, InputMode};
+use crate::executor::BinaryNotRun;
 
 /// Execution metrics produced by running the binary in a container.
 pub struct RunBinaryOutput {
@@ -44,6 +45,13 @@ use crate::docker::{self, DockerRun};
 ///
 /// Respects `BinaryConfig` for extra arguments, environment variables, and
 /// input delivery mode.
+///
+/// # Errors
+///
+/// Returns an error when the container could not run at all, and a
+/// [`BinaryNotRun`] — so the job ends `failed` with `EXECUTION_ERROR` instead
+/// of reporting the exit code as a measurement — when docker, the container's
+/// shell or GNU time could not start the binary under test (#144).
 pub fn collect(
     image: &str,
     binary_config: &BinaryConfig,
@@ -113,6 +121,19 @@ pub fn collect(
     // the time metrics by their distinctive labels out of stderr.
     let report = String::from_utf8_lossy(&output.stderr);
 
+    // Before any figure is read: a run whose binary never started measured
+    // nothing (#144). Docker's exit code alone does not say so — the binary
+    // under test may exit with any code — so the classification also needs
+    // docker's, the shell's or GNU time's own words on stderr.
+    if let Some(never_ran) = never_ran(output.exit_code, &report) {
+        return Err(BinaryNotRun(format!(
+            "the binary '{binary}' never ran: {never_ran} (docker exit {}, stderr: {})",
+            output.exit_code,
+            stderr_summary(&report)
+        ))
+        .into());
+    }
+
     let memory_peak_rss = parse_time_field(&report, "Maximum resident set size (kbytes):");
     let cpu_pct = parse_time_field(&report, "Percent of CPU this job got:");
 
@@ -179,6 +200,113 @@ fn build_binary_invocation(config: &BinaryConfig, input: Option<&str>) -> String
 /// interpreted as shell syntax.
 fn shell_join(parts: &[String]) -> String {
     parts.iter().map(|p| docker::shell_quote(p)).collect::<Vec<_>>().join(" ")
+}
+
+/// Who says, on stderr, that the binary under test never ran.
+///
+/// Docker's own exit codes 125 to 127 mean the container process never
+/// started — 125: `docker run` itself failed (no such image, daemon error,
+/// container create failure), 126: the command is not executable, 127: the
+/// command was not found. A binary under test may exit with any of those
+/// codes too, and valgrind passes the binary's code through in the same way
+/// (`tools/valgrind.rs`), so the code alone says nothing. It is docker's own
+/// failure only together with the words docker, the container's shell or GNU
+/// time writes to stderr when they cannot start the command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NeverRan {
+    /// `docker run` itself failed: no such image, daemon unreachable,
+    /// container create or start error.
+    Docker,
+    /// The container runtime could not start the process: `executable file
+    /// not found`, `exec format error`.
+    ContainerStart,
+    /// GNU time could not execute the binary (`/usr/bin/time: cannot run
+    /// ./app: No such file or directory`) and printed its report anyway.
+    GnuTime,
+    /// The shell of the run container could not start the binary (`sh: ./app:
+    /// not found`, `sh: ./app: Permission denied`).
+    Shell,
+}
+
+impl std::fmt::Display for NeverRan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Docker => "docker run failed",
+            Self::ContainerStart => "the container runtime could not start the command",
+            Self::GnuTime => "GNU time could not execute the binary",
+            Self::Shell => "the container's shell could not execute the binary",
+        })
+    }
+}
+
+/// Whether `stderr` says the binary under test never ran, and who says so.
+///
+/// `exit_code` is the exit code of the `docker run` call. Without evidence on
+/// stderr a 125, 126 or 127 is the binary's own exit code: the run produced a
+/// measurement and must be reported as one.
+fn never_ran(exit_code: i32, stderr: &str) -> Option<NeverRan> {
+    if !matches!(exit_code, 125..=127) {
+        return None;
+    }
+    for line in stderr.to_lowercase().lines().map(str::trim) {
+        // GNU time's own failure to exec the binary, printed before its
+        // report, which it writes all the same.
+        if line.starts_with("/usr/bin/time: cannot run") {
+            return Some(NeverRan::GnuTime);
+        }
+        // The run container's shell could not start the command: no GNU time
+        // in the image, or the interpreter of a script is missing.
+        if shell_could_not_run(line) {
+            return Some(NeverRan::Shell);
+        }
+        // The docker CLI or its daemon refused the run.
+        if line.starts_with("docker:") || line.contains("error response from daemon") {
+            return Some(NeverRan::Docker);
+        }
+        // runc could not start the container process.
+        if line.contains("oci runtime")
+            || line.contains("executable file not found")
+            || line.contains("exec format error")
+        {
+            return Some(NeverRan::ContainerStart);
+        }
+    }
+    None
+}
+
+/// Whether a lower-cased stderr line is the shell of the run container
+/// reporting that it could not start the command, e.g. `sh: 1: ./app: not
+/// found` (dash) or `sh: ./app: Permission denied` (busybox).
+fn shell_could_not_run(lowered_line: &str) -> bool {
+    let from_the_shell = lowered_line.starts_with("sh:")
+        || lowered_line.starts_with("/bin/sh:")
+        || lowered_line.starts_with("bash:");
+    from_the_shell
+        && [
+            "not found",
+            "no such file or directory",
+            "permission denied",
+            "exec format error",
+            "cannot execute",
+        ]
+        .iter()
+        .any(|failure| lowered_line.contains(failure))
+}
+
+/// Docker's and the tools' own words on stderr, trimmed and capped, for the
+/// error message of a binary that never ran.
+fn stderr_summary(stderr: &str) -> String {
+    /// Long enough for docker's error and GNU time's first lines, short enough
+    /// for a job's error message.
+    const MAX_CHARS: usize = 400;
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        return "nothing on stderr".to_string();
+    }
+    match trimmed.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}…", &trimmed[..end]),
+        None => trimmed.to_string(),
+    }
 }
 
 /// Parse a numeric value from GNU time `-v` output.
@@ -393,5 +521,111 @@ mod tests {
     #[test]
     fn parse_elapsed_ms_absent_returns_none() {
         assert_eq!(parse_elapsed_ms("no time output here"), None);
+    }
+
+    // --- A binary that never ran (#144, SRS-REL-002) -------------------------
+
+    /// GNU time's stderr when it cannot exec the binary: it prints its report
+    /// all the same, so only its own `cannot run` line tells the run did not
+    /// happen.
+    const GNU_TIME_NO_BINARY: &str = "/usr/bin/time: cannot run ./app: No such file or directory\n\
+         Command exited with non-zero status 127\n\
+         \tCommand being timed: \"./app\"\n\
+         \tElapsed (wall clock) time (h:mm:ss or m:ss): 0:00.00\n\
+         \tMaximum resident set size (kbytes): 968\n\
+         \tExit status: 127\n";
+
+    /// Verifies: SRS-FUNC-005, SRS-REL-002
+    #[test]
+    fn gnu_time_failing_to_exec_the_binary_never_ran() {
+        assert_eq!(never_ran(127, GNU_TIME_NO_BINARY), Some(NeverRan::GnuTime));
+        let denied = "/usr/bin/time: cannot run ./app: Permission denied\n\
+                      Command exited with non-zero status 126\n";
+        assert_eq!(never_ran(126, denied), Some(NeverRan::GnuTime));
+    }
+
+    /// Verifies: SRS-FUNC-005, SRS-REL-002
+    #[test]
+    fn a_binary_that_exits_125_to_127_itself_ran() {
+        // GNU time prints this for a binary that started and exited 127.
+        let report = "Command exited with non-zero status 127\n\
+                      \tCommand being timed: \"./app\"\n\
+                      \tElapsed (wall clock) time (h:mm:ss or m:ss): 0:00.00\n\
+                      \tMaximum resident set size (kbytes): 1752\n\
+                      \tExit status: 127\n";
+        for exit_code in [125, 126, 127] {
+            assert_eq!(never_ran(exit_code, report), None, "exit {exit_code} is the binary's own");
+            assert_eq!(never_ran(exit_code, ""), None, "nothing on stderr says otherwise");
+        }
+    }
+
+    /// Verifies: SRS-FUNC-005, SRS-REL-002
+    #[test]
+    fn docker_failing_to_run_the_image_never_ran() {
+        let missing_image = "Unable to find image 'sqt-nope:latest' locally\n\
+             docker: Error response from daemon: pull access denied for sqt-nope, \
+             repository does not exist or may require 'docker login'.\n\
+             See 'docker run --help'.\n";
+        assert_eq!(never_ran(125, missing_image), Some(NeverRan::Docker));
+        let daemon_down = "docker: Cannot connect to the Docker daemon at \
+             unix:///var/run/docker.sock. Is the docker daemon running?.\n";
+        assert_eq!(never_ran(125, daemon_down), Some(NeverRan::Docker));
+    }
+
+    /// Verifies: SRS-FUNC-005, SRS-REL-002
+    #[test]
+    fn a_container_that_cannot_start_the_command_never_ran() {
+        assert_eq!(
+            never_ran(
+                126,
+                "OCI runtime create failed: runc create failed: \n\
+                          exec: \"./app\": exec format error\n"
+            ),
+            Some(NeverRan::ContainerStart)
+        );
+        assert_eq!(
+            never_ran(127, "runc: exec: \"sh\": executable file not found in $PATH"),
+            Some(NeverRan::ContainerStart)
+        );
+    }
+
+    /// Verifies: SRS-FUNC-005, SRS-REL-002
+    #[test]
+    fn a_shell_that_cannot_start_the_binary_never_ran() {
+        // busybox sh and dash report a missing command, busybox a
+        // non-executable one.
+        assert_eq!(never_ran(127, "sh: ./app: not found\n"), Some(NeverRan::Shell));
+        assert_eq!(never_ran(127, "sh: 1: ./app: not found\n"), Some(NeverRan::Shell));
+        assert_eq!(never_ran(126, "sh: ./app: Permission denied\n"), Some(NeverRan::Shell));
+        assert_eq!(
+            never_ran(126, "/bin/sh: 1: ./app: cannot execute binary file: Exec format error\n"),
+            Some(NeverRan::Shell)
+        );
+    }
+
+    /// Verifies: SRS-FUNC-005, SRS-REL-002
+    #[test]
+    fn a_binary_that_ran_is_not_a_binary_that_never_ran() {
+        // Only a failed start makes 125 to 127 the container's code; a line
+        // that is not docker's, GNU time's or the shell's word says nothing.
+        let own_error = "./app: could not open input: No such file or directory\n";
+        assert_eq!(never_ran(127, own_error), None);
+        assert_eq!(never_ran(126, own_error), None);
+        assert_eq!(never_ran(125, own_error), None);
+        let sh_out = "sh: ./app: not found\n";
+        for exit_code in [0, 1, 124, 128, -1] {
+            assert_eq!(never_ran(exit_code, sh_out), None, "exit {exit_code} is not docker's");
+        }
+    }
+
+    /// Verifies: SRS-FUNC-005, SRS-REL-002
+    #[test]
+    fn stderr_summary_is_trimmed_and_capped() {
+        assert_eq!(stderr_summary("  oops\n"), "oops");
+        assert_eq!(stderr_summary(" \n"), "nothing on stderr");
+        let long = "x".repeat(1000);
+        let summary = stderr_summary(&long);
+        assert_eq!(summary.chars().count(), 401, "400 characters and the ellipsis");
+        assert!(summary.ends_with('…'));
     }
 }
