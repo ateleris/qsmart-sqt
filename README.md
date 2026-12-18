@@ -107,6 +107,14 @@ The reporter's exit code gates CI: `0` all-pass with every output written, `1`
 any failed, infrastructure-errored, not-supported or un-signalled cancelled spec
 or a failed output write, `2` interrupted.
 
+A spec that does not constrain `return_code` still fails when the binary exits
+with a non-zero status or reports no return code: the reporter adds an implicit
+`return_code == 0` outcome (metric `return_code`, operator `==`, threshold 0) to
+the spec's outcomes, visible in the report, PDF and traceability matrix. A spec
+that constrains `return_code` itself is judged by that constraint alone (for
+example `return_code eq 3` passes on exit code 3). With repetitions,
+`return_code` is the last measured run's code.
+
 The configuration (`sqt-reporter.yaml`) and test specification (`*.sqt.yaml`)
 formats have JSON Schemas (draft 2020-12) with descriptions, units, defaults,
 allowed values and the loader's bounds (SRS-FUNC-013). Committed copies live in

@@ -1242,3 +1242,188 @@ async fn a_non_conformant_job_response_fails_only_its_spec_with_the_discrepancy(
     );
     assert!(result.results.iter().filter(|r| r.outcome == specs::OutcomeKind::Pass).count() == 1);
 }
+
+// ---------------------------------------------------------------------------
+// Implicit exit-code gate (#144)
+// ---------------------------------------------------------------------------
+
+/// A timing-only spec (no constraint on `return_code`) passes when the binary
+/// exits 0; the report carries the implicit `return_code == 0` row as its own
+/// outcome (SRS-OPS-001).
+/// Verifies: SRS-OPS-001
+#[tokio::test]
+async fn implicit_return_code_gate_passes_on_zero_for_a_timing_only_spec() {
+    let url = spawn_mock_runner().await;
+    let dir = tempfile::tempdir().unwrap();
+    let spec_path = dir.path().join("timing.spec.yaml");
+    std::fs::write(
+        &spec_path,
+        "requirement_uid: REQ-RC-GATE-0\nuse_case: regression\nconstraints:\n  \
+         - metric: time.avg_ms\n    operator: lte\n    value: \"200ms\"\n",
+    )
+    .unwrap();
+
+    let (report, written) = run_and_write(&url, &spec_path, &dir.path().join("out"), None).await;
+    assert!(report.results[0].passed, "rc 0 passes a timing-only spec");
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&written.report_json).unwrap()).unwrap();
+    assert_eq!(json["results"][0]["outcome_kind"], "PASS", "{json}");
+    let outcomes = json["results"][0]["outcomes"].as_array().unwrap();
+    assert_eq!(outcomes.len(), 2, "the timing constraint and the implicit gate: {outcomes:?}");
+    assert_eq!(outcomes[0]["metric"], "time.avg_ms");
+    assert_eq!(outcomes[0]["passed"], true);
+    assert_eq!(outcomes[1]["metric"], "return_code");
+    assert_eq!(outcomes[1]["operator"], "==");
+    assert_eq!(outcomes[1]["expected"], 0.0);
+    assert_eq!(outcomes[1]["actual"], 0.0);
+    assert_eq!(outcomes[1]["passed"], true);
+    assert_eq!(outcomes[1]["outcome_kind"], "PASS");
+    let message = outcomes[1]["message"].as_str().unwrap();
+    assert!(message.contains("the binary exited with code 0"), "{message}");
+    assert!(message.contains("does not constrain return_code requires 0"), "{message}");
+}
+
+/// A non-zero exit fails a spec that does not constrain `return_code`, even
+/// when every declared constraint passed, and the report, evidence file and
+/// traceability matrix show the implicit `return_code == 0` failure
+/// (SRS-OPS-001, SRS-REL-002).
+/// Verifies: SRS-OPS-001, SRS-REL-002
+#[tokio::test]
+async fn non_zero_exit_fails_a_spec_without_a_return_code_constraint() {
+    let mut job = completed_job();
+    job.metrics.return_code = Some(1);
+    let docs = sqt_types::DocsResponse {
+        documents: vec![sqt_types::StrictdocDocument {
+            filename: "ml-l.sdoc".into(),
+            title: Some("ML-L SRS".into()),
+            content: "[REQUIREMENT]\nUID: REQ-RC-GATE-1\nTITLE: Exit code\n\
+                      VERIFICATION_METHOD: Test\n"
+                .into(),
+        }],
+        attachments: vec![],
+    };
+    let url = spawn_mock_runner_job("3.0", Arc::new(AtomicUsize::new(0)), Some(docs), job).await;
+    let dir = tempfile::tempdir().unwrap();
+    let spec_path = dir.path().join("timing.spec.yaml");
+    std::fs::write(
+        &spec_path,
+        "requirement_uid: REQ-RC-GATE-1\nuse_case: regression\nconstraints:\n  \
+         - metric: time.avg_ms\n    operator: lte\n    value: \"200ms\"\n",
+    )
+    .unwrap();
+
+    let (_report, written) = run_and_write(&url, &spec_path, &dir.path().join("out"), None).await;
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&written.report_json).unwrap()).unwrap();
+    assert_eq!(json["results"][0]["outcome_kind"], "FAIL", "{json}");
+    let outcomes = json["results"][0]["outcomes"].as_array().unwrap();
+    assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+    assert_eq!(outcomes[0]["metric"], "time.avg_ms");
+    assert_eq!(outcomes[0]["passed"], true, "the timing constraint itself passes");
+    let gate = &outcomes[1];
+    assert_eq!(gate["metric"], "return_code");
+    assert_eq!(gate["operator"], "==");
+    assert_eq!(gate["expected"], 0.0);
+    assert_eq!(gate["actual"], 1.0);
+    assert_eq!(gate["passed"], false);
+    assert_eq!(gate["outcome_kind"], "FAIL");
+    let message = gate["message"].as_str().unwrap();
+    assert!(message.contains("the binary exited with code 1"), "{message}");
+    assert!(message.contains("does not constrain return_code requires 0"), "{message}");
+
+    // The failing gate is an outcome in the traceability matrix too.
+    let trace: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(written.run_dir.join("traceability.json")).unwrap())
+            .unwrap();
+    let row = trace["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["uid"] == "REQ-RC-GATE-1")
+        .expect("the project-declared requirement has a matrix row");
+    assert_eq!(row["outcome"], "FAIL");
+    let gate_row = row["constraints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["metric"] == "return_code")
+        .expect("the implicit gate is a constraint row in the matrix");
+    assert_eq!(gate_row["outcome"], "FAIL");
+    assert_eq!(gate_row["actual"], 1.0);
+    assert_eq!(gate_row["expected"], 0.0);
+}
+
+/// A spec that constrains `return_code` itself is decided by that constraint
+/// alone: exit code 3 passes a `return_code == 3` spec, with no implicit gate
+/// row added (SRS-OPS-001).
+/// Verifies: SRS-OPS-001
+#[tokio::test]
+async fn a_return_code_constraint_decides_alone() {
+    let mut job = completed_job();
+    job.metrics.return_code = Some(3);
+    let no_docs = sqt_types::DocsResponse { documents: vec![], attachments: vec![] };
+    let url = spawn_mock_runner_job("3.0", Arc::new(AtomicUsize::new(0)), Some(no_docs), job).await;
+    let dir = tempfile::tempdir().unwrap();
+    let spec_path = dir.path().join("rc3.spec.yaml");
+    std::fs::write(
+        &spec_path,
+        "requirement_uid: REQ-RC-GATE-3\nuse_case: regression\nconstraints:\n  \
+         - metric: time.avg_ms\n    operator: lte\n    value: \"200ms\"\n  \
+         - metric: return_code\n    operator: eq\n    value: 3\n",
+    )
+    .unwrap();
+
+    let (_report, written) = run_and_write(&url, &spec_path, &dir.path().join("out"), None).await;
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&written.report_json).unwrap()).unwrap();
+    assert_eq!(json["results"][0]["outcome_kind"], "PASS", "{json}");
+    let outcomes = json["results"][0]["outcomes"].as_array().unwrap();
+    assert_eq!(
+        outcomes.len(),
+        2,
+        "only the two declared constraints, no implicit gate: {outcomes:?}"
+    );
+    assert_eq!(outcomes[1]["metric"], "return_code");
+    assert_eq!(outcomes[1]["expected"], 3.0);
+    assert_eq!(outcomes[1]["actual"], 3.0);
+    assert_eq!(outcomes[1]["passed"], true);
+    assert_eq!(outcomes[1]["message"], "3 == 3: PASS");
+}
+
+/// A completed job that reports no `return_code` fails a spec that does not
+/// constrain it: missing data never passes (SRS-REL-002, SRS-OPS-001).
+/// Verifies: SRS-REL-002, SRS-OPS-001
+#[tokio::test]
+async fn a_null_return_code_fails_a_spec_without_a_return_code_constraint() {
+    let mut job = completed_job();
+    job.metrics.return_code = None;
+    let no_docs = sqt_types::DocsResponse { documents: vec![], attachments: vec![] };
+    let url = spawn_mock_runner_job("3.0", Arc::new(AtomicUsize::new(0)), Some(no_docs), job).await;
+    let dir = tempfile::tempdir().unwrap();
+    let spec_path = dir.path().join("timing.spec.yaml");
+    std::fs::write(
+        &spec_path,
+        "requirement_uid: REQ-RC-GATE-NULL\nuse_case: regression\nconstraints:\n  \
+         - metric: time.avg_ms\n    operator: lte\n    value: \"200ms\"\n",
+    )
+    .unwrap();
+
+    let (_report, written) = run_and_write(&url, &spec_path, &dir.path().join("out"), None).await;
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&written.report_json).unwrap()).unwrap();
+    assert_eq!(json["results"][0]["outcome_kind"], "FAIL", "{json}");
+    let outcomes = json["results"][0]["outcomes"].as_array().unwrap();
+    assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+    assert_eq!(outcomes[0]["passed"], true, "the timing constraint itself passes");
+    let gate = &outcomes[1];
+    assert_eq!(gate["metric"], "return_code");
+    assert_eq!(gate["operator"], "==");
+    assert_eq!(gate["expected"], 0.0);
+    assert!(gate["actual"].is_null(), "nothing was measured: {}", gate["actual"]);
+    assert_eq!(gate["passed"], false);
+    assert_eq!(gate["outcome_kind"], "FAIL");
+    let message = gate["message"].as_str().unwrap();
+    assert!(message.contains("the job reported no return_code"), "{message}");
+    assert!(message.contains("does not constrain return_code requires 0"), "{message}");
+    assert!(message.contains("SRS-REL-002"), "{message}");
+}

@@ -129,6 +129,14 @@ pub struct SpecResult {
     /// never answered (infrastructure error, cancellation). The SQT records the
     /// indicator; it never compares the outputs itself.
     pub result_consistent: Option<bool>,
+    /// `true` when `outcomes` ends with the implicit exit-code gate (#144): the
+    /// specification does not constrain `return_code` itself, so the
+    /// Orchestrator added a `return_code == 0` outcome for the primary job's
+    /// binary run. The report renders that last outcome with its metric and
+    /// operator. `false` when the specification constrains `return_code` (that
+    /// constraint alone decides) or when no job ran (infrastructure error,
+    /// cancellation, blocked run).
+    pub implicit_return_code_gate: bool,
 }
 
 impl SpecResult {
@@ -155,6 +163,7 @@ impl SpecResult {
             passed,
             evidence: Vec::new(),
             result_consistent: None,
+            implicit_return_code_gate: false,
         }
     }
 
@@ -179,6 +188,7 @@ impl SpecResult {
             passed: false,
             evidence: Vec::new(),
             result_consistent: None,
+            implicit_return_code_gate: false,
         }
     }
 
@@ -202,6 +212,7 @@ impl SpecResult {
             passed: false,
             evidence: Vec::new(),
             result_consistent: None,
+            implicit_return_code_gate: false,
         }
     }
 }
