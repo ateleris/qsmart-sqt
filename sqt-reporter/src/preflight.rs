@@ -21,8 +21,10 @@ use sqt_types::DocsResponse;
 ///
 /// Checks performed (in order, matching the first steps of a run's process):
 /// 1. Load spec files from `config.test_specs.files`
-/// 2. `GET /api/v1/version` — Runner connectivity and auth, and the contract
-///    version (SRS-IF-008, ADD LLR-017)
+/// 2. `GET /api/v1/version` — Runner connectivity and auth, the contract
+///    version (SRS-IF-008, ADD LLR-017), and the Runner's `max_input_bytes`:
+///    a specification whose inline input exceeds it is refused here, as a run
+///    refuses it before submitting any job (#58)
 /// 3. `GET /api/v1/docs`   — Document discovery (warns if empty)
 /// 4. Requirement coverage against the discovered requirement set
 ///    (SRS-FUNC-018, SRS-OPS-007), and warnings for constraints whose unit
@@ -46,14 +48,18 @@ pub async fn preflight(config: &SqtConfig, client: &ApiClient) -> anyhow::Result
     console::line(format_args!("Pre-flight check starting..."));
 
     let specs = check_specs(config);
-    let version_ok = check_version(client).await;
+    let version = check_version(client).await;
+    let inputs_ok = match (&specs, &version) {
+        (Some(specs), Some(version)) => check_input_sizes(specs, version),
+        _ => false,
+    };
     let docs = check_docs(client).await;
     let coverage_ok = match (&specs, &docs) {
         (Some(specs), Some(docs)) => check_coverage(specs, docs),
         _ => false,
     };
 
-    if specs.is_some() && version_ok && docs.is_some() && coverage_ok {
+    if specs.is_some() && version.is_some() && inputs_ok && docs.is_some() && coverage_ok {
         console::line(format_args!("Pre-flight OK"));
         Ok(())
     } else {
@@ -102,8 +108,9 @@ fn check_specs(config: &SqtConfig) -> Option<Vec<TestSpec>> {
 }
 
 /// Step 2: `GET /api/v1/version` — connectivity, auth and the contract
-/// version (SRS-IF-008).
-async fn check_version(client: &ApiClient) -> bool {
+/// version (SRS-IF-008). Returns the reply when it is usable, so the input
+/// size check can compare against the Runner's `max_input_bytes`.
+async fn check_version(client: &ApiClient) -> Option<sqt_types::VersionResponse> {
     let version = match client.get_version().await {
         Ok(version) => version,
         Err(e) => {
@@ -114,7 +121,7 @@ async fn check_version(client: &ApiClient) -> bool {
                 "check runner.url, the network path to the Runner, the token in runner.token_env \
                  and the Runner's own logs",
             );
-            return false;
+            return None;
         }
     };
     if let Err(e) = crate::orchestrator::check_api_version(&version) {
@@ -127,7 +134,7 @@ async fn check_version(client: &ApiClient) -> bool {
             ),
             "use a Runner whose API contract version the SQT supports, or a matching SQT release",
         );
-        return false;
+        return None;
     }
     console::line(format_args!(
         "  [OK]   Runner version: {} (api_version: {}, target_id: {})",
@@ -140,7 +147,36 @@ async fn check_version(client: &ApiClient) -> bool {
             version.runner_version, version.api_version
         ),
     );
-    true
+    Some(version)
+}
+
+/// Every specification's inline input must fit the Runner's declared
+/// `max_input_bytes`; a run refuses an oversized input before submitting any
+/// job (#58), and pre-flight reports the same error here.
+fn check_input_sizes(specs: &[TestSpec], version: &sqt_types::VersionResponse) -> bool {
+    match crate::orchestrator::check_input_sizes(specs, version.max_input_bytes) {
+        Ok(()) => {
+            console::line(format_args!(
+                "  [OK]   Input sizes: every specification's input fits the Runner's {} byte limit",
+                version.max_input_bytes
+            ));
+            true
+        }
+        Err(e) => {
+            let message = format!("{e:#}");
+            console::line(format_args!("  [FAIL] Input sizes: {message}"));
+            progress::failed(
+                Step::ConfigAndSpecs,
+                format!("pre-flight: {message}"),
+                format!(
+                    "shrink the input of each specification named above to at most {} bytes \
+                     (decoded), or raise job_input.max_bytes on the Runner",
+                    version.max_input_bytes
+                ),
+            );
+            false
+        }
+    }
 }
 
 /// Step 3: `GET /api/v1/docs` — the requirement baseline (SRS-FUNC-018).

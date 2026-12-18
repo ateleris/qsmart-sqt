@@ -6,11 +6,52 @@
 use std::{collections::HashMap, path::Path, time::Duration};
 
 use anyhow::{Context, Result};
+use base64::Engine as _;
 use sqt_types::{
-    AsanFinding, HardwareInfo, JobError, JobErrorCode, JobMetrics, JobOutput, JobRequest, Profile,
+    AsanFinding, HardwareInfo, InputEncoding, JobError, JobErrorCode, JobInput, JobMetrics,
+    JobOutput, JobRequest, Profile,
 };
 
 pub mod docker;
+
+/// Decode a job's inline input into the bytes the binary reads.
+///
+/// `utf8` data is used as it stands; `base64` data is decoded as standard
+/// base64 (RFC 4648, with padding). The error names the encoding problem, not
+/// the data.
+///
+/// # Errors
+///
+/// Returns an error when `base64` data is not valid base64.
+pub fn decode_input(input: &JobInput) -> Result<Vec<u8>> {
+    match input.encoding {
+        InputEncoding::Utf8 => Ok(input.data.as_bytes().to_vec()),
+        InputEncoding::Base64 => base64::engine::general_purpose::STANDARD
+            .decode(&input.data)
+            .context("job input data is not valid base64"),
+    }
+}
+
+/// Decode `input` and refuse it when its decoded bytes exceed `max_bytes`
+/// (`job_input.max_bytes`, declared as `max_input_bytes` in
+/// `GET /api/v1/version`). The size limit applies to the decoded bytes, not
+/// to the encoded `data` string.
+///
+/// # Errors
+///
+/// Returns an error when the data is not valid base64 or when the decoded
+/// input is larger than `max_bytes`; the message names the size and the
+/// limit.
+pub fn decode_input_within(input: &JobInput, max_bytes: u64) -> Result<Vec<u8>> {
+    let bytes = decode_input(input)?;
+    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    anyhow::ensure!(
+        size <= max_bytes,
+        "job input is {size} bytes (decoded), over the Runner's limit of {max_bytes} bytes \
+         (job_input.max_bytes)"
+    );
+    Ok(bytes)
+}
 
 /// Result of executing one job: the collected metrics plus the binary's
 /// captured inference output (if any).
@@ -357,7 +398,8 @@ pub trait LifecycleBackend: Send + Sync {
         Ok(())
     }
 
-    /// Phase 1: provision artifacts for the job (compile, flash, stage input).
+    /// Phase 1: provision artifacts for the job (compile, flash, stage input
+    /// into the workspace).
     fn prepare(&self, ctx: &JobContext) -> Result<Self::Prepared>;
 
     /// Phase 2: run the workload under measurement, gathering raw output.

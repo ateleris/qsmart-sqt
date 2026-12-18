@@ -89,6 +89,7 @@ async fn spawn_mock(running: bool) -> (String, Arc<Mock>) {
                     os: "linux".into(),
                     toolchain_versions: HashMap::new(),
                     max_concurrent_jobs: Some(1),
+                    max_input_bytes: 64 * 1024 * 1024,
                 })
             }),
         )

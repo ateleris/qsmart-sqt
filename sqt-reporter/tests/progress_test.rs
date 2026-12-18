@@ -68,6 +68,7 @@ async fn mock_version() -> Json<VersionResponse> {
         os: "linux".into(),
         toolchain_versions: HashMap::new(),
         max_concurrent_jobs: Some(4),
+        max_input_bytes: 64 * 1024 * 1024,
     })
 }
 
@@ -213,7 +214,7 @@ fn write_spec(dir: &Path, name: &str, uid: &str, input: &str) -> PathBuf {
     write_file(
         &path,
         &format!(
-            "requirement_uid: {uid}\nuse_case: regression\ninput: {input}\nconstraints:\n  \
+            "requirement_uid: {uid}\nuse_case: regression\ninput:\n  text: \"{input}\"\nconstraints:\n  \
              - metric: return_code\n    operator: eq\n    value: 0\n"
         ),
     );

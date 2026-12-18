@@ -141,7 +141,7 @@ fn build_executor(
     docker: DockerBackendConfig,
     hardware: HardwareInfo,
     runner_hardware: HardwareConfig,
-    allowed_input_dirs: Vec<std::path::PathBuf>,
+    max_input_bytes: u64,
 ) -> Arc<dyn ExecutionBackend> {
     match backend {
         Backend::Docker => {
@@ -155,7 +155,7 @@ fn build_executor(
                     runner_hardware.target_id,
                     runner_hardware.toolchain_versions,
                 )
-                .with_allowed_input_dirs(allowed_input_dirs),
+                .with_max_input_bytes(max_input_bytes),
             )
         }
     }
@@ -210,7 +210,7 @@ fn expected_token(cfg: &AuthConfig) -> String {
 /// Log the loaded configuration at startup. Only the *names* of the configured
 /// environment variables are logged: a value may be a credential
 /// (SRS-OPS-005, #145).
-fn log_config(config: &ServerConfig, allowed_input_dirs: &[std::path::PathBuf]) {
+fn log_config(config: &ServerConfig) {
     tracing::info!("backend: {:?}", config.backend);
     tracing::info!("binary under test: {}", config.binary.path);
     if !config.binary.args.is_empty() {
@@ -220,7 +220,7 @@ fn log_config(config: &ServerConfig, allowed_input_dirs: &[std::path::PathBuf]) 
         tracing::info!("binary env keys: {:?}", config.binary.env_keys());
     }
     tracing::info!("input mode: {:?}", config.binary.input_mode);
-    tracing::info!("allowed job input directories: {allowed_input_dirs:?}");
+    tracing::info!("max inline job input: {} bytes", config.job_input.max_bytes);
 
     if let Some(ref build) = config.docker.build {
         tracing::info!("build image: {}", build.image);
@@ -268,12 +268,7 @@ async fn main() {
 
     let server_config = ServerConfig::load(&cli.config).expect("failed to load configuration file");
 
-    // The directories a client-supplied job input may come from (#145), and
-    // the isolation and resource limits of every tool container (#145).
-    let allowed_input_dirs = server_config
-        .allowed_input_dirs()
-        .expect("invalid job_input.allowed_dirs; check the configuration");
-    log_config(&server_config, &allowed_input_dirs);
+    log_config(&server_config);
     // The workspace path identifies this Runner instance in the `sqt.runner`
     // label of every container, so the startup sweep removes only this
     // Runner's leftover containers (#148).
@@ -292,13 +287,14 @@ async fn main() {
         .as_ref()
         .map(|t| tls::ServerCerts::load(t).expect("failed to load the TLS certificate or key"));
 
+    let max_input_bytes = server_config.job_input.max_bytes;
     let executor = build_executor(
         server_config.backend,
         server_config.binary,
         server_config.docker,
         server_config.hardware,
         server_config.runner_hardware,
-        allowed_input_dirs,
+        max_input_bytes,
     );
 
     run_preflight_checks(executor.as_ref(), server_config.docs.as_ref());
@@ -332,6 +328,7 @@ async fn main() {
         max_finished_jobs: server_config.max_finished_jobs,
         max_queued_jobs: server_config.max_queued_jobs,
         max_timeout_secs: server_config.max_timeout_secs,
+        max_input_bytes,
         executor,
         // One job at a time, so that measurements do not disturb each other.
         job_semaphore: Arc::new(Semaphore::new(JOBS_AT_A_TIME as usize)),

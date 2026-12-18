@@ -272,7 +272,10 @@ pub struct TargetReport {
     /// Schema 1.2.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub workload_fan_out: bool,
-    /// Input file of the specification.
+    /// Origin of the specification's inline input: the input file as written
+    /// in the specification (`{ file: <path> }`) or `inline text`
+    /// (`{ text: "..." }`). The input bytes themselves travel in the job
+    /// request and are not copied into the report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
     /// Timeout of the job in seconds.
@@ -596,7 +599,7 @@ pub(crate) fn spec_report(sr: &SpecResult, result_consistent: Option<bool>) -> S
         target: TargetReport {
             workload_type: sr.spec.workload_type.clone(),
             workload_fan_out: sr.spec.fan_out,
-            input: sr.spec.target.input.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            input: sr.spec.target.input.as_ref().map(|i| i.label.clone()),
             timeout_secs: sr.spec.target.timeout.as_secs(),
             repetitions: sr.spec.measurement.repetitions,
             warmup_repetitions: sr.spec.measurement.warmup_repetitions,

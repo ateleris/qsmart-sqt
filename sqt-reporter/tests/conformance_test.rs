@@ -35,6 +35,8 @@ struct Mock {
     api_version: &'static str,
     /// What `/version` declares for `max_concurrent_jobs` (SRS-PERF-002).
     max_concurrent_jobs: Option<u32>,
+    /// What `/version` declares for `max_input_bytes` (#58).
+    max_input_bytes: u64,
     /// Polls of a job before it reports `complete`; `usize::MAX` never does.
     complete_after: usize,
     /// How long a status poll takes before it answers, so that overlapping
@@ -77,6 +79,7 @@ async fn spawn(mock: Arc<Mock>) -> String {
     let (m1, m2, m3) = (mock.clone(), mock.clone(), mock.clone());
     let api_version = m1.api_version;
     let declared = m1.max_concurrent_jobs;
+    let max_input_bytes = m1.max_input_bytes;
     let app = Router::new()
         .route(
             "/api/v1/version",
@@ -88,6 +91,7 @@ async fn spawn(mock: Arc<Mock>) -> String {
                     os: "linux".into(),
                     toolchain_versions: HashMap::new(),
                     max_concurrent_jobs: declared,
+                    max_input_bytes,
                 })
             }),
         )
@@ -151,6 +155,7 @@ fn mock_with(
     Arc::new(Mock {
         api_version,
         max_concurrent_jobs,
+        max_input_bytes: 64 * 1024 * 1024,
         complete_after,
         poll_delay,
         submitted: AtomicUsize::new(0),
@@ -215,7 +220,7 @@ fn config_with_jobs(
         std::fs::write(
             &spec,
             format!(
-                "requirement_uid: REQ-J-{i}\nuse_case: regression\ninput: in-{i}.bin\nconstraints:\n  - metric: return_code\n    operator: eq\n    value: 0\n"
+                "requirement_uid: REQ-J-{i}\nuse_case: regression\ninput:\n  text: \"in-{i}.bin\"\nconstraints:\n  - metric: return_code\n    operator: eq\n    value: 0\n"
             ),
         )
         .unwrap();
@@ -527,4 +532,62 @@ async fn a_second_signal_stops_waiting_for_running_jobs() {
     assert_eq!(report.summary.cancelled, 1);
     assert_eq!(report.summary.infra_errors, 0);
     assert!(!report.summary.is_gate_failure(true));
+}
+
+/// A specification input that exceeds the Runner's declared `max_input_bytes`
+/// is refused before any job is submitted — by `run` and by pre-flight — with
+/// a message naming the spec, the decoded size and the limit (#58).
+/// Verifies: SRS-RES-003, SRS-FUNC-002
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oversized_spec_input_is_refused_before_any_job_is_submitted() {
+    let mut m = mock("3.0", 0);
+    Arc::get_mut(&mut m).unwrap().max_input_bytes = 8;
+    let url = spawn(m.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("big.spec.yaml");
+    std::fs::write(
+        &spec,
+        "requirement_uid: REQ-BIG-INPUT\nuse_case: regression\ninput:\n  text: \"123456789\"\n\
+         constraints:\n  - metric: return_code\n    operator: eq\n    value: 0\n",
+    )
+    .unwrap();
+    let cfg_path = dir.path().join("sqt-reporter.yaml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "project:\n  name: C\n  version: \"1.0\"\ntest_specs:\n  files:\n    - \"{}\"\n\
+             runner:\n  url: \"{url}\"\n  retry_max: 0\n  retry_backoff_initial_secs: 0\n\
+             report:\n  output_dir: \"{}\"\n",
+            spec.display(),
+            dir.path().join("out").display()
+        ),
+    )
+    .unwrap();
+
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_sqt-reporter"))
+        .args(["run", "-c", cfg_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(1), "the run stops before evaluation");
+    let text =
+        format!("{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+    for expected in ["REQ-BIG-INPUT", "9 bytes", "max_input_bytes of 8 bytes"] {
+        assert!(text.contains(expected), "run output lacks {expected:?}:\n{text}");
+    }
+    assert_eq!(m.submitted.load(Ordering::SeqCst), 0, "no job was submitted");
+
+    let preflight = std::process::Command::new(env!("CARGO_BIN_EXE_sqt-reporter"))
+        .args(["preflight", "-c", cfg_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(preflight.status.code(), Some(1), "pre-flight fails");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&preflight.stdout),
+        String::from_utf8_lossy(&preflight.stderr)
+    );
+    for expected in ["REQ-BIG-INPUT", "9 bytes", "max_input_bytes of 8 bytes"] {
+        assert!(text.contains(expected), "pre-flight output lacks {expected:?}:\n{text}");
+    }
+    assert_eq!(m.submitted.load(Ordering::SeqCst), 0, "no job was submitted");
 }

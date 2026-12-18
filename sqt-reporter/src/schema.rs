@@ -49,9 +49,11 @@ pub fn spec_schema() -> Value {
     // Rename the internal raw types to the names an author sees.
     rename_definition(&mut schema, "RawConstraint", "Constraint");
     rename_definition(&mut schema, "RawValue", "ConstraintValue");
+    rename_definition(&mut schema, "RawInput", "Input");
     pointer(&mut schema, "/properties/constraints/items")["$ref"] = json!("#/$defs/Constraint");
     pointer(&mut schema, "/$defs/Constraint/properties/value")["$ref"] =
         json!("#/$defs/ConstraintValue");
+    pointer(&mut schema, "/properties/input/anyOf/0")["$ref"] = json!("#/$defs/Input");
 
     let properties =
         pointer(&mut schema, "/properties").as_object_mut().expect("properties object");

@@ -94,6 +94,7 @@ async fn spawn_mock_runner_job(
                     os: "linux".into(),
                     toolchain_versions: std::collections::HashMap::new(),
                     max_concurrent_jobs: None,
+                    max_input_bytes: 64 * 1024 * 1024,
                 })
             }),
         )
@@ -1123,6 +1124,7 @@ async fn spawn_schema_violating_runner() -> (String, Arc<AtomicUsize>) {
                     os: "linux".into(),
                     toolchain_versions: std::collections::HashMap::new(),
                     max_concurrent_jobs: Some(2),
+                    max_input_bytes: 64 * 1024 * 1024,
                 })
             }),
         )

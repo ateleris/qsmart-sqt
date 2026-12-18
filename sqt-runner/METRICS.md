@@ -76,8 +76,9 @@ their own. To add a metric collector to the reference Runner, see
     needs the network under test fails instead of silently reaching it, and
     `docker.container.network` has to be set to allow it.
   Only the per-job workspace is mounted writable; the binary's directory and the
-  input's directory are read-only. A binary that writes next to itself outside
-  the workspace fails rather than modifying the Runner host.
+  workspace's `input/` directory (the job's inline input, written there by the
+  Runner, #58) are read-only. A binary that writes next to itself outside the
+  workspace fails rather than modifying the Runner host.
 
 ## Execution
 

@@ -36,6 +36,7 @@ async fn spawn_runner(submitted: Submitted, failing: Option<WorkloadType>) -> St
                     os: "linux".into(),
                     toolchain_versions: std::collections::HashMap::new(),
                     max_concurrent_jobs: None,
+                    max_input_bytes: 64 * 1024 * 1024,
                 })
             }),
         )

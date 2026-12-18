@@ -16,7 +16,7 @@ use anyhow::Context as _;
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -51,6 +51,10 @@ pub struct AppState {
     pub max_queued_jobs: usize,
     /// Largest `timeout_secs` a job may ask for (#146).
     pub max_timeout_secs: u64,
+    /// Largest inline job input accepted, in decoded bytes
+    /// (`job_input.max_bytes`); declared as `max_input_bytes` in
+    /// `GET /api/v1/version` and enforced at submission (#58).
+    pub max_input_bytes: u64,
     /// The backend that executes jobs and describes the target.
     pub executor: Arc<dyn ExecutionBackend>,
     /// Limits concurrent job execution to `max_concurrent_jobs` (a
@@ -86,6 +90,7 @@ pub struct AppState {
 /// served without authentication. The server in `main.rs` and the tests both
 /// serve this router (#147).
 pub fn router(state: AppState, auth_token: Option<String>) -> Router {
+    let body_limit = max_request_body_bytes(state.max_input_bytes);
     let mut protected = Router::new()
         .route("/api/v1/jobs", post(create_job))
         .route("/api/v1/jobs/{job_id}", get(get_job))
@@ -98,7 +103,27 @@ pub fn router(state: AppState, auth_token: Option<String>) -> Router {
             crate::auth::require_bearer,
         ));
     }
-    Router::new().route("/api/v1/health", get(get_health)).merge(protected).with_state(state)
+    Router::new()
+        .route("/api/v1/health", get(get_health))
+        .merge(protected)
+        .layer(DefaultBodyLimit::max(body_limit))
+        .with_state(state)
+}
+
+/// Headroom in the HTTP body limit around the base64-encoded input: the JSON
+/// field names, the other fields of `JobRequest` (`use_case`, `repetitions`,
+/// `tags`, ...) and whitespace.
+pub const INPUT_BODY_HEADROOM_BYTES: u64 = 64 * 1024;
+
+/// The HTTP request body limit for a Runner whose largest accepted decoded
+/// input is `max_input_bytes`: enough for that input base64-encoded
+/// (`ceil(n/3)*4` characters) plus [`INPUT_BODY_HEADROOM_BYTES`] of JSON
+/// framing. An input over the limit is refused by the backend with 400
+/// `VALIDATION_ERROR` (naming its size and the limit); a body over this HTTP
+/// limit with 413 `PAYLOAD_TOO_LARGE`.
+pub fn max_request_body_bytes(max_input_bytes: u64) -> usize {
+    let base64 = max_input_bytes.div_ceil(3).saturating_mul(4);
+    usize::try_from(base64.saturating_add(INPUT_BODY_HEADROOM_BYTES)).unwrap_or(usize::MAX)
 }
 
 /// An accepted job on its way to the dispatcher.
@@ -269,7 +294,8 @@ pub async fn create_job(
     tracing::info!(
         job_id = %job_id,
         use_case = ?req.use_case,
-        input = ?req.input,
+        input_encoding = ?req.input.as_ref().map(|i| i.encoding),
+        input_encoded_bytes = req.input.as_ref().map(|i| i.data.len()),
         timeout_secs = ?req.timeout_secs,
         "POST /api/v1/jobs - accepted"
     );
@@ -827,6 +853,7 @@ pub async fn get_version(State(state): State<AppState>) -> Json<VersionResponse>
         os: state.os.clone(),
         toolchain_versions: descriptor.toolchain_versions,
         max_concurrent_jobs: Some(state.max_concurrent_jobs),
+        max_input_bytes: state.max_input_bytes,
     })
 }
 
@@ -1404,6 +1431,7 @@ mod tests {
             max_finished_jobs: 1000,
             max_queued_jobs: 64,
             max_timeout_secs: 86_400,
+            max_input_bytes: 64 * 1024 * 1024,
             executor,
             job_semaphore: Arc::new(Semaphore::new(1)),
             max_concurrent_jobs: 1,
@@ -1619,13 +1647,22 @@ mod tests {
         assert!(json["error"]["message"].as_str().unwrap().contains("valgrind"));
     }
 
+    /// A request body over the Runner's HTTP body limit (sized to admit a
+    /// `JobInput` up to `max_input_bytes`, base64-encoded, plus JSON framing)
+    /// is refused with 413 `PAYLOAD_TOO_LARGE` (#58, #146).
     /// Verifies: SRS-REL-003, SRS-IF-002
     #[tokio::test]
     async fn oversized_job_request_returns_413_payload_too_large() {
-        // Over axum's default body limit of 2 MiB.
-        let filler = "x".repeat(3 * 1024 * 1024);
-        let body = serde_json::json!({ "use_case": "regression", "input": filler });
-        let resp = post_jobs(test_app(None), "application/json", body.to_string()).await;
+        let mut state = queue_state(std::path::PathBuf::from("/tmp"), true, 1000, 1);
+        state.max_input_bytes = 8;
+        let app = jobs_app(state);
+        // Larger than the 64 KiB framing headroom + 12 bytes of base64.
+        let filler = "x".repeat(2 * 1024 * 1024);
+        let body = serde_json::json!({
+            "use_case": "regression",
+            "input": { "encoding": "utf8", "data": filler }
+        });
+        let resp = post_jobs(app, "application/json", body.to_string()).await;
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let json = body_json(resp.into_body()).await;
         assert_eq!(json["error"]["code"], "PAYLOAD_TOO_LARGE");
@@ -1641,6 +1678,7 @@ mod tests {
             max_finished_jobs: 1000,
             max_queued_jobs: 64,
             max_timeout_secs: 86_400,
+            max_input_bytes: 64 * 1024 * 1024,
             executor: Arc::new(StubExecutor),
             job_semaphore: Arc::new(Semaphore::new(1)),
             max_concurrent_jobs: 1,
@@ -1693,6 +1731,7 @@ mod tests {
             max_finished_jobs: 1000,
             max_queued_jobs: 64,
             max_timeout_secs: 86_400,
+            max_input_bytes: 64 * 1024 * 1024,
             executor: Arc::new(StubExecutor),
             job_semaphore: Arc::new(Semaphore::new(1)),
             max_concurrent_jobs: 1,
@@ -1884,6 +1923,11 @@ mod tests {
             json["max_concurrent_jobs"], 1,
             "the reference Runner declares one job at a time"
         );
+        assert_eq!(
+            json["max_input_bytes"],
+            64 * 1024 * 1024,
+            "the test app declares the default 64 MiB input limit"
+        );
         assert!(json["toolchain_versions"].is_object(), "toolchain_versions must be an object");
     }
 
@@ -1993,6 +2037,7 @@ mod tests {
             max_finished_jobs: 1000,
             max_queued_jobs: 64,
             max_timeout_secs: 86_400,
+            max_input_bytes: 64 * 1024 * 1024,
             executor: Arc::new(StubExecutor),
             job_semaphore: Arc::new(Semaphore::new(1)),
             max_concurrent_jobs: 1,
@@ -2027,6 +2072,7 @@ mod tests {
             max_finished_jobs: max_finished,
             max_queued_jobs: 64,
             max_timeout_secs: 86_400,
+            max_input_bytes: 64 * 1024 * 1024,
             executor: Arc::new(StubExecutor),
             job_semaphore: Arc::new(Semaphore::new(permits)),
             max_concurrent_jobs: u32::try_from(permits).unwrap(),
@@ -2258,21 +2304,13 @@ mod tests {
         assert_eq!(status_of(&app, &queued).await.1["status"], "cancelled", "never started");
     }
 
-    /// A job naming an input file outside the Runner's allowed input
-    /// directories is refused at submission: 400 `VALIDATION_ERROR`, and the
-    /// message names the path the client sent, not a directory of the Runner
-    /// (#145).
-    /// Verifies: SRS-IF-002, SRS-RES-001
+    /// An inline job input whose decoded bytes exceed the Runner's
+    /// `max_input_bytes` is refused at submission: 400 `VALIDATION_ERROR`,
+    /// the message names the size and the limit, and the job is never queued
+    /// (#58).
+    /// Verifies: SRS-IF-002, SRS-RES-003
     #[tokio::test]
-    async fn post_job_with_an_input_outside_the_allowed_directories_returns_400() {
-        let root = tempfile::tempdir().unwrap();
-        let allowed = root.path().join("inputs");
-        std::fs::create_dir(&allowed).unwrap();
-        let outside = root.path().join("outside.txt");
-        std::fs::write(&outside, b"x").unwrap();
-        let inside = allowed.join("sample.bin");
-        std::fs::write(&inside, b"x").unwrap();
-
+    async fn post_job_with_an_oversized_input_returns_400() {
         let executor = crate::executor::docker::DockerExecutor::new(
             crate::config::BinaryConfig {
                 path: "/opt/sqt/bin/app".into(),
@@ -2297,29 +2335,23 @@ mod tests {
             "test-target".into(),
             std::collections::HashMap::new(),
         )
-        .with_allowed_input_dirs(vec![allowed.clone()]);
+        .with_max_input_bytes(8);
         let app = test_app_with(None, Arc::new(executor));
 
-        // A refused job is never queued, so nothing is ever executed here; the
-        // accepted case is checked by the backend's own tests.
-        for input in [
-            outside.to_str().unwrap().to_string(),
-            "/".to_string(),
-            format!("{}/../outside.txt", allowed.display()),
-        ] {
-            let body = serde_json::json!({ "use_case": "regression", "input": input });
-            let resp = post_jobs(app.clone(), "application/json", body.to_string()).await;
-            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "input {input}");
-            let json = body_json(resp.into_body()).await;
-            assert_eq!(json["error"]["code"], "VALIDATION_ERROR", "{json}");
-            // Exactly the path the client sent and nothing else: no directory
-            // of the Runner's configuration is named.
-            assert_eq!(
-                json["error"]["message"],
-                format!("input '{input}' is not an allowed input path"),
-                "{json}"
-            );
-        }
+        // Exactly at the limit: accepted (and run by the stub-free Docker
+        // executor would fail without Docker; use a request the check passes
+        // and a body the queue holds).
+        let body = serde_json::json!({
+            "use_case": "regression",
+            "input": { "encoding": "utf8", "data": "123456789" }
+        });
+        let resp = post_jobs(app.clone(), "application/json", body.to_string()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{body}");
+        let json = body_json(resp.into_body()).await;
+        assert_eq!(json["error"]["code"], "VALIDATION_ERROR", "{json}");
+        let message = json["error"]["message"].as_str().unwrap();
+        assert!(message.contains("9 bytes"), "{message}");
+        assert!(message.contains("limit of 8 bytes"), "{message}");
     }
 
     /// Verifies: SRS-OPS-008

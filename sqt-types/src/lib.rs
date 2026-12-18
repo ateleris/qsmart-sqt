@@ -105,16 +105,43 @@ impl JobStatus {
 // Request types
 // ---------------------------------------------------------------------------
 
+/// Encoding of [`JobInput::data`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InputEncoding {
+    /// `data` is the input itself as a UTF-8 string.
+    Utf8,
+    /// `data` is standard base64 (RFC 4648, with padding) of arbitrary bytes.
+    Base64,
+}
+
+/// Inline input of a job (contract 3.0).
+///
+/// The bytes travel with the request: there is no Runner-side input state,
+/// no dataset reference and no path on the Runner host. The Runner decodes
+/// the data, writes it to a file in the job workspace and hands that file to
+/// the binary as its configuration says. The Runner's `max_input_bytes` limit
+/// applies to the decoded bytes.
+///
+/// `deny_unknown_fields` implements SRS-IF-007.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobInput {
+    /// How [`data`](Self::data) encodes the input bytes.
+    pub encoding: InputEncoding,
+    /// The input, encoded as `encoding` says.
+    pub data: String,
+}
+
 /// Body for `POST /api/v1/jobs`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobRequest {
     /// Workload type of the job.
     pub use_case: WorkloadType,
-    /// Workload-specific input data (images, tabular rows, time series, or
-    /// dataset reference). `None` when the server has a default dataset.
+    /// Inline input data; `None` when the job has no input.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub input: Option<serde_json::Value>,
+    pub input: Option<JobInput>,
     /// How often the binary is run on the same input; metrics are aggregated
     /// over all repetitions. Defaults to 1.
     #[serde(default = "default_repetitions")]
@@ -648,6 +675,11 @@ pub struct VersionResponse {
     /// (SRS-PERF-002). Absent: the Runner makes no statement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_jobs: Option<u32>,
+    /// Largest job input the Runner accepts, in decoded bytes (the size of
+    /// [`JobInput::data`] after UTF-8 encoding or base64 decoding). A larger
+    /// input is refused with 400 `VALIDATION_ERROR`; SQT Reporter refuses it
+    /// before submitting any job.
+    pub max_input_bytes: u64,
 }
 
 // ---------------------------------------------------------------------------

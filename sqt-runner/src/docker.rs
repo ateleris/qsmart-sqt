@@ -343,8 +343,8 @@ pub struct Mount {
     /// Path inside the container.
     pub container: String,
     /// Mounted read-only (`:ro`). Only the per-job workspace is writable
-    /// (#145): the binary's directory, the input's directory and the build
-    /// sources are all the host's own files.
+    /// (#145): the binary's directory, the build sources and the workspace's
+    /// `input/` directory (the job's inline input, #58) are read-only.
     pub read_only: bool,
 }
 

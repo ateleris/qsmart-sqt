@@ -69,6 +69,7 @@ async fn spawn_runner(cancel_requested: Arc<AtomicBool>) -> String {
                     os: "linux".into(),
                     toolchain_versions: std::collections::HashMap::new(),
                     max_concurrent_jobs: Some(1),
+                    max_input_bytes: 64 * 1024 * 1024,
                 })
             }),
         )
@@ -238,6 +239,7 @@ async fn spawn_tooling_runner(submitted: Submitted, primary_done: Arc<AtomicBool
                     os: "linux".into(),
                     toolchain_versions: std::collections::HashMap::new(),
                     max_concurrent_jobs: Some(1),
+                    max_input_bytes: 64 * 1024 * 1024,
                 })
             }),
         )
@@ -308,6 +310,7 @@ async fn spawn_tooling_cancel_runner(
                     os: "linux".into(),
                     toolchain_versions: std::collections::HashMap::new(),
                     max_concurrent_jobs: Some(1),
+                    max_input_bytes: 64 * 1024 * 1024,
                 })
             }),
         )
@@ -515,6 +518,7 @@ async fn spawn_cancelled_runner() -> String {
                     os: "linux".into(),
                     toolchain_versions: std::collections::HashMap::new(),
                     max_concurrent_jobs: Some(1),
+                    max_input_bytes: 64 * 1024 * 1024,
                 })
             }),
         )
@@ -620,6 +624,7 @@ async fn spawn_slow_submit_runner(
                     os: "linux".into(),
                     toolchain_versions: std::collections::HashMap::new(),
                     max_concurrent_jobs: Some(1),
+                    max_input_bytes: 64 * 1024 * 1024,
                 })
             }),
         )

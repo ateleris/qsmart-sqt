@@ -20,7 +20,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-const VERSION_BODY: &str = r#"{"api_version":"3.0","runner_version":"0.1.0","target_id":"x","os":"linux","toolchain_versions":{}}"#;
+const VERSION_BODY: &str = r#"{"api_version":"3.0","runner_version":"0.1.0","target_id":"x","os":"linux","toolchain_versions":{},"max_input_bytes":67108864}"#;
 const ACCEPTED_BODY: &str = r#"{"job_id":"job-1","status":"accepted","queue_position":0,"created_at":"2026-01-01T00:00:00Z"}"#;
 const ERROR_BODY: &str =
     r#"{"error":{"code":"INTERNAL_ERROR","message":"boom","timestamp":"2026-01-01T00:00:00Z"}}"#;

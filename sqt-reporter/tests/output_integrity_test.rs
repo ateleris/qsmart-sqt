@@ -57,7 +57,7 @@ impl MockRunner {
                     .ok()
                     .and_then(|v| v.as_str().map(str::to_owned))
                     .unwrap_or_default();
-                let input = req.input.as_ref().and_then(|v| v.as_str()).map(str::to_owned);
+                let input = req.input.as_ref().map(|i| i.data.clone());
                 (use_case, input)
             })
             .collect()
@@ -78,6 +78,7 @@ async fn mock_version() -> Json<VersionResponse> {
         os: "linux".into(),
         toolchain_versions: HashMap::new(),
         max_concurrent_jobs: Some(1),
+        max_input_bytes: 64 * 1024 * 1024,
     })
 }
 
@@ -190,7 +191,7 @@ fn write_spec(dir: &Path, name: &str, uid: &str, use_case: &str, input: &str) ->
     write_file(
         &path,
         &format!(
-            "requirement_uid: {uid}\nuse_case: {use_case}\ninput: {input}\nconstraints:\n  \
+            "requirement_uid: {uid}\nuse_case: {use_case}\ninput:\n  text: \"{input}\"\nconstraints:\n  \
              - metric: return_code\n    operator: eq\n    value: 0\n"
         ),
     );
@@ -333,7 +334,7 @@ async fn closed_stdout_keeps_the_normal_exit_code() {
     let fail_spec = dir.path().join("fail.yaml");
     write_file(
         &fail_spec,
-        "requirement_uid: REQ-PIPE-2\nuse_case: regression\ninput: in.bin\nconstraints:\n  \
+        "requirement_uid: REQ-PIPE-2\nuse_case: regression\ninput:\n  text: \"in.bin\"\nconstraints:\n  \
          - metric: return_code\n    operator: eq\n    value: 1\n",
     );
 

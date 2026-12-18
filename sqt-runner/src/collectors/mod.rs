@@ -223,7 +223,8 @@ pub struct CollectorContext<'a> {
     pub job_timeout: Duration,
     /// The binary to run (in build mode, the compiled one).
     pub binary_config: &'a BinaryConfig,
-    /// The job's canonicalised `input` path, if any.
+    /// Path (inside the job workspace) of the file holding the job's decoded
+    /// inline input, if it has one (#58).
     pub input: Option<&'a str>,
     /// Configured tools and images.
     pub tool_config: &'a ToolConfig,

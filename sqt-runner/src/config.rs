@@ -11,15 +11,16 @@ use std::{
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-/// How input files are passed to the binary under test.
+/// How the job's input file (written into the job workspace) is passed to the
+/// binary under test.
 #[derive(Debug, Clone, Default)]
 pub enum InputMode {
-    /// Pipe input file contents to stdin (default).
+    /// Pipe the input file's contents to stdin (default).
     #[default]
     Stdin,
-    /// Pass input file path as the last CLI argument.
+    /// Pass the input file's path (in the container) as the last CLI argument.
     Arg,
-    /// Set an environment variable to the input file path.
+    /// Set an environment variable to the input file's path.
     Env(String),
 }
 
@@ -63,7 +64,7 @@ pub struct BinaryConfig {
     #[serde(default)]
     pub env: HashMap<String, String>,
 
-    /// How input files are delivered to the binary.
+    /// How the input file is delivered to the binary.
     #[serde(default)]
     pub input_mode: InputMode,
 }
@@ -360,22 +361,32 @@ fn default_pids_limit() -> u64 {
     1024
 }
 
-/// Which host directories a client-supplied job `input` path may come from
-/// (the `job_input:` section, #145).
+/// Size limit for the inline input of a job (the `job_input:` section, #58).
 ///
-/// A job's `input` is untrusted: it is bind-mounted into the tool container,
-/// so it must be a file under a directory the operator allows. When no
-/// directory is configured, the directory of the configured binary is the
-/// only one allowed — the directory of `build.source` when the Runner builds
-/// the binary per job, as `binary.path` is unused then. `"/"` is never
-/// allowed.
-#[derive(Debug, Clone, Default, Deserialize)]
+/// Since contract 3.0 a job's input travels inline in the request and the
+/// Runner writes the decoded bytes into the job workspace; there is no
+/// Runner-side input path and no input allow-list any more (#145). The limit
+/// applies to the decoded bytes and is declared to clients as
+/// `max_input_bytes` in `GET /api/v1/version`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobInputConfig {
-    /// Directories whose files a job may name as its `input`. Relative paths
-    /// are resolved to absolute against the working directory at load time.
-    #[serde(default)]
-    pub allowed_dirs: Vec<PathBuf>,
+    /// Largest input the Runner accepts, in decoded bytes. Default: 64 MiB
+    /// (67108864). A larger input is refused at submission with 400
+    /// `VALIDATION_ERROR` naming its size and this limit. `0` refuses every
+    /// non-empty input.
+    #[serde(default = "default_max_input_bytes")]
+    pub max_bytes: u64,
+}
+
+impl Default for JobInputConfig {
+    fn default() -> Self {
+        Self { max_bytes: default_max_input_bytes() }
+    }
+}
+
+fn default_max_input_bytes() -> u64 {
+    64 * 1024 * 1024
 }
 
 /// Settings specific to the Docker execution backend (the `docker:` section).
@@ -497,9 +508,9 @@ pub struct ServerConfig {
     #[serde(default)]
     pub docker: DockerBackendConfig,
 
-    /// Which host directories a client-supplied job `input` path may come
-    /// from (#145). An empty section means only the directory of
-    /// `binary.path` (of `docker.build.source` in build mode).
+    /// Largest inline job input the Runner accepts, in decoded bytes
+    /// (`job_input.max_bytes`, default 64 MiB). Declared as `max_input_bytes`
+    /// in `GET /api/v1/version` (#58).
     #[serde(default)]
     pub job_input: JobInputConfig,
 
@@ -551,41 +562,11 @@ fn default_workspace() -> PathBuf {
 }
 
 impl ServerConfig {
-    /// The host directories a client-supplied job `input` path may lie under:
-    /// `job_input.allowed_dirs` when configured, else the directory of the
-    /// configured binary — of `build.source` in build mode, where `binary.path`
-    /// is unused. `"/"` is refused, as it would allow every file on the
-    /// Runner host (#145).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when one of the directories is `"/"`.
-    pub fn allowed_input_dirs(&self) -> Result<Vec<PathBuf>> {
-        let configured = &self.job_input.allowed_dirs;
-        let dirs: Vec<PathBuf> = if configured.is_empty() {
-            let file =
-                self.docker.build.as_ref().map_or(self.binary.path.as_str(), |b| b.source.as_str());
-            let dir = Path::new(file).parent().unwrap_or_else(|| Path::new("/"));
-            vec![dir.to_path_buf()]
-        } else {
-            configured.clone()
-        };
-        if let Some(root) = dirs.iter().find(|d| d.as_os_str() == "/" || d.as_os_str().is_empty()) {
-            anyhow::bail!(
-                "job_input.allowed_dirs must not contain \"{}\": every file on the Runner host \
-                 would be a valid job input; name the directory the inputs are kept in",
-                root.display()
-            );
-        }
-        Ok(dirs)
-    }
-
     /// Load configuration from a YAML file.
     ///
-    /// Relative paths in `binary.path`, `workspace`, `job_input.allowed_dirs`,
-    /// and any `build.*` paths are resolved against the current working
-    /// directory. Docker requires absolute paths for all volume mounts and
-    /// working directories.
+    /// Relative paths in `binary.path`, `workspace` and any `build.*` paths
+    /// are resolved against the current working directory. Docker requires
+    /// absolute paths for all volume mounts and working directories.
     pub fn load(path: &Path) -> Result<Self> {
         let contents = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config file: {}", path.display()))?;
@@ -693,15 +674,6 @@ impl ServerConfig {
                 }
             }
         }
-
-        // Resolve the allowed job input directories to absolute, then refuse
-        // a configuration that would allow any path on the host (#145).
-        for dir in &mut config.job_input.allowed_dirs {
-            if dir.is_relative() {
-                *dir = cwd.join(&*dir);
-            }
-        }
-        config.allowed_input_dirs()?;
 
         Ok(config)
     }
@@ -1233,35 +1205,35 @@ runner_hardware:
         assert_eq!(ok.max_finished_jobs, 1);
     }
 
-    // --- Job input allow-list and container limits (#145) -------------------
+    // --- Job input size limit and container limits (#58, #145) --------------
 
-    /// With no `job_input.allowed_dirs`, the directory of the configured binary
-    /// is the only place a job may take its input from.
-    /// Verifies: SRS-RES-001
+    /// The maximum inline input has a documented default (64 MiB) and is
+    /// configurable; the decoded byte limit is what `GET /api/v1/version`
+    /// declares as `max_input_bytes`.
+    /// Verifies: SRS-RES-003
     #[test]
-    fn allowed_input_dirs_default_to_the_binaries_directory() {
-        let config = load_yaml("binary:\n  path: /opt/sqt/bin/app\n").unwrap();
-        assert_eq!(config.allowed_input_dirs().unwrap(), [PathBuf::from("/opt/sqt/bin")]);
-        let config = load_yaml(
-            "binary:\n  path: /opt/sqt/bin/app\njob_input:\n  allowed_dirs:\n    - /data/inputs\n    - inputs\n",
-        )
-        .unwrap();
-        let dirs = config.allowed_input_dirs().unwrap();
-        assert_eq!(dirs.len(), 2);
-        assert_eq!(dirs[0], PathBuf::from("/data/inputs"));
-        assert!(dirs[1].is_absolute() && dirs[1].ends_with("inputs"), "{dirs:?}");
+    fn job_input_max_bytes_has_a_default_and_is_configurable() {
+        let config = load_yaml("binary:\n  path: /bin/app\n").unwrap();
+        assert_eq!(config.job_input.max_bytes, 64 * 1024 * 1024);
+        let config =
+            load_yaml("binary:\n  path: /bin/app\njob_input:\n  max_bytes: 1024\n").unwrap();
+        assert_eq!(config.job_input.max_bytes, 1024);
+        // 0 is valid: it refuses every non-empty input.
+        let config = load_yaml("binary:\n  path: /bin/app\njob_input:\n  max_bytes: 0\n").unwrap();
+        assert_eq!(config.job_input.max_bytes, 0);
     }
 
-    /// `"/"` as an allowed input directory would make every file on the Runner
-    /// host a valid job input, so the configuration is refused.
-    /// Verifies: SRS-RES-001
+    /// Path inputs were dropped in contract 3.0: the old `job_input.allowed_dirs`
+    /// configuration no longer loads, so a stale file is refused at startup
+    /// instead of silently ignoring the operator's intent (#58).
+    /// Verifies: SRS-FUNC-002
     #[test]
-    fn the_host_root_is_never_an_allowed_input_directory() {
-        let err = load_yaml("binary:\n  path: /bin/app\njob_input:\n  allowed_dirs:\n    - /\n")
-            .expect_err("`/` must be refused");
+    fn old_job_input_allowed_dirs_config_is_refused() {
+        let err = load_yaml(
+            "binary:\n  path: /bin/app\njob_input:\n  allowed_dirs:\n    - /data/inputs\n",
+        )
+        .expect_err("allowed_dirs must be refused");
         assert!(format!("{err:#}").contains("allowed_dirs"), "{err:#}");
-        // A binary directly in `/` leaves `/` as the default allowed directory.
-        assert!(load_yaml("binary:\n  path: /app\n").is_err());
     }
 
     /// The container settings default to no network, no capabilities and
@@ -1400,7 +1372,7 @@ runner_hardware:
             "hardware:\n  type: cpu\n  core_count: 4\n",
             "docker:\n  container:\n    memory: 1024\n",
             "output_limits:\n  max_stdout: 1024\n",
-            "job_input:\n  allowed_dirs: []\n  allow: []\n",
+            "job_input:\n  max_bytes: 1024\n  allow: []\n",
             "tls:\n  cert: a.pem\n  key: b.pem\n  ca: c.pem\n",
             "docs:\n  dir: ./docs\n",
             "nonsense: 1\n",

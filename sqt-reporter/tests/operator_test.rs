@@ -41,6 +41,7 @@ fn version() -> VersionResponse {
         os: "linux".into(),
         toolchain_versions: std::collections::HashMap::new(),
         max_concurrent_jobs: None,
+        max_input_bytes: 64 * 1024 * 1024,
     }
 }
 
@@ -282,7 +283,7 @@ async fn log_of_operations(filter: &str) -> String {
     client.get_version().await.unwrap();
     let request: JobRequest = serde_json::from_value(serde_json::json!({
         "use_case": "regression",
-        "input": {"dataset": "payload-marker-42"},
+        "input": {"encoding": "utf8", "data": "payload-marker-42"},
     }))
     .unwrap();
     client.submit_job(&request).await.unwrap();
