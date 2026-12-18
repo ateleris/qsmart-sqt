@@ -50,6 +50,7 @@ fn job_status(job_id: String, cancelled: bool) -> JobStatusResponse {
         output: None,
         asan_findings: None,
         profile: None,
+        tool_errors: Vec::new(),
     }
 }
 
@@ -222,6 +223,7 @@ fn tooling_job_status(job_id: String, primary_done: bool) -> JobStatusResponse {
         output: None,
         asan_findings: None,
         profile: None,
+        tool_errors: Vec::new(),
     }
 }
 

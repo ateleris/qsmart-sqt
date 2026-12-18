@@ -136,6 +136,7 @@ async fn mock_status(
         output: None,
         asan_findings: None,
         profile: None,
+        tool_errors: Vec::new(),
     })
 }
 

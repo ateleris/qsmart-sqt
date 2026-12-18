@@ -45,9 +45,6 @@ impl Collector for Valgrind {
             TOOL_TIMEOUT,
             ctx.tool_config.valgrind_nofile_limit,
         )?;
-        let Some(leaks) = leaks else {
-            return Ok(Collected::new());
-        };
         tracing::info!(leaked_bytes = leaks, "valgrind complete");
         #[expect(
             clippy::cast_possible_truncation,

@@ -13,7 +13,7 @@ use std::{
 };
 
 use sqt_types::{
-    AsanFinding, JobMetrics, JobOutput, JobRequest, JobStatus, MeasurementMode, Profile,
+    AsanFinding, JobMetrics, JobOutput, JobRequest, JobStatus, MeasurementMode, Profile, ToolError,
     WorkloadType,
 };
 use tokio::sync::RwLock;
@@ -54,6 +54,9 @@ pub struct JobState {
     pub asan_findings: Option<Vec<AsanFinding>>,
     /// The profile of a `gprof` job, once it has run.
     pub profile: Option<Profile>,
+    /// The measurement tools that could not measure this job (#160), each
+    /// with the reason its metrics are `null`; empty when every tool worked.
+    pub tool_errors: Vec<ToolError>,
     /// Set to cancel the job while it runs (#63); its steps watch it.
     pub cancel: Arc<AtomicBool>,
 }
@@ -77,6 +80,7 @@ impl JobState {
             output: None,
             asan_findings: None,
             profile: None,
+            tool_errors: Vec::new(),
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }

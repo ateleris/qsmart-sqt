@@ -31,8 +31,7 @@ pub(crate) enum LeakOutcome {
 }
 
 /// Run valgrind memcheck on the binary and return the total number of
-/// leaked bytes, or `None` when the leak measurement is not trustworthy
-/// (the binary exited non-zero or died on a fatal signal under Valgrind).
+/// leaked bytes.
 ///
 /// The binary is invoked exactly as in a normal run (#149): the same
 /// arguments, input delivery (`stdin`, `arg` or `env:VAR`), environment and
@@ -42,8 +41,11 @@ pub(crate) enum LeakOutcome {
 /// # Errors
 ///
 /// Returns an error, so the metric is reported as `null` instead of `0`
-/// (backlog F-M1, SRS-REL-002), when the container cannot run valgrind or when
-/// its XML report is missing or does not show a finished run.
+/// (backlog F-M1, SRS-REL-002) and the error's reason becomes a `tool_errors`
+/// entry (#160), when the container cannot run valgrind, when its XML report
+/// is missing or does not show a finished run, or when the measurement is not
+/// trustworthy (the binary exited non-zero or died on a fatal signal under
+/// Valgrind).
 pub fn collect(
     image: &str,
     binary_config: &BinaryConfig,
@@ -51,7 +53,7 @@ pub fn collect(
     workspace: &Path,
     timeout: Duration,
     nofile_limit: Option<u64>,
-) -> Result<Option<f64>> {
+) -> Result<f64> {
     let spec = valgrind_spec(image, binary_config, input, workspace, timeout, nofile_limit);
 
     // The binary's exit code under Valgrind is checked too (#149): Valgrind
@@ -65,14 +67,14 @@ pub fn collect(
     let xml = std::fs::read_to_string(&xml_path).context("valgrind: failed to read XML output")?;
 
     match leak_outcome(output.exit_code, &xml)? {
-        LeakOutcome::Measured(bytes) => Ok(Some(bytes)),
+        LeakOutcome::Measured(bytes) => Ok(bytes),
         LeakOutcome::Untrustworthy(reason) => {
             tracing::warn!(
                 reason = %reason,
                 exit_code = output.exit_code,
                 "valgrind: the leak measurement is not trustworthy; memory.leaks_bytes is null"
             );
-            Ok(None)
+            Err(anyhow::anyhow!("valgrind: {reason}"))
         }
     }
 }

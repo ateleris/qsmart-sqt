@@ -85,6 +85,8 @@ pub struct Prepared {
 pub struct RawRun {
     /// Values and evidence returned by the registered collectors that ran.
     collected: Vec<Collected>,
+    /// Tools that could not measure, with the reason their metrics are `null`.
+    tool_errors: Vec<sqt_types::ToolError>,
 }
 
 impl DockerExecutor {
@@ -445,8 +447,8 @@ impl LifecycleBackend for DockerExecutor {
             sonar_cache: &self.sonar_cache,
             file_keys: &self.file_keys,
         };
-        let collected = collectors::run_collectors(collectors::builtin(), &context)?;
-        Ok(RawRun { collected })
+        let (collected, tool_errors) = collectors::run_collectors(collectors::builtin(), &context)?;
+        Ok(RawRun { collected, tool_errors })
     }
 
     /// Phase 3: map the collectors' values into the `JobMetrics` DTO and
@@ -455,6 +457,7 @@ impl LifecycleBackend for DockerExecutor {
     /// Consumes `RawRun` by value as the terminal owner of the run's output.
     fn collect(&self, ctx: &JobContext, raw: Self::RawRun) -> Result<ExecutionOutcome> {
         let metrics = collectors::metrics_from_collected(&raw.collected)?;
+        let tool_errors = raw.tool_errors;
         let mut asan_findings = None;
         let mut profile = None;
         let mut run_output = None;
@@ -476,7 +479,7 @@ impl LifecycleBackend for DockerExecutor {
         let output =
             Some(output_capture::build_job_output(output_type, &stdout, result_consistent));
 
-        Ok(ExecutionOutcome { metrics, output, asan_findings, profile })
+        Ok(ExecutionOutcome { metrics, output, asan_findings, profile, tool_errors })
     }
 
     /// Tool containers run as root and leave root-owned files in the job's
@@ -753,7 +756,7 @@ fn instrumentation_flags(instrumentation: &Instrumentation) -> &'static [&'stati
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::collectors::instrumentation_tool;
+    use crate::collectors::{ToolResult, instrumentation_tool};
     use sqt_types::MeasurementMode;
 
     /// Whether the job `err` ends is a timeout (`TIMEOUT`, status `timed_out`).
@@ -945,6 +948,7 @@ mod tests {
                         result_consistent: true,
                     }),
                 }],
+                tool_errors: Vec::new(),
             };
             let outcome = executor.collect(&ctx, raw).unwrap();
             let output = outcome.output.expect("a finished job has an output block");
@@ -965,32 +969,49 @@ mod tests {
         }
     }
 
-    /// Verifies: SRS-REL-003
-    #[test]
-    fn a_tool_failing_after_a_clean_run_fails_the_job_and_after_a_failed_run_does_not() {
-        let broken = || -> Result<u64> { anyhow::bail!("no leak summary") };
-        let err = instrumentation_tool(true, "valgrind", broken()).unwrap_err();
-        let error = super::super::job_error(&err);
-        assert_eq!(error.code, sqt_types::JobErrorCode::ToolError);
-        assert_eq!(error.details.unwrap()["tool"], "valgrind");
-        assert!(instrumentation_tool(false, "valgrind", broken()).unwrap().is_none());
-        assert_eq!(instrumentation_tool(true, "valgrind", Ok(3)).unwrap(), Some(3));
-    }
-
-    /// A tool that exceeds its own time bound reports its metric as null; it
-    /// does not fail the job with `TOOL_ERROR` (contract, `timeout_secs`,
-    /// #149).
+    /// A broken tool leaves its metric null with a reason, whether the binary
+    /// ran cleanly or not; it no longer fails the job with `TOOL_ERROR`
+    /// (#160).
     /// Verifies: SRS-REL-002, SRS-REL-003
     #[test]
-    fn a_tool_timeout_is_a_null_metric_not_a_tool_error() {
+    fn a_broken_tool_is_a_null_metric_with_a_reason_not_a_job_failure() {
+        let broken = || -> Result<u64> { anyhow::bail!("no leak summary") };
+        let reason = match instrumentation_tool(true, "valgrind", broken()).unwrap() {
+            ToolResult::Unavailable(reason) => reason,
+            other @ ToolResult::Measured(_) => {
+                panic!("expected an unavailable metric, got {other:?}")
+            }
+        };
+        assert!(reason.contains("no leak summary"), "{reason}");
+        assert!(matches!(
+            instrumentation_tool(false, "valgrind", broken()).unwrap(),
+            ToolResult::Unavailable(_)
+        ));
+        assert_eq!(instrumentation_tool(true, "valgrind", Ok(3)).unwrap(), ToolResult::Measured(3));
+    }
+
+    /// A tool that exceeds its own time bound reports its metric as null with
+    /// a reason; it does not fail the job (contract, `timeout_secs`, #149,
+    /// #160).
+    /// Verifies: SRS-REL-002, SRS-REL-003
+    #[test]
+    fn a_tool_timeout_is_a_null_metric_with_a_reason() {
         let timed_out = || -> Result<u64> {
             Err(anyhow::Error::new(crate::docker::ContainerTimedOut {
                 container: "sqt-1".into(),
                 timeout: Duration::from_mins(10),
             }))
         };
-        assert_eq!(instrumentation_tool(true, "valgrind", timed_out()).unwrap(), None);
-        assert_eq!(instrumentation_tool(false, "lcov", timed_out()).unwrap(), None);
+        for ran_ok in [true, false] {
+            match instrumentation_tool(ran_ok, "valgrind", timed_out()).unwrap() {
+                ToolResult::Unavailable(reason) => {
+                    assert!(reason.contains("timed out"), "{reason}");
+                }
+                other @ ToolResult::Measured(_) => {
+                    panic!("expected an unavailable metric, got {other:?}");
+                }
+            }
+        }
     }
 
     /// The `SonarQube` project key is per-project in build mode (#149): the
@@ -1287,9 +1308,13 @@ mod tests {
             super::super::job_error(&err).code == sqt_types::JobErrorCode::Cancelled,
             "{err:#}"
         );
-        // Without a cancel, a tool failing after a failed run stays a warning.
+        // Without a cancel, a tool failing after a failed run leaves a null
+        // metric with its reason.
         let broken = || -> Result<u64> { anyhow::bail!("no leak summary") };
-        assert!(instrumentation_tool(false, "valgrind", broken()).unwrap().is_none());
+        assert!(matches!(
+            instrumentation_tool(false, "valgrind", broken()).unwrap(),
+            ToolResult::Unavailable(_)
+        ));
     }
 
     /// A Runner without a run image refuses jobs at submission with

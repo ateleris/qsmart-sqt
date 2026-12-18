@@ -31,6 +31,7 @@ type Submitted = Arc<Mutex<Vec<JobRequest>>>;
 
 /// How the mock Runner answers.
 #[derive(Clone, Copy)]
+#[expect(clippy::struct_excessive_bools, reason = "the mock's switches are independent behaviours")]
 struct Behaviour {
     /// Return code of the primary job.
     primary_return_code: i64,
@@ -38,6 +39,8 @@ struct Behaviour {
     valgrind_fails: bool,
     /// `memory.leaks_bytes` reported by the Valgrind job.
     leaked_bytes: i64,
+    /// The Valgrind job completes with a `tool_errors` entry and null metric.
+    valgrind_tool_error: bool,
     /// The primary job ends as `timed_out`.
     primary_times_out: bool,
     /// The Valgrind job ends as `timed_out`.
@@ -54,6 +57,7 @@ const OK: Behaviour = Behaviour {
     primary_return_code: 0,
     valgrind_fails: false,
     leaked_bytes: 0,
+    valgrind_tool_error: false,
     primary_times_out: false,
     valgrind_times_out: false,
     refused: &[],
@@ -145,10 +149,22 @@ fn job_status(job_id: String, behaviour: Behaviour) -> JobStatusResponse {
     } else {
         JobStatus::Complete
     };
+    let tool_errors = if valgrind && behaviour.valgrind_tool_error {
+        vec![sqt_types::ToolError {
+            tool: "valgrind".to_string(),
+            reason: "valgrind: failed to read XML output".to_string(),
+        }]
+    } else {
+        Vec::new()
+    };
     let metrics = if valgrind {
         JobMetrics {
             return_code: Some(0),
-            memory_leaks_bytes: Some(behaviour.leaked_bytes),
+            memory_leaks_bytes: if behaviour.valgrind_tool_error {
+                None
+            } else {
+                Some(behaviour.leaked_bytes)
+            },
             ..Default::default()
         }
     } else if job_id == "asan" {
@@ -185,10 +201,10 @@ fn job_status(job_id: String, behaviour: Behaviour) -> JobStatusResponse {
         error: match status {
             JobStatus::Failed => {
                 let mut error = sqt_types::JobError::new(
-                    sqt_types::JobErrorCode::ToolError,
+                    sqt_types::JobErrorCode::InfrastructureError,
                     "valgrind container exited unexpectedly",
                 );
-                error.details = Some(serde_json::from_str(r#"{"tool":"valgrind"}"#).unwrap());
+                error.details = Some(serde_json::from_str(r#"{"stage":"valgrind"}"#).unwrap());
                 Some(error)
             }
             JobStatus::TimedOut => Some(sqt_types::JobError::new(
@@ -203,6 +219,7 @@ fn job_status(job_id: String, behaviour: Behaviour) -> JobStatusResponse {
         output: None,
         asan_findings: None,
         profile: None,
+        tool_errors,
     }
 }
 
@@ -314,6 +331,51 @@ async fn a_failed_valgrind_job_is_an_infrastructure_error() {
     let result = run(&url, LEAK_SPEC).await;
 
     assert_eq!(result.outcome, specs::OutcomeKind::InfraError);
+}
+
+/// A broken measurement tool completes the tooling job with a null metric and
+/// a `tool_errors` entry (#160): the constraint on it fails naming the tool
+/// and reason (SRS-REL-002), and the spec carries the tool error for the
+/// report.
+/// Verifies: SRS-REL-002, SRS-REL-003
+#[tokio::test]
+async fn a_valgrind_tool_error_fails_the_leak_constraint_naming_tool_and_reason() {
+    let submitted = Submitted::default();
+    let url = spawn_runner(submitted.clone(), Behaviour { valgrind_tool_error: true, ..OK }).await;
+
+    let result = run(&url, LEAK_SPEC).await;
+
+    assert_eq!(result.outcome, specs::OutcomeKind::Fail);
+    let leak = leak_outcome(&result);
+    assert!(!leak.passed);
+    assert!(leak.message.contains("valgrind"), "names the tool: {}", leak.message);
+    assert!(
+        leak.message.contains("failed to read XML output"),
+        "names the reason: {}",
+        leak.message
+    );
+    assert_eq!(result.tool_errors.len(), 1);
+    assert_eq!(result.tool_errors[0].tool, "valgrind");
+    assert!(result.tool_errors[0].reason.contains("failed to read XML output"));
+
+    // A spec that only requested the instrumentation cannot get its evidence
+    // either: it fails, naming the tool and reason.
+    let requested = run(
+        &url,
+        "requirement_uid: REQ-VG\nuse_case: regression\ninstrumentation:\n  - valgrind\n\
+         constraints:\n  - metric: return_code\n    operator: eq\n    value: 0\n",
+    )
+    .await;
+    assert_eq!(requested.outcome, specs::OutcomeKind::Fail);
+    assert!(
+        requested
+            .outcomes
+            .iter()
+            .any(|o| o.message.contains("valgrind")
+                && o.message.contains("failed to read XML output")),
+        "{:?}",
+        requested.outcomes.iter().map(|o| &o.message).collect::<Vec<_>>()
+    );
 }
 
 /// Verifies: SRS-FUNC-005

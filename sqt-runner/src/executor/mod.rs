@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use base64::Engine as _;
 use sqt_types::{
     AsanFinding, HardwareInfo, InputEncoding, JobError, JobErrorCode, JobInput, JobMetrics,
-    JobOutput, JobRequest, Profile,
+    JobOutput, JobRequest, Profile, ToolError,
 };
 
 pub mod docker;
@@ -64,6 +64,10 @@ pub struct ExecutionOutcome {
     pub asan_findings: Option<Vec<AsanFinding>>,
     /// The profile of a `gprof` job.
     pub profile: Option<Profile>,
+    /// The measurement tools that could not measure this job (#160): each
+    /// names the tool and why the metrics it reports are `null`. Empty when
+    /// every tool worked. A failed tool never fails the job.
+    pub tool_errors: Vec<ToolError>,
 }
 
 /// Bound on the binary's runs when the request gives no `timeout_secs`.
@@ -111,24 +115,6 @@ impl std::fmt::Display for BinaryNotRun {
 
 impl std::error::Error for BinaryNotRun {}
 
-/// The tool of the job's instrumentation failed after the binary ran (#65):
-/// the job ends `failed` with `TOOL_ERROR`, `details.tool` naming the tool.
-#[derive(Debug)]
-pub struct ToolFailed {
-    /// The tool, e.g. `valgrind`.
-    pub tool: &'static str,
-    /// What went wrong.
-    pub message: String,
-}
-
-impl std::fmt::Display for ToolFailed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} failed: {}", self.tool, self.message)
-    }
-}
-
-impl std::error::Error for ToolFailed {}
-
 /// Whether `error` is a container that outlasted its time bound (#149): a
 /// job run then ends `timed_out`, a compile fails as `EXECUTION_ERROR`, and a
 /// measurement tool reports its metric as `null`.
@@ -153,11 +139,6 @@ pub fn job_error(error: &anyhow::Error) -> JobError {
             || cause.is::<crate::docker::OutputLimitExceeded>()
         {
             return JobError::new(JobErrorCode::ExecutionError, message);
-        }
-        if let Some(tool) = cause.downcast_ref::<ToolFailed>() {
-            let mut details = sqt_types::ErrorDetails::new();
-            details.insert("tool".into(), tool.tool.into());
-            return JobError { code: JobErrorCode::ToolError, message, details: Some(details) };
         }
     }
     JobError::new(JobErrorCode::InfrastructureError, message)

@@ -41,7 +41,7 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
 
 | Crate | Role |
 |-------|------|
-| **`sqt-types`** | Shared DTOs — the `job-api.openapi.yaml` contract expressed in Rust (`JobRequest`, `JobStatusResponse`, `JobMetrics`, `JobOutput`, `HardwareInfo`, `VersionResponse`, `DocsResponse`, `HealthResponse`, `ErrorResponse`). Response DTOs use `#[serde(deny_unknown_fields)]` (SRS-IF-007). |
+| **`sqt-types`** | Shared DTOs — the `job-api.openapi.yaml` contract expressed in Rust (`JobRequest`, `JobStatusResponse` with required `tool_errors`, `ToolError`, `JobMetrics`, `JobOutput`, `HardwareInfo`, `VersionResponse`, `DocsResponse`, `HealthResponse`, `ErrorResponse` with `QUEUE_FULL`/`DOCS_UNAVAILABLE`). Response DTOs use `#[serde(deny_unknown_fields)]` (SRS-IF-007). |
 | **`sqt-reporter`** | The client CLI (the SRS "Orchestrator"): loads config + specs, runs the session protocol, submits/polls jobs, evaluates constraints, computes accuracy/precision client-side, writes reports + traceability + QDP. |
 | **`sqt-runner`** | The reference SQT Runner: an `axum` server that executes the binary-under-test in Docker tool containers and measures it. Also ships `bin/test_binary.rs`, a configurable fixture. |
 
@@ -153,7 +153,12 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   (SRS-IF-003, SRS-REL-003). A job that stays non-terminal past its bound (its
   queue wait, or the safety bound for a running job) is returned as a
   `JobWaitExpired`, so the orchestrator can cancel it on the Runner (#115).
-  Redirects are not followed: the client contacts
+  A submission refused with 429 `QUEUE_FULL` (full Runner queue, #160) waits the
+  `Retry-After` seconds (or the retry back-off when the header is absent), capped
+  at 60 s, logs each wait at info level and resubmits; the waits do not count
+  against `retry_max`, and past `runner.job_safety_timeout_secs` the submission
+  fails with a message that the Runner's job queue stayed full (keeping the
+  Runner's `QUEUE_FULL` code). Redirects are not followed: the client contacts
   only the configured Runner URL (SRS-RES-002). Responses are validated against
   the contract's closed objects and enums (deserialisation), `JobMetrics`
   requires every contract key (a missing key is an error, `null` is "not
@@ -184,8 +189,14 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   and polls the
   jobs concurrently, holding a permit from submit to completion under a bound
   that is the configured `max_concurrent_jobs` lowered to the Runner's declared
-  `max_concurrent_jobs` (SRS-PERF-001/002), then evaluates; INFRA_ERROR outcome category,
-  including a failed submit, that does not abort the run (SRS-OPS-006); after a
+  `max_concurrent_jobs` (default 8, SRS-PERF-001/002), then evaluates; INFRA_ERROR outcome category,
+  including a failed submit, that does not abort the run (SRS-OPS-006); a tool
+  that failed or timed out leaves its metrics null and a `tool_errors` entry on
+  the job response: a constraint on such a null metric fails naming the tool and
+  reason and the tool errors are recorded per spec in report.json and the PDF
+  (#160); a `GET /api/v1/docs` 503 `DOCS_UNAVAILABLE` stops the run before any
+  job with the message "the Runner's requirement documents are unavailable: …"
+  and the blocked-run report (exit 1), as pre-flight fails too (#160); after a
   successful primary job, one tooling job per instrumentation a spec needs
   (valgrind, asan, gprof, coverage), and NOT_SUPPORTED for one the Runner
   refuses at submission (400 VALIDATION_ERROR); a spec without a `return_code`
@@ -291,7 +302,7 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   sanitised evidence names get a numeric suffix so the manifest has no
   duplicate ids, and a run directory ends with a `COMPLETE` marker (run id +
   manifest SHA-256) written last and only when every output was written;
-  `Report` (schema 3.1, #158/#161) with run id, manifest, per-spec evidence ids and
+  `Report` (schema 3.2, #158/#160/#161) with run id, manifest, per-spec evidence ids and
   workload type, specification and requirement counts (cancelled and
   not-supported counted apart), and
   provenance (SRS-DATA-001/003) carrying the SQT build stamp (`sqt_version`:
@@ -306,7 +317,8 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   (SRS-FUNC-009, #158); `target.result_consistent` is taken from the primary job
   response and combined over the requirement's jobs (all true → true, any false →
   false, otherwise null), so a tooling or unavailable-metric outcome cannot hide
-  it (SRS-REL-004); a failed evidence or
+  it (SRS-REL-004); per-spec `tool_errors` (the tools that could not measure and
+  why, #160) are serialized when present and printed in the PDF; a failed evidence or
   output write is an infrastructure failure collected in
   `summary.output_errors`, which fails the gate (exit 1, or 2 if interrupted)
   while the remaining outputs are still written (#157); JSON + PDF (`printpdf`,
@@ -370,15 +382,18 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   `spawn_blocking`. A job's working directory is removed when it finishes, and
   only the newest `max_finished_jobs` finished jobs are kept (default 1000).
   The waiting queue is bounded by `max_queued_jobs` (default 64, counted under
-  the store lock): a submission beyond it is refused with 500 `INTERNAL_ERROR`,
-  the closest response the contract defines for `POST /api/v1/jobs` (no
-  429/503 there, #146). `timeout_secs` is validated against `max_timeout_secs`
+  the store lock): a submission beyond it is refused with **429 `QUEUE_FULL`**
+  and a `Retry-After` header in seconds (1 s), creating no job (#146, #160).
+  `timeout_secs` is validated against `max_timeout_secs`
   (default 86400, 24 h) at submission; job deadlines use checked arithmetic, so
   a huge value cannot panic. `GET /api/v1/docs` caches the scanned, encoded
   response and rebuilds it when a file's size or mtime or the directory listing
   changes (#146); `.sdoc` is matched in any letter case and symbolic links to
   files are followed, a link that cannot be resolved being logged and skipped
-  (#147). A refused submission answers an `ErrorResponse`: an unreadable
+  (#147). A configured docs directory that is missing or cannot be read answers
+  503 `DOCS_UNAVAILABLE` (distinct from the valid 200 empty set of a Runner with
+  no docs directory or an empty one, #158), while `/health` keeps saying
+  `degraded` (#160). A refused submission answers an `ErrorResponse`: an unreadable
   or oversized body is 400 `VALIDATION_ERROR` or 413 `PAYLOAD_TOO_LARGE`,
   `timeout_secs: 0` or above the maximum and an out-of-range `repetitions` are
   400, and an instrumentation the backend cannot provide is 400 (SRS-FUNC-005,
@@ -488,9 +503,11 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   configured, or not selected by the job's instrumentation, leaves its metrics
   `null`. A tool that did not complete
   (non-zero exit, no finished valgrind run, no source for cppcheck) also
-  reports `null`, never `0`; a tool that exceeds its own time bound reports
-  `null` too, not `TOOL_ERROR`, and a compile timeout is `EXECUTION_ERROR`
-  (#149). Static analysis and SonarQube depend only on the analysed content, so
+  reports `null`, never `0`; a tool that exceeds its own time bound or fails
+  leaves its metrics `null` and a `tool_errors` entry naming the tool and the
+  reason on the job response (the job still completes; `TOOL_ERROR` is gone,
+  #149, #160), and a compile timeout is `EXECUTION_ERROR` (#149). Static
+  analysis and SonarQube depend only on the analysed content, so
   their result is cached (`tools::analysis_cache`) and reused in every later
   job: cppcheck is keyed on the SHA-256 of the whole directory tree plus the
   image, SonarQube on the project key plus the analysed file's content hash.
@@ -539,7 +556,9 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
 Single `lib.rs` with all shared DTOs and their tests pinning wire names (e.g. the
 six `WorkloadType` values, sent in the `use_case` field, and the five closed
 `OutputType` values, which `WorkloadType::output_type()` maps each workload type
-to, #53). The DTOs are the single
+to, #53). Contract 3.0 adds `JobStatusResponse.tool_errors` (required; `ToolError
+{tool, reason}`, closed) and the `ErrorCode` values `QUEUE_FULL` and
+`DOCS_UNAVAILABLE`, and removes `JobErrorCode::TOOL_ERROR` (#160). The DTOs are the single
 source of truth shared by both sides; there is intentionally no per-crate
 duplication. Every response/request DTO is closed (`deny_unknown_fields`), and
 `JobMetrics` requires all contract keys on the wire (an explicit `null` is
@@ -642,8 +661,9 @@ is not a timeout), and container create/start-up remains charged to
 caches key on the whole analysed directory / project key, file hashes are
 cached per `(path, size, mtime)` and computed only when configured; build
 outputs are reused per content hash; throughput sums every run's item count;
-a tool timeout is a `null` metric; a compile timeout is `EXECUTION_ERROR`.
-`return_code` stays the last repetition's only (contract decision).
+a tool failure or timeout is a `null` metric with a `tool_errors` entry (#160);
+a compile timeout is `EXECUTION_ERROR`. `return_code` stays the last
+repetition's only (contract decision).
 
 **Runner auth and configuration hardening (#147).** Unknown keys are refused,
 the token is trimmed and compared in constant time, the real router is tested
@@ -670,9 +690,9 @@ restart.
 **Runner resource bounds (#146).** Captured output, the waiting queue, the
 largest job timeout and the HTTP connection limits are bounded; logs carry
 output digests instead of the text; `/docs` is cached by file listing, size and
-mtime. A full queue is refused with 500 `INTERNAL_ERROR`, the closest response
-the contract defines for `POST /api/v1/jobs` (it defines no 429/503 there);
-defining one would be a contract change. `sqt-runner` tests cite SRS-RES-003.
+mtime. A full queue is refused with 429 `QUEUE_FULL` and `Retry-After` (#160);
+the Reporter waits and resubmits under the job safety bound. `sqt-runner` tests
+cite SRS-RES-003.
 
 **Known limitations of `v0.1.0`**, recorded in the SRelD and carried into SW-1:
 - Runner responses are validated against the contract's closed objects, required
@@ -766,8 +786,22 @@ bounds and formats with a schema violation (`INFRA_ERROR`); and the drift guard
 checks property names, `required`, types, nullability and closed objects for
 every DTO. Inline job input (#58) has since replaced the orphan `JobInput`
 union with the inline `encoding` + `data` form, dropped path inputs and added
-`max_input_bytes` to `VersionResponse`; the
-429/`DOCS_UNAVAILABLE`/tool-null encoding (#160) remain later contract tasks.
+`max_input_bytes` to `VersionResponse`; #160 completed the 429 `QUEUE_FULL`,
+503 `DOCS_UNAVAILABLE` and tool-null (`tool_errors`) behaviour in contract 3.0.
+
+**Contract behaviour (#160, contract 3.0):** fixed — a full Runner queue answers
+429 `QUEUE_FULL` with `Retry-After` (no job created) and the Reporter waits and
+resubmits outside `retry_max`, bounded by `job_safety_timeout_secs`; a broken or
+timed-out measurement tool leaves its metrics `null` and a `tool_errors` entry
+(the job completes, `TOOL_ERROR` is removed) and a constraint on such a metric
+fails naming the tool and reason, with `tool_errors` per spec in report.json and
+the PDF (report schema 3.2); a missing configured docs directory answers 503
+`DOCS_UNAVAILABLE` (valid 200 empty list unchanged) and stops run and preflight
+with a clear message before any job, writing the blocked-run report (exit 1);
+and the contract text now states the Reporter's default 8 jobs in flight, the
+4 h safety timeout and what happens at it, body size bounds, the nearest-rank
+percentile estimator, tooling jobs only after primary rc 0, the complete RFC
+8785 checksum summary and a real example checksum.
 
 **Dependencies:** cargo-audit reports no vulnerability and no warning (R-7
 fixed: `chrono` replaced by `jiff`, the YAML parser by the pure-Rust

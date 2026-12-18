@@ -25,11 +25,10 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use sqt_types::{AsanFinding, Instrumentation, JobMetrics, JobRequest, Profile};
+use sqt_types::{AsanFinding, Instrumentation, JobMetrics, JobRequest, Profile, ToolError};
 
 use crate::{
     config::{BinaryConfig, BuildConfig, ToolConfig},
-    executor::ToolFailed,
     tools::analysis_cache::{AnalysisCache, FileKeyCache},
 };
 
@@ -126,16 +125,17 @@ impl<'a> Configured<'a> {
 /// How a collector's failure maps onto the job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureMode {
-    /// A failure leaves the collector's metrics `null` and logs `what` as a
-    /// warning. A cancelled job still ends `cancelled`.
+    /// A failure leaves the collector's metrics `null`, logs `what` as a
+    /// warning and records a `tool_errors` entry naming the collector and the
+    /// reason (#160). A cancelled job still ends `cancelled`.
     NullMetric {
         /// Warning prefix, e.g. `"binary_size failed"`.
         what: &'static str,
     },
-    /// A tool of the job's own instrumentation: after a successful run of the
-    /// binary its failure fails the job with `TOOL_ERROR` (`details.tool` is
-    /// the collector's name); after a failed run, or when the container
-    /// exceeds its time bound, its metric is `null` (#65, #149).
+    /// A tool of the job's own instrumentation: its failure leaves the
+    /// metrics it reports `null` and records a `tool_errors` entry naming the
+    /// collector and the reason; the job still completes (#65, #149, #160).
+    /// A cancellation propagates, even after a failed primary run.
     Instrumentation,
     /// A failure fails the job: used by the timed runs the job consists of.
     FailJob,
@@ -254,8 +254,8 @@ pub struct CollectorContext<'a> {
 /// it once in [`builtin`]; nothing else in the Runner changes for a collector
 /// that reports existing `JobMetrics` names. See `sqt-runner/EXTENDING.md`.
 pub trait Collector: Send + Sync {
-    /// Unique name, logged and used as `details.tool` of a `TOOL_ERROR` for
-    /// [`FailureMode::Instrumentation`].
+    /// Unique name, logged and recorded as `ToolError.tool` when the
+    /// collector fails and leaves its metrics `null` (#160).
     fn name(&self) -> &'static str;
 
     /// Which jobs the collector runs for.
@@ -273,7 +273,8 @@ pub trait Collector: Send + Sync {
     /// # Errors
     ///
     /// Returns an error when the measurement fails; [`FailureMode`] decides
-    /// whether that leaves the metrics `null` or fails the job.
+    /// whether that leaves the metrics `null` with a `tool_errors` entry or
+    /// fails the job.
     fn collect(&self, ctx: &CollectorContext<'_>) -> Result<Collected>;
 
     /// Whether the collector applies to this job and all its [`Need`]s are
@@ -287,12 +288,20 @@ pub trait Collector: Send + Sync {
     }
 }
 
+/// What one collector contributed: its values (when it succeeded) and/or the
+/// tool error that explains why its metrics are `null`.
+struct Handled {
+    collected: Option<Collected>,
+    tool_error: Option<ToolError>,
+}
+
 /// Run every collector in `registry` that applies to `ctx`, in order, mapping
-/// each failure through its [`FailureMode`].
+/// each failure through its [`FailureMode`]. Returns the collected values and
+/// the per-tool errors of the tools that could not measure (#160).
 ///
 /// The timed-runs collector must come first: its `return_code` sets whether
-/// the binary ran cleanly, which the instrumentation collectors need to map a
-/// failure of their tool (#65).
+/// the binary ran cleanly, which the instrumentation collectors use to report
+/// a tool failure after a failed run (#65).
 ///
 /// # Errors
 ///
@@ -301,24 +310,28 @@ pub trait Collector: Send + Sync {
 pub fn run_collectors(
     registry: &[Box<dyn Collector>],
     ctx: &CollectorContext<'_>,
-) -> Result<Vec<Collected>> {
+) -> Result<(Vec<Collected>, Vec<ToolError>)> {
     let configured = Configured::new(ctx.tool_config, ctx.build_config);
     let mut ran_ok = false;
     let mut collected = Vec::new();
+    let mut tool_errors = Vec::new();
     for collector in registry {
         if !collector.applies(&ctx.request.instrumentation, &configured) {
             continue;
         }
         let result = collector.collect(ctx);
-        let outcome = handle_result(collector.name(), collector.failure(), ran_ok, result)?;
-        if let Some(values) = outcome {
+        let handled = handle_result(collector.name(), collector.failure(), ran_ok, result)?;
+        if let Some(values) = handled.collected {
             if let Some(value) = values.metrics.get("return_code") {
                 ran_ok = *value == MetricValue::Int(0);
             }
             collected.push(values);
         }
+        if let Some(error) = handled.tool_error {
+            tool_errors.push(error);
+        }
     }
-    Ok(collected)
+    Ok((collected, tool_errors))
 }
 
 /// Apply the [`FailureMode`] of `collector` to the result of its `collect`.
@@ -327,58 +340,93 @@ fn handle_result(
     failure: FailureMode,
     ran_ok: bool,
     result: Result<Collected>,
-) -> Result<Option<Collected>> {
+) -> Result<Handled> {
     match failure {
-        FailureMode::Instrumentation => instrumentation_tool(ran_ok, collector, result),
-        FailureMode::FailJob => result.map(Some),
+        FailureMode::Instrumentation => match instrumentation_tool(ran_ok, collector, result)? {
+            ToolResult::Measured(values) => {
+                Ok(Handled { collected: Some(values), tool_error: None })
+            }
+            ToolResult::Unavailable(reason) => Ok(Handled {
+                collected: None,
+                tool_error: Some(ToolError { tool: collector.to_string(), reason }),
+            }),
+        },
+        FailureMode::FailJob => {
+            result.map(|values| Handled { collected: Some(values), tool_error: None })
+        }
         FailureMode::NullMetric { what } => match result {
-            Ok(values) => Ok(Some(values)),
+            Ok(values) => Ok(Handled { collected: Some(values), tool_error: None }),
             Err(e) if crate::docker::is_cancelled_error(&e) => Err(e),
             Err(e) => {
-                tracing::warn!("{what}: {e:#}");
-                Ok(None)
+                let reason = format!("{e:#}");
+                tracing::warn!("{what}: {reason}");
+                Ok(Handled {
+                    collected: None,
+                    tool_error: Some(ToolError { tool: collector.to_string(), reason }),
+                })
             }
         },
     }
 }
 
-/// The result of the job's instrumentation tool. After a successful run of
-/// the binary its failure fails the job as [`ToolFailed`]: the job was asked
-/// for that figure and nothing explains its absence (#65). After a failed
-/// run the binary may well have left nothing to read, so the figure is just
-/// missing and the job reports the run's `return_code`.
+/// What an instrumentation tool produced: a value, or the reason its metric
+/// is `null`.
+#[derive(Debug, PartialEq)]
+pub enum ToolResult<T> {
+    /// The tool measured: its value.
+    Measured(T),
+    /// The tool could not measure: its metric is `null` with this reason,
+    /// recorded in `JobStatusResponse.tool_errors` (#160).
+    Unavailable(String),
+}
+
+/// The result of the job's instrumentation tool. A failure leaves the metric
+/// `null` with its reason (#160): after a successful run of the binary the
+/// tool was asked for that figure and nothing explains its absence, after a
+/// failed run the binary may have left nothing to read, and a tool that
+/// outlasted its own time bound has its own bound (contract, `timeout_secs`,
+/// #149). The job still completes in every case.
 ///
 /// # Errors
 ///
-/// Returns the tool's error as [`ToolFailed`] after a successful run of the
-/// binary, or the error unchanged when the tool outlasted its own time bound
-/// is reported as a `null` metric (contract, `timeout_secs`, #149) and a
-/// cancellation is never swallowed, even after a failed primary run (#148).
+/// Returns the error unchanged when the job was cancelled: a cancel that
+/// arrived while the tool ran is never swallowed, even after a failed primary
+/// run (#148).
 pub fn instrumentation_tool<T>(
     ran_ok: bool,
     tool: &'static str,
     result: Result<T>,
-) -> Result<Option<T>> {
+) -> Result<ToolResult<T>> {
     match result {
-        Ok(value) => Ok(Some(value)),
+        Ok(value) => Ok(ToolResult::Measured(value)),
         // A cancel that arrived while the tool ran is never swallowed, even
         // after a failed primary run where the tool's own error is only a
         // warning (#148).
         Err(e) if crate::docker::is_cancelled_error(&e) => Err(e),
         // The contract says a measurement tool that exceeds its own time bound
-        // reports its metric as null, not as a job failure (#149).
+        // reports its metric as null, with the reason (#149, #160).
         Err(e) if crate::executor::is_container_timeout(&e) => {
+            let reason = format!("{e:#}");
             tracing::warn!(
                 tool,
-                error = %format!("{e:#}"),
+                error = %reason,
                 "the tool exceeded its time bound; its metric is null"
             );
-            Ok(None)
+            Ok(ToolResult::Unavailable(reason))
         }
-        Err(e) if ran_ok => Err(ToolFailed { tool, message: format!("{e:#}") }.into()),
+        Err(e) if ran_ok => {
+            let reason = format!("{e:#}");
+            tracing::warn!(tool, error = %reason, "the tool failed; its metric is null");
+            Ok(ToolResult::Unavailable(reason))
+        }
         Err(e) => {
-            tracing::warn!("{tool} failed after a failed run, the job reports no figure: {e:#}");
-            Ok(None)
+            let reason = format!("{e:#}");
+            tracing::warn!(
+                tool,
+                error = %reason,
+                "the tool failed after a failed run, the job reports no figure"
+            );
+            Ok(ToolResult::Unavailable(reason))
         }
     }
 }
@@ -534,9 +582,38 @@ mod tests {
             file_keys: &file_keys,
         };
 
-        let collected = run_collectors(&registry, &ctx).unwrap();
+        let (collected, tool_errors) = run_collectors(&registry, &ctx).unwrap();
+        assert!(tool_errors.is_empty(), "the dummy collector succeeded");
         let metrics = metrics_from_collected(&collected).unwrap();
         assert_eq!(metrics.memory_peak_rss_kb, Some(4242.0));
+    }
+
+    /// A failed measurement tool leaves its metric null and records a
+    /// `tool_errors` entry naming the tool and reason; it does not fail the
+    /// job (#160).
+    /// Verifies: SRS-REL-002, SRS-REL-003
+    #[test]
+    fn a_failed_tool_is_a_null_metric_with_a_tool_error_not_a_job_failure() {
+        let broken = || -> Result<Collected> { anyhow::bail!("no leak summary") };
+        let handled = handle_result("valgrind", FailureMode::Instrumentation, true, broken())
+            .expect("a broken tool must not fail the job");
+        assert!(handled.collected.is_none(), "no value from a broken tool");
+        let error = handled.tool_error.expect("the tool error explains the null metric");
+        assert_eq!(error.tool, "valgrind");
+        assert!(error.reason.contains("no leak summary"), "{}", error.reason);
+
+        let handled = handle_result(
+            "binary_size",
+            FailureMode::NullMetric { what: "binary_size failed" },
+            true,
+            broken(),
+        )
+        .unwrap();
+        assert_eq!(handled.tool_error.expect("a tool error").tool, "binary_size");
+
+        // A cancelled job is never swallowed, even after a failed primary run.
+        let cancelled: Result<Collected> = Err(anyhow::Error::new(crate::docker::Cancelled));
+        assert!(handle_result("valgrind", FailureMode::Instrumentation, false, cancelled).is_err());
     }
 
     /// A metric name that is not a `JobMetrics` field is rejected at the

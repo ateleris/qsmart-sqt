@@ -71,6 +71,7 @@ fn completed_job() -> JobStatusResponse {
         output: None,
         asan_findings: None,
         profile: None,
+        tool_errors: Vec::new(),
     }
 }
 
@@ -125,8 +126,8 @@ async fn spawn_mock_runner_job(
                     match docs {
                         Some(docs) => AJson(docs).into_response(),
                         None => (
-                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                            r#"{"error":{"code":"INTERNAL_ERROR","message":"docs unavailable","timestamp":"2026-01-01T00:00:00Z"}}"#,
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            r#"{"error":{"code":"DOCS_UNAVAILABLE","message":"the Runner's requirement documents are unavailable","timestamp":"2026-01-01T00:00:00Z"}}"#,
                         )
                             .into_response(),
                     }
@@ -283,10 +284,10 @@ async fn runner_side_job_failure_is_recorded_with_the_runners_error() {
     let mut job = completed_job();
     job.status = JobStatus::Failed;
     let mut error = sqt_types::JobError::new(
-        sqt_types::JobErrorCode::ToolError,
+        sqt_types::JobErrorCode::InfrastructureError,
         "binary exited before the first inference",
     );
-    error.details = Some(serde_json::from_str(r#"{"tool":"lcov"}"#).unwrap());
+    error.details = Some(serde_json::from_str(r#"{"stage":"run"}"#).unwrap());
     job.error = Some(error);
     job.metrics = JobMetrics::default();
     let no_docs = sqt_types::DocsResponse { documents: vec![], attachments: vec![] };
@@ -329,14 +330,53 @@ constraints:
     assert_eq!(spec.outcome, specs::OutcomeKind::InfraError);
     let evidence = &spec.outcomes[0].evidence;
     // The Runner's own code and details, not a generic one (#65).
-    assert_eq!(evidence.get("error_code").map(String::as_str), Some("TOOL_ERROR"));
-    assert_eq!(evidence.get("error_details").map(String::as_str), Some(r#"{"tool":"lcov"}"#));
-    assert!(spec.outcomes[0].message.starts_with("TOOL_ERROR: "), "{}", spec.outcomes[0].message);
+    assert_eq!(evidence.get("error_code").map(String::as_str), Some("INFRASTRUCTURE_ERROR"));
+    assert_eq!(evidence.get("error_details").map(String::as_str), Some(r#"{"stage":"run"}"#));
+    assert!(
+        spec.outcomes[0].message.starts_with("INFRASTRUCTURE_ERROR: "),
+        "{}",
+        spec.outcomes[0].message
+    );
     assert_eq!(
         evidence.get("error_message").map(String::as_str),
         Some("binary exited before the first inference"),
     );
     assert_eq!(evidence.get("job_id").map(String::as_str), Some("test-job-1"));
+}
+
+/// A null metric caused by a tool error fails its constraint with a message
+/// naming the tool and the reason (SRS-REL-002); the tool errors are shown
+/// per specification in report.json and the PDF (#160).
+/// Verifies: SRS-REL-002, SRS-REL-003
+#[tokio::test]
+async fn a_null_metric_from_a_tool_error_names_the_tool_and_reason() {
+    let mut job = completed_job();
+    job.tool_errors = vec![sqt_types::ToolError {
+        tool: "static_analysis".into(),
+        reason: "cppcheck exited with code 1".into(),
+    }];
+    let no_docs = sqt_types::DocsResponse { documents: vec![], attachments: vec![] };
+    let url = spawn_mock_runner_job("3.0", Arc::new(AtomicUsize::new(0)), Some(no_docs), job).await;
+    let dir = tempfile::tempdir().unwrap();
+    let spec_path = dir.path().join("tool-error.spec.yaml");
+    std::fs::write(
+        &spec_path,
+        "requirement_uid: REQ-TOOL-ERR\nuse_case: regression\nconstraints:\n  \
+         - metric: static.warnings\n    operator: eq\n    value: 0\n",
+    )
+    .unwrap();
+
+    let (report, written) = run_and_write(&url, &spec_path, &dir.path().join("out"), None).await;
+    assert_eq!(report.results[0].outcome_kind, sqt_reporter::report::OutcomeKind::Fail);
+    let message = &report.results[0].outcomes[0].message;
+    assert!(message.contains("static_analysis"), "names the tool: {message}");
+    assert!(message.contains("cppcheck exited with code 1"), "names the reason: {message}");
+    assert!(!report.results[0].outcomes[0].passed);
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&written.report_json).unwrap()).unwrap();
+    assert_eq!(json["results"][0]["tool_errors"][0]["tool"], "static_analysis");
+    assert_eq!(json["results"][0]["tool_errors"][0]["reason"], "cppcheck exited with code 1");
 }
 
 /// Verifies: SRS-IF-008, SRS-FUNC-008
@@ -715,9 +755,12 @@ async fn deleted_requirement_does_not_make_the_run_uncovered() {
     );
 }
 
-/// Verifies: SRS-FUNC-018
+/// A 503 `DOCS_UNAVAILABLE` from `/docs` stops the run before any job is
+/// submitted with a clear message, and the blocked-run report still lists the
+/// specification as an infrastructure error (#160, SRS-FUNC-018).
+/// Verifies: SRS-FUNC-018, SRS-OPS-006
 #[tokio::test]
-async fn failed_discovery_stops_the_run_before_any_submission() {
+async fn unavailable_documents_stop_the_run_before_any_submission() {
     let submitted = Arc::new(AtomicUsize::new(0));
     let url = spawn_mock_runner_full("3.0", submitted.clone(), None).await;
     let dir = tempfile::tempdir().unwrap();
@@ -739,17 +782,61 @@ async fn failed_discovery_stops_the_run_before_any_submission() {
     let mut ev_store =
         evidence::EvidenceStore::new(evidence::RunDir::create(dir.path()).unwrap()).unwrap();
 
-    let err =
-        orchestrator::run(&loaded_specs, &client, &cfg, CancellationToken::new(), &mut ev_store)
-            .await
-            .expect_err("a failed discovery must not count as an empty one");
+    let stopped = orchestrator::run_with_abort(
+        &loaded_specs,
+        &client,
+        &cfg,
+        CancellationToken::new(),
+        CancellationToken::new(),
+        &mut ev_store,
+    )
+    .await
+    .expect_err("unavailable documents must not count as an empty discovery");
 
-    assert!(format!("{err:#}").contains("requirements discovery"), "{err:#}");
-    assert_eq!(submitted.load(Ordering::SeqCst), 0);
-    // The failing response itself is evidence (persisted as main.rs does).
+    let reason = stopped.to_string();
+    assert!(
+        reason.contains("the Runner's requirement documents are unavailable"),
+        "the message must say the documents are unavailable: {reason}"
+    );
+    assert!(reason.contains("DOCS_UNAVAILABLE"), "the Runner's code is kept: {reason}");
+    assert_eq!(submitted.load(Ordering::SeqCst), 0, "no job may be submitted");
+
+    // main.rs writes the blocked-run report; it records the spec as an
+    // infrastructure error and fails the gate (exit code 1).
+    let (mut result, provenance) = orchestrator::blocked_run(
+        &loaded_specs,
+        &cfg,
+        &reason,
+        stopped.version.as_ref(),
+        stopped.interrupted,
+        stopped.requirement_set,
+        stopped.discovery,
+    );
+    assert_eq!(result.results[0].outcome, specs::OutcomeKind::InfraError);
+    assert!(
+        result.results[0].outcomes[0].message.contains("requirement documents are unavailable")
+    );
     orchestrator::persist_runner_responses(&client, &mut ev_store);
+    let (report, written) =
+        outputs::write_run_outputs(&mut result, provenance, &mut ev_store, None);
+    assert_eq!(
+        sqt_reporter::report::exit_code(report.interrupted, &report.summary),
+        1,
+        "a run blocked at the start fails the gate"
+    );
+    let report_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&written.report_json).unwrap()).unwrap();
+    assert_eq!(report_json["results"][0]["outcome_kind"], "INFRA_ERROR");
+    assert!(
+        report_json["results"][0]["outcomes"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("requirement documents are unavailable"),
+        "{report_json}"
+    );
+    // The failing response itself is evidence (persisted as main.rs does).
     let docs = ev_store.manifest().iter().find(|e| e.id.contains("get_docs")).unwrap();
-    assert_eq!(docs.details["http_status"], "500");
+    assert_eq!(docs.details["http_status"], "503");
 }
 
 // ---------------------------------------------------------------------------

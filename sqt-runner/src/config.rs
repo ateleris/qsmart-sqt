@@ -489,8 +489,9 @@ pub struct ServerConfig {
     pub max_finished_jobs: usize,
 
     /// How many accepted jobs may wait in the queue for the next execution
-    /// slot; a submission beyond that is refused (#146). Bounds the memory the
-    /// queue and the job store can take. Default: 64; at least 1.
+    /// slot; a submission beyond that is refused with 429 `QUEUE_FULL` and a
+    /// `Retry-After` header (#146, #160). Bounds the memory the queue and the
+    /// job store can take. Default: 64; at least 1.
     #[serde(default = "default_max_queued_jobs")]
     pub max_queued_jobs: usize,
 

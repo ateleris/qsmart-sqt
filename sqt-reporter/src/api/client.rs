@@ -181,6 +181,33 @@ fn retry_backoff(initial_secs: u64, attempt: u32) -> Duration {
     Duration::from_secs(doubling).min(MAX_RETRY_BACKOFF)
 }
 
+/// The seconds in a response's `Retry-After` header, when it is a whole
+/// number of seconds (the contract's form for 429 `QUEUE_FULL`, #160).
+fn retry_after_secs(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.trim().parse::<u64>().ok())
+}
+
+/// The error after the Runner's job queue stayed full past the Reporter's
+/// safety bound (#160): the last 429 `QUEUE_FULL` `RunnerError` (so its code
+/// and message survive, SRS-REL-003), with a message that the queue stayed
+/// full.
+fn queue_stayed_full(
+    token: Option<&str>,
+    status: reqwest::StatusCode,
+    body: &[u8],
+    bound_secs: u64,
+) -> anyhow::Error {
+    let refusal = bail_with_error_body(token, status, body)
+        .err()
+        .unwrap_or_else(|| anyhow::anyhow!("the Runner's job queue stayed full"));
+    refusal.context(format!(
+        "the Runner's job queue stayed full for the whole {bound_secs}s safety bound; gave up resubmitting"
+    ))
+}
+
 /// Whether `headers` declare a JSON Content-Type (`application/json` or a
 /// `+json` media type). Chosen for the evidence file extension (#156).
 fn is_json_content_type(headers: &HeaderMap) -> bool {
@@ -325,8 +352,10 @@ enum Resend {
     /// Job submission (`POST`). The contract has no idempotency key, so the
     /// request is sent again only when the Runner cannot have created a job:
     /// the connection was never established, or the Runner answered that it
-    /// did not accept the request (503, 429). A timeout or reset after the
-    /// request went out is not retried; it could duplicate the job.
+    /// did not accept the request (503). A 429 `QUEUE_FULL` is not retried
+    /// here: `submit_job` waits its `Retry-After` and resubmits it under the
+    /// job safety bound, outside `retry_max` (#160). A timeout or reset after
+    /// the request went out is not retried; it could duplicate the job.
     OnlyIfNotAccepted,
 }
 
@@ -338,9 +367,7 @@ impl Resend {
                 status,
                 S::BAD_GATEWAY | S::SERVICE_UNAVAILABLE | S::GATEWAY_TIMEOUT | S::TOO_MANY_REQUESTS
             ),
-            Self::OnlyIfNotAccepted => {
-                matches!(status, S::SERVICE_UNAVAILABLE | S::TOO_MANY_REQUESTS)
-            }
+            Self::OnlyIfNotAccepted => matches!(status, S::SERVICE_UNAVAILABLE),
         }
     }
 
@@ -607,11 +634,11 @@ impl ApiClient {
     /// doubling from `retry_backoff_initial_secs` and capped at
     /// [`MAX_RETRY_BACKOFF`]. What counts as transient depends on `resend`.
     ///
-    /// Returns the status, whether the Content-Type is JSON, and the body of
-    /// the last response; the caller handles a non-success status. A response
-    /// that triggers a retry is recorded as evidence here, the returned one by
-    /// the caller. A body over `max_response_bytes` is refused without retry
-    /// (#156).
+    /// Returns the status, whether the Content-Type is JSON, the body and the
+    /// `Retry-After` seconds (if any) of the last response; the caller handles
+    /// a non-success status. A response that triggers a retry is recorded as
+    /// evidence here, the returned one by the caller. A body over
+    /// `max_response_bytes` is refused without retry (#156).
     async fn send(
         &self,
         operation: &'static str,
@@ -619,7 +646,7 @@ impl ApiClient {
         job_id: Option<&str>,
         resend: Resend,
         build: impl Fn() -> reqwest::RequestBuilder,
-    ) -> Result<(reqwest::StatusCode, bool, Vec<u8>)> {
+    ) -> Result<(reqwest::StatusCode, bool, Vec<u8>, Option<u64>)> {
         let idle = self.idle_timeout();
         let overall = self.overall_timeout();
         let mut attempt = 0u32;
@@ -629,74 +656,77 @@ impl ApiClient {
             // The idle timeout (reqwest read_timeout) bounds the wait for the
             // headers and each chunk; the overall bound keeps a stream that
             // trickles forever from holding the run (#156).
-            let outcome: std::result::Result<(reqwest::StatusCode, bool, Vec<u8>), AttemptFailure> =
-                match tokio::time::timeout(overall, async {
-                    let resp = match self.auth(build()).send().await {
-                        Ok(resp) => resp,
-                        Err(e) => {
-                            let retry = resend.retries_send_error(&e);
-                            return Err(AttemptFailure::Transport {
-                                error: anyhow::Error::from(e),
-                                retry,
-                            });
-                        }
-                    };
-                    let status = resp.status();
-                    if status.is_redirection() {
-                        // Not followed (SRS-RES-002); say where it pointed.
-                        let location = resp
-                            .headers()
-                            .get(reqwest::header::LOCATION)
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("(no Location header)");
-                        let location = self.redact(&strip_url_credentials(location)).into_owned();
-                        return Err(AttemptFailure::Fatal(anyhow::anyhow!(
-                            "the Runner answered {status} with a redirect to {location}; the SQT \
+            let outcome: std::result::Result<
+                (reqwest::StatusCode, bool, Vec<u8>, Option<u64>),
+                AttemptFailure,
+            > = match tokio::time::timeout(overall, async {
+                let resp = match self.auth(build()).send().await {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        let retry = resend.retries_send_error(&e);
+                        return Err(AttemptFailure::Transport {
+                            error: anyhow::Error::from(e),
+                            retry,
+                        });
+                    }
+                };
+                let status = resp.status();
+                if status.is_redirection() {
+                    // Not followed (SRS-RES-002); say where it pointed.
+                    let location = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("(no Location header)");
+                    let location = self.redact(&strip_url_credentials(location)).into_owned();
+                    return Err(AttemptFailure::Fatal(anyhow::anyhow!(
+                        "the Runner answered {status} with a redirect to {location}; the SQT \
                          contacts only the configured Runner URL and does not follow \
                          redirects, so set runner.url to the final address"
-                        )));
+                    )));
+                }
+                let is_json = is_json_content_type(resp.headers());
+                let retry_after = retry_after_secs(resp.headers());
+                match self.read_body_limited(resp).await {
+                    Ok(body) => {
+                        // Redact the token before the body is stored, parsed,
+                        // logged or quoted in an error (SRS-OPS-005). Without
+                        // a token the bytes are unchanged.
+                        let body = self.redact_body(&body);
+                        // The most verbose level logs every response payload
+                        // (SRS-OPS-002), without the token.
+                        tracing::trace!(
+                            operation,
+                            url,
+                            status = status.as_u16(),
+                            payload = %self.redact(&String::from_utf8_lossy(&body)),
+                            "Runner response"
+                        );
+                        Ok((status, is_json, body, retry_after))
                     }
-                    let is_json = is_json_content_type(resp.headers());
-                    match self.read_body_limited(resp).await {
-                        Ok(body) => {
-                            // Redact the token before the body is stored, parsed,
-                            // logged or quoted in an error (SRS-OPS-005). Without
-                            // a token the bytes are unchanged.
-                            let body = self.redact_body(&body);
-                            // The most verbose level logs every response payload
-                            // (SRS-OPS-002), without the token.
-                            tracing::trace!(
-                                operation,
-                                url,
-                                status = status.as_u16(),
-                                payload = %self.redact(&String::from_utf8_lossy(&body)),
-                                "Runner response"
-                            );
-                            Ok((status, is_json, body))
-                        }
-                        Err(BodyReadError::Transport(e)) => Err(AttemptFailure::Transport {
-                            error: anyhow::Error::from(e),
-                            retry: resend.retries_body_error(),
-                        }),
-                        Err(BodyReadError::TooLarge(limit)) => {
-                            Err(AttemptFailure::Fatal(too_large_error(limit)))
-                        }
-                    }
-                })
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => Err(AttemptFailure::Transport {
-                        error: anyhow::anyhow!(
-                            "the request did not complete within {overall:?} (idle timeout {idle:?}, \
-                         max_response_bytes {})",
-                            self.options.max_response_bytes
-                        ),
-                        retry: resend == Resend::Always,
+                    Err(BodyReadError::Transport(e)) => Err(AttemptFailure::Transport {
+                        error: anyhow::Error::from(e),
+                        retry: resend.retries_body_error(),
                     }),
-                };
+                    Err(BodyReadError::TooLarge(limit)) => {
+                        Err(AttemptFailure::Fatal(too_large_error(limit)))
+                    }
+                }
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(AttemptFailure::Transport {
+                    error: anyhow::anyhow!(
+                        "the request did not complete within {overall:?} (idle timeout {idle:?}, \
+                         max_response_bytes {})",
+                        self.options.max_response_bytes
+                    ),
+                    retry: resend == Resend::Always,
+                }),
+            };
             let reason = match outcome {
-                Ok((status, is_json, body)) if can_retry && resend.retries_status(status) => {
+                Ok((status, is_json, body, _)) if can_retry && resend.retries_status(status) => {
                     self.record(operation, url, status, is_json, job_id, &body);
                     format!("HTTP {status}")
                 }
@@ -740,7 +770,7 @@ impl ApiClient {
     /// cannot be deserialised.
     pub async fn get_version(&self) -> Result<VersionResponse> {
         let url = format!("{}/api/v1/version", self.base_url);
-        let (status, is_json, body) = self
+        let (status, is_json, body, _) = self
             .send("get_version", &url, None, Resend::Always, || self.client.get(&url))
             .await
             .with_context(|| format!("GET {url} failed"))?;
@@ -770,7 +800,7 @@ impl ApiClient {
     /// cannot be deserialised.
     pub async fn get_docs(&self) -> Result<DocsResponse> {
         let url = format!("{}/api/v1/docs", self.base_url);
-        let (status, is_json, body) = self
+        let (status, is_json, body, _) = self
             .send("get_docs", &url, None, Resend::Always, || self.client.get(&url))
             .await
             .with_context(|| format!("GET {url} failed"))?;
@@ -795,11 +825,15 @@ impl ApiClient {
     ///
     /// Returns the `job_id` on success (202 Accepted). The submission is sent
     /// again only when the Runner cannot have accepted it (see `Resend`).
+    /// A 429 `QUEUE_FULL` is waited out (`Retry-After`, capped at 60 s) and
+    /// resubmitted without counting against `retry_max`, until
+    /// `job_safety_timeout` passes (#160).
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails after retries or the server
-    /// responds with a non-success status.
+    /// Returns an error if the request fails after retries, the server
+    /// responds with a non-success status, or the job queue stays full for
+    /// the whole job safety timeout.
     pub async fn submit_job(&self, request: &JobRequest) -> Result<String> {
         let url = format!("{}/api/v1/jobs", self.base_url);
         // The only operation with a request payload; logged at the most
@@ -819,26 +853,74 @@ impl ApiClient {
                 ),
             }
         }
-        let (status, is_json, body) = self
-            .send("submit_job", &url, None, Resend::OnlyIfNotAccepted, || {
-                self.client.post(&url).json(request)
-            })
-            .await
-            .with_context(|| format!("POST {url} failed"))?;
-        if !status.is_success() {
-            self.record("submit_job", &url, status, is_json, None, &body);
-            bail_with_error_body(self.token_text(), status, &body)?;
-        }
-
-        let accepted = match serde_json::from_slice::<JobAccepted>(&body) {
-            Ok(a) => a,
-            Err(e) => {
+        // A full queue answers 429 QUEUE_FULL with `Retry-After` seconds and
+        // creates no job (#160). The Reporter waits and resubmits without
+        // counting the wait against `retry_max` (nothing can be duplicated),
+        // bounded by `runner.job_safety_timeout_secs`.
+        let deadline = deadline_after(Instant::now(), self.job_safety_timeout());
+        let mut queue_waits = 0u32;
+        loop {
+            let (status, is_json, body, retry_after) = self
+                .send("submit_job", &url, None, Resend::OnlyIfNotAccepted, || {
+                    self.client.post(&url).json(request)
+                })
+                .await
+                .with_context(|| format!("POST {url} failed"))?;
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 self.record("submit_job", &url, status, is_json, None, &body);
-                return Err(e).context("Failed to parse JobAccepted response");
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(queue_stayed_full(
+                        self.token_text(),
+                        status,
+                        &body,
+                        self.options.job_safety_timeout_secs,
+                    ));
+                }
+                let wait = retry_after
+                    .map_or_else(
+                        || retry_backoff(self.options.retry_backoff_initial_secs, queue_waits),
+                        Duration::from_secs,
+                    )
+                    .min(MAX_RETRY_BACKOFF)
+                    .min(remaining);
+                tracing::info!(
+                    operation = "submit_job",
+                    url,
+                    retry_after_secs = retry_after,
+                    wait_secs = wait.as_secs_f64(),
+                    queue_waits,
+                    "the Runner's job queue is full (429 QUEUE_FULL); waiting before resubmitting"
+                );
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+                queue_waits = queue_waits.saturating_add(1);
+                if Instant::now() >= deadline {
+                    return Err(queue_stayed_full(
+                        self.token_text(),
+                        status,
+                        &body,
+                        self.options.job_safety_timeout_secs,
+                    ));
+                }
+                continue;
             }
-        };
-        self.record("submit_job", &url, status, is_json, Some(&accepted.job_id), &body);
-        Ok(accepted.job_id)
+            if !status.is_success() {
+                self.record("submit_job", &url, status, is_json, None, &body);
+                bail_with_error_body(self.token_text(), status, &body)?;
+            }
+
+            let accepted = match serde_json::from_slice::<JobAccepted>(&body) {
+                Ok(a) => a,
+                Err(e) => {
+                    self.record("submit_job", &url, status, is_json, None, &body);
+                    return Err(e).context("Failed to parse JobAccepted response");
+                }
+            };
+            self.record("submit_job", &url, status, is_json, Some(&accepted.job_id), &body);
+            return Ok(accepted.job_id);
+        }
     }
 
     /// Retrieve the current status of a job.
@@ -849,7 +931,7 @@ impl ApiClient {
     /// cannot be deserialised.
     pub async fn get_job_status(&self, job_id: &str) -> Result<JobStatusResponse> {
         let url = format!("{}/api/v1/jobs/{job_id}", self.base_url);
-        let (status, is_json, body) = self
+        let (status, is_json, body, _) = self
             .send("get_job_status", &url, Some(job_id), Resend::Always, || self.client.get(&url))
             .await
             .with_context(|| format!("GET {url} failed"))?;
@@ -889,7 +971,7 @@ impl ApiClient {
     /// cannot be deserialised.
     pub async fn cancel_job(&self, job_id: &str) -> Result<JobStatusResponse> {
         let url = format!("{}/api/v1/jobs/{job_id}/cancel", self.base_url);
-        let (status, is_json, body) = self
+        let (status, is_json, body, _) = self
             .send("cancel_job", &url, Some(job_id), Resend::Always, || self.client.post(&url))
             .await
             .with_context(|| format!("POST {url} failed"))?;
@@ -1603,6 +1685,7 @@ mod tests {
             output: None,
             asan_findings: None,
             profile: None,
+            tool_errors: Vec::new(),
         }
     }
 

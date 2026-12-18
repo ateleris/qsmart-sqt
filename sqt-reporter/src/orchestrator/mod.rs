@@ -327,10 +327,10 @@ impl std::error::Error for AbandonedJob {}
 /// code, message and structured details, shown in the terminal summary and
 /// persisted in the report.
 struct Failure {
-    /// The Runner's code (`TOOL_ERROR`, `UNAUTHORIZED`, ...), or the
-    /// Orchestrator's own (`TRANSPORT_ERROR`, `RUNNER_JOB_FAILED`, or
-    /// `RUN_ABORTED` for a job a termination signal skipped) when the
-    /// Runner gave none.
+    /// The Runner's code (`VALIDATION_ERROR`, `QUEUE_FULL`, `UNAUTHORIZED`,
+    /// ...), or the Orchestrator's own (`TRANSPORT_ERROR`,
+    /// `RUNNER_JOB_FAILED`, `SAFETY_TIMEOUT`, or `RUN_ABORTED` for a job a
+    /// termination signal skipped) when the Runner gave none.
     code: String,
     /// The message.
     message: String,
@@ -507,6 +507,104 @@ fn tool_name(instrumentation: &Instrumentation) -> &'static str {
         Instrumentation::Gprof => "gprof",
         Instrumentation::Coverage => "coverage",
     }
+}
+
+/// The reference Runner's tool names (`ToolError.tool`) that report `metric`
+/// (#160), used to match a `tool_errors` entry to a null metric. Unknown
+/// metrics have none.
+fn tool_names_for_metric(metric: &str) -> &'static [&'static str] {
+    match metric {
+        "memory.leaks_bytes" => &["valgrind"],
+        "memory.asan_errors" => &["asan"],
+        m if m.starts_with("coverage.") => &["lcov", "coverage", "gcov"],
+        "static.warnings" => &["static_analysis", "cppcheck"],
+        "static.critical_issues" | "static.major_issues" => &["sonarqube"],
+        "binary.size_kb" => &["binary_size"],
+        _ => &[],
+    }
+}
+
+/// The tool names a tooling job of `instrumentation` reports its measurement
+/// under (#160).
+fn instrumentation_tool_names(instrumentation: &Instrumentation) -> &'static [&'static str] {
+    match instrumentation {
+        Instrumentation::None => &[],
+        Instrumentation::Valgrind => &["valgrind"],
+        Instrumentation::Asan => &["asan"],
+        Instrumentation::Gprof => &["gprof"],
+        Instrumentation::Coverage => &["lcov", "coverage", "gcov"],
+    }
+}
+
+/// `tool: reason`, joined with `; `, for tool errors that left a metric null
+/// (#160).
+fn format_tool_errors<'a>(errors: impl IntoIterator<Item = &'a sqt_types::ToolError>) -> String {
+    errors.into_iter().map(|e| format!("{}: {}", e.tool, e.reason)).collect::<Vec<_>>().join("; ")
+}
+
+/// The tool error(s) that explain why `metric` is null in `response` (#160):
+/// a `tool: reason` string naming the tool and reason. Matches the tool names
+/// known for the metric; when none matches, names every tool error the
+/// response carries (the only reason it gives).
+fn tool_error_for_metric(response: &sqt_types::JobStatusResponse, metric: &str) -> Option<String> {
+    if response.tool_errors.is_empty() {
+        return None;
+    }
+    let candidates = tool_names_for_metric(metric);
+    let matched: Vec<&sqt_types::ToolError> = response
+        .tool_errors
+        .iter()
+        .filter(|e| candidates.iter().any(|c| e.tool.eq_ignore_ascii_case(c)))
+        .collect();
+    if !matched.is_empty() {
+        return Some(format_tool_errors(matched));
+    }
+    Some(format_tool_errors(&response.tool_errors))
+}
+
+/// The tool error(s) explaining why the instrumentation's own measurement is
+/// missing from a completed tooling job, if its tool failed (#160).
+fn tool_error_for_instrumentation(
+    response: &sqt_types::JobStatusResponse,
+    instrumentation: &Instrumentation,
+) -> Option<String> {
+    let candidates = instrumentation_tool_names(instrumentation);
+    if candidates.is_empty() || response.tool_errors.is_empty() {
+        return None;
+    }
+    let matched: Vec<&sqt_types::ToolError> = response
+        .tool_errors
+        .iter()
+        .filter(|e| candidates.iter().any(|c| e.tool.eq_ignore_ascii_case(c)))
+        .collect();
+    (!matched.is_empty()).then(|| format_tool_errors(matched))
+}
+
+/// Every `tool_errors` entry behind a specification: the primary job's and
+/// those of the tooling jobs the specification uses, deduplicated in order
+/// (#160).
+fn spec_tool_errors(
+    response: &sqt_types::JobStatusResponse,
+    spec: &TestSpec,
+    tooling: Option<&Vec<ToolingJob>>,
+) -> Vec<sqt_types::ToolError> {
+    let mut all = response.tool_errors.clone();
+    if let Some(jobs) = tooling {
+        for instrumentation in spec_instrumentations(spec) {
+            if let Some(job) = jobs.iter().find(|j| j.instrumentation == instrumentation)
+                && let Ok(resp) = &job.result
+            {
+                all.extend(resp.tool_errors.iter().cloned());
+            }
+        }
+    }
+    let mut unique = Vec::new();
+    for error in all {
+        if !unique.contains(&error) {
+            unique.push(error);
+        }
+    }
+    unique
 }
 
 /// The tooling instrumentations `spec` needs: those its constraints' metrics
@@ -848,7 +946,13 @@ fn tooling_outcome(
                 job_error_text(response)
             ),
         ),
-        None => failing_outcome(name, &format!("metric unavailable from the {tool} job")),
+        None => {
+            if let Some(tool_error) = tool_error_for_metric(response, name) {
+                failing_outcome(name, &format!("not measured: {tool_error}"))
+            } else {
+                failing_outcome(name, &format!("metric unavailable from the {tool} job"))
+            }
+        }
     }
 }
 
@@ -874,13 +978,23 @@ fn requested_outcome(
             Some(refusal) => not_supported_outcome(&name, tool, refusal),
             None => failing_outcome(&name, &e.to_string()),
         },
-        Ok(r) if r.status == JobStatus::Complete => ConstraintOutcome {
-            passed: true,
-            actual: f64::NAN,
-            expected: f64::NAN,
-            message: format!("{name}: the {tool} job completed; its response is evidence: PASS"),
-            evidence: job.job_id.iter().map(|id| ("job_id".to_string(), id.clone())).collect(),
-        },
+        Ok(r) if r.status == JobStatus::Complete => {
+            if let Some(tool_error) = tool_error_for_instrumentation(r, instrumentation) {
+                return failing_outcome(
+                    &name,
+                    &format!("not obtained: the {tool} measurement tool failed: {tool_error}"),
+                );
+            }
+            ConstraintOutcome {
+                passed: true,
+                actual: f64::NAN,
+                expected: f64::NAN,
+                message: format!(
+                    "{name}: the {tool} job completed; its response is evidence: PASS"
+                ),
+                evidence: job.job_id.iter().map(|id| ("job_id".to_string(), id.clone())).collect(),
+            }
+        }
         Ok(r) => failing_outcome(
             &name,
             &format!("the {tool} job ended {:?} ({})", r.status, job_error_text(r)),
@@ -1407,16 +1521,15 @@ async fn session(
     let docs = match client.get_docs().await {
         Ok(docs) => docs,
         Err(e) => {
+            let reason = format!("the Runner's requirement documents are unavailable: {e:#}");
             progress::halted(
                 progress::Step::RequirementsDiscovery,
-                format!("cannot read the Runner's declared requirements (GET /api/v1/docs): {e:#}"),
-                "check that the Runner's docs endpoint answers and serves the requirement \
-                 baseline; no job was submitted",
+                reason,
+                "check that the Runner's docs directory exists and is readable (its docs \
+                 endpoint answers 200 with its documents, or 503 DOCS_UNAVAILABLE when the \
+                 directory is missing or unreadable); no job was submitted",
             );
-            return Err(e.context(
-                "requirements discovery (GET /api/v1/docs) failed; the Runner's requirement set \
-                 could not be established, so no job was submitted",
-            ));
+            return Err(e.context("the Runner's requirement documents are unavailable"));
         }
     };
     persist_runner_responses(client, evidence_store);
@@ -1843,7 +1956,17 @@ async fn session(
                                 .insert("result_consistent".into(), result_consistent_str.clone());
                             outcome
                         }
-                        None => failing_outcome(name, &unavailable("metric unavailable")),
+                        None => {
+                            // A null metric caused by a tool error names the tool
+                            // and reason (#160, SRS-REL-002).
+                            if timed_out.is_none()
+                                && let Some(tool_error) = tool_error_for_metric(response, name)
+                            {
+                                failing_outcome(name, &format!("not measured: {tool_error}"))
+                            } else {
+                                failing_outcome(name, &unavailable("metric unavailable"))
+                            }
+                        }
                     }
                 })
                 .chain(spec.unreconcilable.iter().map(|u| failing_outcome(&u.metric, &u.reason)))
@@ -1856,6 +1979,9 @@ async fn session(
             // tooling or unavailable-metric outcome cannot hide it.
             spec_result.result_consistent = result_consistent;
             spec_result.implicit_return_code_gate = has_gate;
+            // The tool errors behind this spec's jobs are report evidence
+            // (#160): per spec in report.json and the PDF.
+            spec_result.tool_errors = spec_tool_errors(response, spec, tooling);
             spec_result
         })
         .collect();
@@ -2015,6 +2141,7 @@ mod tests {
         let mut job: sqt_types::JobStatusResponse = serde_json::from_value(serde_json::json!({
             "job_id": "j1", "use_case": "regression", "mode": "latency", "repetitions": 1,
             "status": "failed", "created_at": "2026-01-01T00:00:00Z",
+            "tool_errors": [],
             "metrics": serde_json::to_value(sqt_types::JobMetrics::default()).unwrap(),
             "error": {"code": "INFRASTRUCTURE_ERROR", "message": "docker daemon gone"}
         }))
@@ -2401,6 +2528,7 @@ mod tests {
                 output: None,
                 asan_findings: None,
                 profile: None,
+                tool_errors: Vec::new(),
             })
         }
 

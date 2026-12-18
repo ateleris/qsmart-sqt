@@ -126,6 +126,7 @@ async fn handle_status(AxPath(job_id): AxPath<String>) -> Json<JobStatusResponse
         }),
         asan_findings: None,
         profile: None,
+        tool_errors: Vec::new(),
     })
 }
 

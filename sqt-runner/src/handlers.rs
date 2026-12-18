@@ -279,14 +279,14 @@ impl Default for JobQueue {
 /// `timeout_secs` of 0 or above the Runner's `max_timeout_secs` (#146) and a
 /// request the backend cannot run as asked (e.g. an `instrumentation` it has
 /// no tool for) are refused with 400 `VALIDATION_ERROR`. A submission while
-/// `max_queued_jobs` jobs are already waiting is refused with the closest
-/// response the contract defines for this operation, 500 `INTERNAL_ERROR`
-/// (neither 429 nor 503 is defined here); so is a submission while the Runner
-/// is shutting down and its dispatcher has stopped (#148).
+/// `max_queued_jobs` jobs are already waiting is refused with **429
+/// `QUEUE_FULL`** and a `Retry-After` header in seconds; no job is created
+/// (#160). A submission while the Runner is shutting down and its dispatcher
+/// has stopped is refused with 500 `INTERNAL_ERROR` (#148).
 pub async fn create_job(
     State(state): State<AppState>,
     body: Result<Json<JobRequest>, JsonRejection>,
-) -> Result<(StatusCode, Json<JobAccepted>), (StatusCode, Json<ErrorResponse>)> {
+) -> Result<(StatusCode, Json<JobAccepted>), Response> {
     let Json(req) = body.map_err(|r| reject_body(&r))?;
     validate_request(&req, state.executor.as_ref(), state.max_timeout_secs)?;
     let job_id = Uuid::new_v4().to_string();
@@ -339,16 +339,32 @@ pub async fn create_job(
     ))
 }
 
-/// A submission while the queue is full: refused with the closest response the
-/// contract defines for `POST /api/v1/jobs`, 500 `INTERNAL_ERROR` (#146).
-fn queue_full(max_queued_jobs: usize) -> (StatusCode, Json<ErrorResponse>) {
-    refuse(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        ErrorCode::InternalError,
-        format!(
-            "the job queue is full: {max_queued_jobs} jobs are already waiting; try again later"
-        ),
-    )
+/// Seconds the `Retry-After` header of a 429 `QUEUE_FULL` tells the client to
+/// wait before resubmitting (contract 3.0, #160).
+pub const QUEUE_FULL_RETRY_AFTER_SECS: u64 = 1;
+
+/// A submission while the queue is full: 429 `QUEUE_FULL` with a `Retry-After`
+/// header in seconds; no job is created (#160).
+fn queue_full(max_queued_jobs: usize) -> Response {
+    let message = format!(
+        "the job queue is full: {max_queued_jobs} jobs are already waiting; try again later"
+    );
+    tracing::warn!("POST /api/v1/jobs - rejected (QUEUE_FULL): {message}");
+    let body = ErrorResponse {
+        error: ApiErrorBody {
+            code: ErrorCode::QueueFull,
+            message,
+            details: None,
+            timestamp: crate::now_iso(),
+        },
+    };
+    let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        header::HeaderValue::from_str(&QUEUE_FULL_RETRY_AFTER_SECS.to_string())
+            .expect("a number is a valid header value"),
+    );
+    response
 }
 
 /// Run one job the dispatcher started: create its workspace, execute the
@@ -502,6 +518,24 @@ fn record_result(
             job.output = outcome.output;
             job.asan_findings = outcome.asan_findings;
             job.profile = outcome.profile;
+            // A broken or timed-out measurement tool leaves its metrics null
+            // and its reason here; host paths never reach the client (#145,
+            // #160).
+            job.tool_errors = outcome
+                .tool_errors
+                .into_iter()
+                .map(|e| sqt_types::ToolError {
+                    tool: e.tool,
+                    reason: redact_host_paths(&e.reason, host_paths),
+                })
+                .collect();
+            if !job.tool_errors.is_empty() {
+                tracing::warn!(
+                    job_id = %id,
+                    tools = ?job.tool_errors.iter().map(|e| e.tool.as_str()).collect::<Vec<_>>(),
+                    "job completed with measurement tool errors"
+                );
+            }
         }
         // The binary outlasted `timeout_secs`: a run outcome, not an
         // infrastructure failure (#68). Nothing was measured.
@@ -655,7 +689,7 @@ pub async fn shutdown(state: &AppState, grace: Duration) {
 
 /// Turn a request body that could not be read as a `JobRequest` into an
 /// `ErrorResponse`, instead of axum's plain-text rejection.
-fn reject_body(rejection: &JsonRejection) -> (StatusCode, Json<ErrorResponse>) {
+fn reject_body(rejection: &JsonRejection) -> Response {
     if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
         refuse(StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::PayloadTooLarge, rejection.body_text())
     } else {
@@ -665,11 +699,15 @@ fn reject_body(rejection: &JsonRejection) -> (StatusCode, Json<ErrorResponse>) {
 
 /// Refuse a job request outside the contract's bounds and the Runner's
 /// limits, or one the backend cannot run as asked.
+#[expect(
+    clippy::result_large_err,
+    reason = "the error is the axum response the handler returns unchanged"
+)]
 fn validate_request(
     req: &JobRequest,
     executor: &dyn ExecutionBackend,
     max_timeout_secs: u64,
-) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+) -> Result<(), Response> {
     let problem = if !(1..=MAX_REPETITIONS).contains(&req.repetitions) {
         Some(format!(
             "repetitions must be between 1 and {MAX_REPETITIONS}, got {}",
@@ -691,25 +729,22 @@ fn validate_request(
 }
 
 /// A refused job submission: logged, and answered with an `ErrorResponse`.
-fn refuse(
-    status: StatusCode,
-    code: ErrorCode,
-    message: String,
-) -> (StatusCode, Json<ErrorResponse>) {
-    tracing::warn!("POST /api/v1/jobs - rejected ({code}): {message}");
+fn refuse(status: StatusCode, code: ErrorCode, message: String) -> Response {
+    tracing::warn!("rejected ({code}): {message}");
     (
         status,
         Json(ErrorResponse {
             error: ApiErrorBody { code, message, details: None, timestamp: crate::now_iso() },
         }),
     )
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------
 // GET /api/v1/jobs/{job_id}
 // ---------------------------------------------------------------------------
 
-type NotFound = (StatusCode, Json<ErrorResponse>);
+type NotFound = Response;
 
 /// `GET /api/v1/jobs/{job_id}`: the job's current status, metrics and
 /// output; 404 for an unknown id.
@@ -751,6 +786,7 @@ fn status_response(
         output: job.output.clone(),
         asan_findings: job.asan_findings.clone(),
         profile: job.profile.clone(),
+        tool_errors: job.tool_errors.clone(),
     })
 }
 
@@ -776,6 +812,7 @@ fn not_found(job_id: &str) -> NotFound {
             },
         }),
     )
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -836,6 +873,7 @@ fn mark_cancelled(job: &mut store::JobState, message: &str) {
     job.output = None;
     job.asan_findings = None;
     job.profile = None;
+    job.tool_errors.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -946,13 +984,27 @@ pub async fn get_health(State(state): State<AppState>) -> (StatusCode, Json<Heal
 ///
 /// The scanned and encoded response is cached and rebuilt only when a file's
 /// size or mtime or the directory listing changes (#146).
+///
+/// A configured docs directory that is missing or cannot be read is **503
+/// `DOCS_UNAVAILABLE`** (#160), distinct from the valid 200 empty set of a
+/// Runner that declares no documents; `/health` reports it `degraded`.
 pub async fn get_docs(State(state): State<AppState>) -> Response {
-    // A Runner without documents declares no requirements: an empty set, not
-    // an error (the contract defines only 200, 401 and 500 here).
+    // A Runner without a docs directory declares no requirements: an empty
+    // set, not an error (#158).
     let Some(ref docs_dir) = state.docs_dir else {
         tracing::info!("GET /api/v1/docs - no docs directory configured; serving an empty set");
         return Json(DocsResponse { documents: vec![], attachments: vec![] }).into_response();
     };
+
+    // The configured directory is gone or is not a directory: the Runner's
+    // requirement documents are unavailable (503 DOCS_UNAVAILABLE, #160).
+    if !docs_dir.is_dir() {
+        tracing::error!(
+            path = %docs_dir.display(),
+            "GET /api/v1/docs - the configured docs directory is missing or not a directory"
+        );
+        return docs_unavailable();
+    }
 
     let dir = docs_dir.clone();
     let cache = state.docs_cache.clone();
@@ -965,21 +1017,14 @@ pub async fn get_docs(State(state): State<AppState>) -> Response {
         )
             .into_response(),
         Ok(Err(e)) => {
-            tracing::error!(error = %e, "GET /api/v1/docs - failed to scan docs directory");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: ApiErrorBody {
-                        code: ErrorCode::InternalError,
-                        // The directory stays in the log above, not in the
-                        // client's response (#145).
-                        message: "failed to read the docs directory".to_string(),
-                        details: None,
-                        timestamp: crate::now_iso(),
-                    },
-                }),
-            )
-                .into_response()
+            // The directory went away or cannot be read between the check and
+            // the scan: still unavailable documents, not an internal error.
+            tracing::error!(
+                path = %docs_dir.display(),
+                error = %e,
+                "GET /api/v1/docs - failed to read the docs directory"
+            );
+            docs_unavailable()
         }
         Err(e) => {
             tracing::error!(error = %e, "GET /api/v1/docs - task panicked");
@@ -997,6 +1042,24 @@ pub async fn get_docs(State(state): State<AppState>) -> Response {
                 .into_response()
         }
     }
+}
+
+/// 503 `DOCS_UNAVAILABLE`: the Runner's configured requirement documents
+/// directory is missing or cannot be read (#160). The host path stays in the
+/// log, not in the client's response (#145).
+fn docs_unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(ErrorResponse {
+            error: ApiErrorBody {
+                code: ErrorCode::DocsUnavailable,
+                message: "the Runner's requirement documents are unavailable".to_string(),
+                details: None,
+                timestamp: crate::now_iso(),
+            },
+        }),
+    )
+        .into_response()
 }
 
 /// The cached response of `GET /api/v1/docs` (#146): the encoded JSON body
@@ -1216,6 +1279,7 @@ mod tests {
                 output: None,
                 asan_findings: None,
                 profile: None,
+                tool_errors: Vec::new(),
             })
         }
     }
@@ -1254,6 +1318,40 @@ mod tests {
                     format: "gprof-flat".to_string(),
                     content: "  flat profile: total 1.0\n".to_string(),
                 }),
+                tool_errors: Vec::new(),
+            })
+        }
+    }
+
+    /// A backend whose job completes but whose measurement tool failed (#160):
+    /// the metric is null and `tool_errors` says why.
+    struct ToolErrorExecutor;
+    impl LifecycleBackend for ToolErrorExecutor {
+        type Prepared = ();
+        type RawRun = ();
+
+        fn preflight(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn describe(&self) -> BackendDescriptor {
+            LifecycleBackend::describe(&StubExecutor)
+        }
+        fn prepare(&self, _ctx: &JobContext) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn run(&self, _ctx: &JobContext, _prepared: &()) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn collect(&self, _ctx: &JobContext, _raw: ()) -> anyhow::Result<ExecutionOutcome> {
+            Ok(ExecutionOutcome {
+                metrics: JobMetrics::default(),
+                output: None,
+                asan_findings: None,
+                profile: None,
+                tool_errors: vec![sqt_types::ToolError {
+                    tool: "valgrind".to_string(),
+                    reason: "valgrind: failed to read XML output".to_string(),
+                }],
             })
         }
     }
@@ -1349,6 +1447,7 @@ mod tests {
                 output: None,
                 asan_findings: None,
                 profile: None,
+                tool_errors: Vec::new(),
             })
         }
     }
@@ -1362,8 +1461,6 @@ mod tests {
         Build,
         /// The binary never ran (#144).
         NeverRan,
-        /// The instrumentation's tool fails.
-        Tool,
         /// The Runner's own set-up is broken.
         Infrastructure,
         /// The container wrote more stdout than the capture limit (#146).
@@ -1399,10 +1496,6 @@ mod tests {
                 Ending::NeverRan => anyhow::Error::new(crate::executor::BinaryNotRun(
                     "the binary './app' never ran: GNU time could not execute the binary".into(),
                 )),
-                Ending::Tool => anyhow::Error::new(crate::executor::ToolFailed {
-                    tool: "valgrind",
-                    message: "no leak summary".into(),
-                }),
                 Ending::Infrastructure => anyhow::anyhow!("no run image configured"),
                 Ending::OutputLimit => anyhow::Error::new(crate::docker::OutputLimitExceeded {
                     container: "sqt-1".into(),
@@ -1544,18 +1637,29 @@ mod tests {
         assert!(!json["attachments"][0]["data"].as_str().unwrap().is_empty());
     }
 
+    /// A configured but missing docs directory is 503 `DOCS_UNAVAILABLE`, not
+    /// a 500 and not the valid 200 empty set (#160).
     /// Verifies: SRS-FUNC-018
     #[tokio::test]
-    async fn get_docs_nonexistent_directory_returns_500() {
+    async fn get_docs_nonexistent_directory_returns_503_docs_unavailable() {
         let app = test_app(Some(std::path::PathBuf::from("/nonexistent/path/12345")));
         let req = axum::http::Request::builder()
             .uri("/api/v1/docs")
             .body(axum::body::Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         let json = body_json(resp.into_body()).await;
-        assert_eq!(json["error"]["code"], "INTERNAL_ERROR");
+        assert_eq!(json["error"]["code"], "DOCS_UNAVAILABLE");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("requirement documents are unavailable"),
+            "{json}"
+        );
+        // The host path never reaches the client (#145).
+        assert!(!json.to_string().contains("/nonexistent"), "{json}");
     }
 
     // ---- POST /api/v1/jobs --------------------------------------------------
@@ -1814,6 +1918,32 @@ mod tests {
         let response: JobStatusResponse = serde_json::from_value(json).unwrap();
         assert_eq!(response.asan_findings.unwrap()[0].kind, "heap-buffer-overflow");
         assert_eq!(response.profile.unwrap().format, "gprof-flat");
+    }
+
+    /// A completed job whose measurement tool failed reports the tool and
+    /// reason in `tool_errors` and leaves the metric null; the job stays
+    /// `complete` (#160).
+    /// Verifies: SRS-REL-002, SRS-REL-003
+    #[tokio::test]
+    async fn get_job_surfaces_tool_errors_and_keeps_the_job_complete() {
+        let mut state = queue_state(std::path::PathBuf::from("/tmp"), true, 1000, 1);
+        state.executor = Arc::new(ToolErrorExecutor);
+        let app = jobs_app(state.clone());
+        let id = submit(&app).await["job_id"].as_str().unwrap().to_string();
+        until_all_finished(&state).await;
+
+        let (status, json) = status_of(&app, &id).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["status"], "complete", "{json}");
+        assert!(json["metrics"]["memory.leaks_bytes"].is_null(), "{json}");
+        assert_eq!(json["tool_errors"][0]["tool"], "valgrind", "{json}");
+        assert!(
+            json["tool_errors"][0]["reason"].as_str().unwrap().contains("failed to read XML"),
+            "{json}"
+        );
+        // The whole reply is a conformant JobStatusResponse (required field).
+        let response: JobStatusResponse = serde_json::from_value(json).unwrap();
+        assert_eq!(response.tool_errors.len(), 1);
     }
 
     /// Verifies: SRS-FUNC-018
@@ -2158,7 +2288,6 @@ mod tests {
             (Ending::Timeout, "timed_out", "TIMEOUT", "timeout of 1s exceeded"),
             (Ending::Build, "failed", "EXECUTION_ERROR", "compilation failed"),
             (Ending::NeverRan, "failed", "EXECUTION_ERROR", "never ran"),
-            (Ending::Tool, "failed", "TOOL_ERROR", "valgrind failed: no leak summary"),
             (Ending::Infrastructure, "failed", "INFRASTRUCTURE_ERROR", "no run image configured"),
             (Ending::OutputLimit, "failed", "EXECUTION_ERROR", "4096"),
         ] {
@@ -2173,11 +2302,7 @@ mod tests {
             let text = json["error"]["message"].as_str().unwrap();
             assert!(text.starts_with("running the binary: "), "the whole chain: {json}");
             assert!(text.contains(message), "{json}");
-            if code == "TOOL_ERROR" {
-                assert_eq!(json["error"]["details"]["tool"], "valgrind", "{json}");
-            } else {
-                assert!(json["error"].get("details").is_none(), "{json}");
-            }
+            assert!(json["error"].get("details").is_none(), "{json}");
             assert!(json["completed_at"].is_string(), "{json}");
             assert!(json["metrics"]["time.avg_ms"].is_null(), "nothing measured: {json}");
         }
@@ -2428,8 +2553,9 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
-    /// A submission while `max_queued_jobs` jobs already wait is refused and
-    /// the store does not grow with queued jobs (#146).
+    /// A submission while `max_queued_jobs` jobs already wait is refused with
+    /// 429 `QUEUE_FULL` and a `Retry-After` header in seconds; no job is
+    /// created and the store does not grow (#146, #160).
     /// Verifies: SRS-RES-003, SRS-REL-003
     #[tokio::test]
     async fn a_submission_when_the_queue_is_full_is_refused() {
@@ -2443,11 +2569,20 @@ mod tests {
         let resp =
             post_jobs(app.clone(), "application/json", r#"{"use_case":"regression"}"#.to_string())
                 .await;
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after = resp
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .expect("a 429 carries Retry-After")
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .expect("Retry-After is in seconds");
+        assert!(retry_after >= 1, "a positive wait in seconds, got {retry_after}");
         let json = body_json(resp.into_body()).await;
-        assert_eq!(json["error"]["code"], "INTERNAL_ERROR", "{json}");
+        assert_eq!(json["error"]["code"], "QUEUE_FULL", "{json}");
         assert!(json["error"]["message"].as_str().unwrap().contains("queue is full"), "{json}");
-        assert_eq!(state.store.read().await.len(), 2, "the refused job is not stored");
+        assert_eq!(state.store.read().await.len(), 2, "the refused job is not created");
     }
 
     /// Cancelling queued jobs does not grow the store past `max_finished_jobs`:
@@ -2545,6 +2680,28 @@ mod tests {
             "valgrind: failed to read XML output <runner-path>/valgrind.xml"
         );
         assert_eq!(job.status, JobStatus::Failed);
+    }
+
+    /// A tool error reason reaches the client with the Runner's host paths
+    /// replaced too (#145, #160).
+    /// Verifies: SRS-REL-003
+    #[test]
+    fn a_tool_error_reason_names_no_host_path() {
+        let mut job = new_job();
+        let outcome = ExecutionOutcome {
+            metrics: JobMetrics::default(),
+            output: None,
+            asan_findings: None,
+            profile: None,
+            tool_errors: vec![sqt_types::ToolError {
+                tool: "gprof".to_string(),
+                reason: "gprof: the binary left no /var/sqt/workspace/job-1/gmon.out".to_string(),
+            }],
+        };
+        let paths = vec!["/var/sqt/workspace/job-1".to_string()];
+        record_result(&mut job, Ok(Ok(outcome)), false, &paths);
+        assert_eq!(job.status, JobStatus::Complete);
+        assert_eq!(job.tool_errors[0].reason, "gprof: the binary left no <runner-path>/gmon.out");
     }
 
     // --- The real router's auth, and the docs scan (#147) -------------------
@@ -2704,6 +2861,7 @@ mod tests {
             output: None,
             asan_findings: None,
             profile: None,
+            tool_errors: Vec::new(),
         }
     }
 
@@ -2769,10 +2927,7 @@ mod tests {
         assert_eq!(decide_end(&result, true), JobEnd::Cancelled);
         // The cancel flag alone is enough, even if the error says something else.
         let result: Result<anyhow::Result<ExecutionOutcome>, tokio::task::JoinError> =
-            Ok(Err(anyhow::Error::new(crate::executor::ToolFailed {
-                tool: "valgrind",
-                message: "cancelled".into(),
-            })));
+            Ok(Err(anyhow::anyhow!("valgrind cancelled")));
         assert_eq!(decide_end(&result, true), JobEnd::Cancelled);
 
         let mut job = new_job();

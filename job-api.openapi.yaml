@@ -35,6 +35,20 @@ info:
     fields that are unavailable are `null`. The SQT Reporter treats a null metric
     as a failed constraint when a spec references it.
 
+    SQT Reporter keeps at most its configured `runner.max_concurrent_jobs` jobs
+    in flight (default **8**), lowered to the Runner's declared
+    `max_concurrent_jobs` when that is lower (SRS-PERF-002). When the Runner
+    declares no `max_concurrent_jobs`, the configured bound (default 8) applies.
+    A Runner may bound its waiting queue; a submission that would exceed it is
+    refused with 429 `QUEUE_FULL` and no job is created (see "Client bounds and
+    queue handling").
+
+    A broken or timed-out measurement tool does not fail a job: the job still
+    completes, the metrics the tool alone reports are `null`, and
+    `JobStatusResponse.tool_errors` records the tool and why it could not
+    measure (see `ToolError`). A `failed` job is an infrastructure-level
+    failure of the binary's run, never a failed measurement tool.
+
     ## Predefined Workload Types
 
     | Workload | Typical Input | Typical Output |
@@ -85,9 +99,15 @@ info:
 
     1. `GET /api/v1/version`: **first, required.** The client checks
        `api_version` against the one major.minor contract version it was built
-       for and stops on any mismatch, before any other operation (SRS-IF-008).
+       for — currently **3.0** — and stops on any mismatch, before any other
+       operation (SRS-IF-008).
     2. `GET /api/v1/docs`: required before the first job submission. It
-       establishes the requirement baseline (SRS-FUNC-018).
+       establishes the requirement baseline (SRS-FUNC-018). A 503
+       `DOCS_UNAVAILABLE` means the Runner's requirement documents are
+       unavailable; the client stops before submitting any job. A 200 with an
+       empty `documents` list is different and valid: the Runner declares no
+       requirements (the client proceeds with the project's specifications
+       only).
     3. `POST /api/v1/jobs` and `GET /api/v1/jobs/{job_id}`: any number of
        times; `POST /api/v1/jobs/{job_id}/cancel` to end a session early.
 
@@ -106,6 +126,61 @@ info:
 
     SQT Reporter uses exponential backoff when polling (initial 1 s, x2 per
     poll, 30 s cap). Results are included directly in the GET response.
+
+    ## Client bounds and queue handling
+
+    These are the SQT Reporter's limits and how it meets them; a Runner need
+    not enforce them, but they explain its behaviour on the wire.
+
+    - **Jobs in flight.** The Reporter keeps at most its configured bound
+      (`runner.max_concurrent_jobs`, default **8**) in flight at once, lowered
+      to the Runner's declared `max_concurrent_jobs` when that is lower. When
+      the Runner declares no `max_concurrent_jobs`, the configured bound
+      (default 8) applies. (SRS-PERF-002)
+    - **Job safety timeout.** The Reporter bounds its own wait for a job that
+      has started to `runner.job_safety_timeout_secs` (default **14400 s,
+      4 h**). It is a safety net for a Runner that stops progressing, not a run
+      bound: a Runner bounds the binary's runs by `timeout_secs` and its tools
+      itself. When the bound is reached, the Reporter cancels the job on the
+      Runner (`POST /api/v1/jobs/{job_id}/cancel`), waits a bounded time for
+      the cancellation to be acknowledged, and records the specification as an
+      infrastructure error with the code `SAFETY_TIMEOUT`. A job that stays
+      `accepted` past `runner.queue_timeout_secs` (default 3600 s) is treated
+      alike and recorded with `QUEUE_TIMEOUT`.
+    - **Queue full (429 `QUEUE_FULL`).** When the Runner's waiting queue is
+      full, `POST /api/v1/jobs` answers 429 `QUEUE_FULL` with a `Retry-After`
+      header in seconds, and no job is created. The Reporter waits the
+      `Retry-After` time (or its own retry back-off when the header is absent),
+      capped at 60 s, logs each wait at info level and resubmits. These waits
+      do not count against `runner.retry_max` (no job was created, so nothing
+      can be duplicated); they are bounded by `runner.job_safety_timeout_secs`
+      from the first submission. If the queue stays full past that bound, the
+      specification becomes an infrastructure error whose message says the
+      Runner's job queue stayed full.
+    - **Body size bounds.** A Runner limits its request body to what a job
+      input of `max_input_bytes` needs: `ceil(max_input_bytes / 3) * 4 + 65536`
+      bytes (the base64 encoding of the largest input plus 64 KiB of JSON
+      framing); a larger request is refused with 413 `PAYLOAD_TOO_LARGE`. The
+      Reporter bounds each Runner response body with
+      `runner.max_response_bytes` (default **256 MiB**, 268435456 bytes) and
+      abandons a larger response without buffering the rest, naming the limit
+      in the error. One request has an idle timeout
+      (`runner.request_timeout_secs`, default 30 s) for the response headers
+      and between body chunks, plus an overall bound derived from
+      `max_response_bytes` (see the SQT Reporter manual).
+
+    ## Tooling jobs
+
+    For a job with `instrumentation: none` the Runner runs only the binary's
+    timed runs; the figures of another instrumentation arrive in a job of
+    their own with that `instrumentation` (a "tooling job": same workload,
+    input and timeout, `repetitions: 1`, `warmup_repetitions: 0`). The Reporter
+    submits a specification's tooling jobs only after its primary job
+    completed with `return_code` **0**: a binary that did not run cleanly is
+    reported on the primary job already, and an instrumented figure of a
+    broken binary would mean nothing. A tooling job that the Runner refuses at
+    submission (`VALIDATION_ERROR`, e.g. no such instrument configured) makes
+    the specification `NOT_SUPPORTED`.
 
     ## CPU Utilisation Normalisation
 
@@ -311,6 +386,12 @@ paths:
         `max_concurrent_jobs` in `GET /api/v1/version`); queued jobs wait with
         status `accepted` and a `queue_position` indicating their place in the
         queue.
+
+        A Runner may bound the number of queueing jobs. When its queue is full
+        it refuses the submission with **429 `QUEUE_FULL`** and a `Retry-After`
+        header in seconds; no job is created, and the client may resubmit
+        later. The request is not accepted when any 4xx/5xx response is
+        returned.
       tags: [Jobs]
       requestBody:
         required: true
@@ -367,6 +448,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/QueueFull"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -382,16 +465,20 @@ paths:
         `timed_out`, `failed` or `cancelled`.
 
         A `complete` status means the binary ran to completion for all
-        repetitions; individual metric fields may still be `null` if the
-        corresponding tool was unavailable or not configured.
+        repetitions. Individual metric fields may still be `null` when the
+        corresponding tool was not configured or when a measurement tool was
+        broken or outlasted its own time bound; in the latter case
+        `tool_errors` names the tool and the reason its metrics are `null`.
+        An empty `tool_errors` array means every tool that ran worked. A
+        broken measurement tool never turns a completed job into `failed`.
 
         A `timed_out` status means the binary's runs exceeded `timeout_secs`
         and were stopped. It is an ordinary run outcome, recorded by the
         client as a failure of the requirement, not an infrastructure failure.
 
-        A `failed` status indicates an infrastructure-level failure (e.g. the
-        binary could not be launched, or the requested dataset was not found).
-        The `error` field provides a human-readable description.
+        A `failed` status indicates an infrastructure-level failure of the
+        job's run (e.g. the binary could not be launched). The `error` field
+        provides a human-readable description.
       tags: [Jobs]
       parameters:
         - $ref: "#/components/parameters/JobId"
@@ -455,7 +542,7 @@ paths:
                       outputs:
                         - {label: "spacecraft", confidence: 0.983}
                         - {label: "solar_panel", confidence: 0.971}
-                      outputs_checksum: "a3f1c2d4e5b6..."
+                      outputs_checksum: "2b55b9698db6ab64d172805f5123db6dcf481a9032206e85e42d9c274eae7f5e"
                 pixel_segmentation_complete:
                   summary: Pixel segmentation job - complete
                   value:
@@ -508,7 +595,7 @@ paths:
                       outputs:
                         - "<base64-encoded-PNG-mask-image-1>"
                         - "<base64-encoded-PNG-mask-image-2>"
-                      outputs_checksum: "b7e2a1f3c9d0..."
+                      outputs_checksum: "1f45cd9bfb849839879003f0f8ff4d06521a5c5e551261278cfd4a611011a098"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -584,6 +671,19 @@ paths:
         The reference Runner scans its configured docs directory: `.sdoc`
         files go into `documents`, everything else into `attachments`.
 
+        Two empty cases are different:
+
+        - **The Runner declares no documents** (HTTP 200 with empty
+          `documents` and `attachments`, e.g. a Runner without a configured
+          docs directory): a valid answer. The client proceeds with the
+          project's own specifications and builds the traceability matrix from
+          them.
+        - **The Runner's requirement documents are unavailable** (HTTP 503
+          `DOCS_UNAVAILABLE`, e.g. the configured docs directory is missing or
+          cannot be read): an infrastructure problem. The client stops with a
+          clear message before submitting any job, and writes the blocked-run
+          report (exit code per the blocked-run rules).
+
         ## What the client reads
 
         SQT Reporter parses every `[REQUIREMENT]` and `[COMPOSITE_REQUIREMENT]`
@@ -650,6 +750,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/DocsUnavailable"
 
 # =============================================================================
 # Components
@@ -702,9 +804,11 @@ components:
         The request body exceeds the Runner's HTTP body limit. The limit is
         Runner-specific and sized to admit any `JobInput` whose decoded bytes
         are within the Runner's declared `max_input_bytes`, base64-encoded and
-        wrapped in its JSON request. An input whose decoded bytes exceed
-        `max_input_bytes` is refused with 400 `VALIDATION_ERROR` naming the
-        size and the limit, not with this status.
+        wrapped in its JSON request. The reference Runner's limit is
+        `ceil(max_input_bytes / 3) * 4 + 65536` bytes (base64 encoding of the
+        largest input plus 64 KiB of JSON framing). An input whose decoded
+        bytes exceed `max_input_bytes` is refused with 400 `VALIDATION_ERROR`
+        naming the size and the limit, not with this status.
       content:
         application/json:
           schema:
@@ -713,6 +817,45 @@ components:
             error:
               code: "PAYLOAD_TOO_LARGE"
               message: "Failed to buffer the request body: length limit exceeded"
+              timestamp: "2026-03-06T10:00:00Z"
+
+    QueueFull:
+      description: |
+        The Runner's job queue is full: the submission was refused and no job
+        was created. Resubmit after the number of seconds in the `Retry-After`
+        header.
+      headers:
+        Retry-After:
+          description: Seconds to wait before resubmitting.
+          schema:
+            type: integer
+            minimum: 0
+          example: 1
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: "QUEUE_FULL"
+              message: "the job queue is full: 64 jobs are already waiting; try again later"
+              timestamp: "2026-03-06T10:00:00Z"
+
+    DocsUnavailable:
+      description: |
+        The Runner's configured requirement documents are unavailable: its docs
+        directory is missing or cannot be read. This is not "the Runner
+        declares no documents" (that is 200 with an empty list): the requirement
+        baseline could not be established. The client stops before submitting
+        any job and writes the blocked-run report.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: "DOCS_UNAVAILABLE"
+              message: "the Runner's requirement documents are unavailable"
               timestamp: "2026-03-06T10:00:00Z"
 
     Unauthorized:
@@ -902,9 +1045,10 @@ components:
             Optional. How many jobs this Runner executes at the same time;
             further jobs queue in submission order. SQT Reporter keeps no more
             jobs in flight than this (and no more than its own configured
-            bound, SRS-PERF-002), so that jobs do not wait in the Runner's
-            queue. Absent: the Runner makes no statement, and the client uses
-            its configured bound. The reference Runner declares `1`.
+            bound, `runner.max_concurrent_jobs`, default **8**, SRS-PERF-002),
+            so that jobs do not wait in the Runner's queue. Absent: the Runner
+            makes no statement, and the client uses its configured bound
+            (default 8). The reference Runner declares `1`.
           example: 1
         max_input_bytes:
           type: integer
@@ -1211,7 +1355,7 @@ components:
     JobStatusResponse:
       type: object
       additionalProperties: false
-      required: [job_id, use_case, mode, repetitions, status, created_at]
+      required: [job_id, use_case, mode, repetitions, status, created_at, tool_errors]
       properties:
         job_id:
           type: string
@@ -1301,6 +1445,46 @@ components:
           anyOf:
             - $ref: "#/components/schemas/Profile"
             - type: "null"
+        tool_errors:
+          type: array
+          description: |
+            The measurement tools that could not measure this job, one entry
+            per failed or timed-out tool. Always present; empty when every tool
+            worked. Each entry names the tool and why the metrics it alone
+            reports are `null`. A broken or timed-out tool never makes the job
+            `failed`: the job still completes and the affected metrics are
+            `null`; a constraint on such a null metric fails (SRS-REL-002).
+          items:
+            $ref: "#/components/schemas/ToolError"
+
+    # -------------------------------------------------------------------------
+    # Tool error
+    # -------------------------------------------------------------------------
+
+    ToolError:
+      type: object
+      additionalProperties: false
+      required: [tool, reason]
+      description: |
+        Why a measurement tool left its metrics `null`. The tool name is
+        Runner-defined; the reference Runner uses its collector names:
+        `valgrind` (`memory.leaks_bytes`), `asan` (`memory.asan_errors`,
+        `asan_findings`), `gprof` (`profile`), `lcov` (`coverage.*`),
+        `static_analysis` (`static.warnings`), `sonarqube`
+        (`static.critical_issues`, `static.major_issues`) and `binary_size`
+        (`binary.size_kb`). A client shows `tool` and `reason` to the operator
+        (SRS-REL-003).
+      properties:
+        tool:
+          type: string
+          description: Name of the measurement tool, e.g. `valgrind`.
+          example: valgrind
+        reason:
+          type: string
+          description: |
+            What went wrong: the tool was missing, failed, or exceeded its own
+            time bound.
+          example: "valgrind: failed to read XML output"
 
     # -------------------------------------------------------------------------
     # Hardware descriptor
@@ -1405,7 +1589,10 @@ components:
         Fixed-schema metrics aggregated across all repetitions.
         All fields are always present in a terminal response. `null` means the
         metric was not available for this job (tool not installed or not
-        configured, binary not instrumented, etc.).
+        configured, binary not instrumented, etc.). When a measurement tool was
+        broken or outlasted its time bound, the fields it alone reports are
+        `null` and `JobStatusResponse.tool_errors` names it and the reason; the
+        job still completes.
 
         Timing fields depend on `mode`:
         - In `latency` mode: `time.avg_ms` and latency percentiles are populated;
@@ -1444,6 +1631,14 @@ components:
           description: |
             50th percentile (median) latency across repetitions, in milliseconds.
             Null in `throughput` mode or when `repetitions < 2`.
+
+            The estimator is the **nearest-rank** percentile of the ascending
+            sorted per-run times: `rank = ceil(p / 100 * n)` (clamped to
+            `1..=n`), value = the time at that 1-based rank (`sorted[rank - 1]`)
+            — the smallest time with at least `p`% of runs at or below it. No
+            interpolation is used. `n` is the number of measured repetitions
+            that all reported a time; if any measured run lacks one, the figure
+            is null (all runs or none, SRS-REL-002).
           example: 85.1
 
         time.latency_p95_ms:
@@ -1452,7 +1647,8 @@ components:
           minimum: 0
           description: |
             95th percentile latency across repetitions, in milliseconds.
-            Null in `throughput` mode or when `repetitions < 20`.
+            Null in `throughput` mode or when `repetitions < 20`. Nearest-rank
+            estimator as for `time.latency_p50_ms`.
           example: 99.2
 
         time.latency_p99_ms:
@@ -1461,7 +1657,8 @@ components:
           minimum: 0
           description: |
             99th percentile latency across repetitions, in milliseconds.
-            Null in `throughput` mode or when `repetitions < 100`.
+            Null in `throughput` mode or when `repetitions < 100`. Nearest-rank
+            estimator as for `time.latency_p50_ms`.
           example: 103.4
 
         time.throughput_fps:
@@ -1762,15 +1959,44 @@ components:
         outputs_checksum:
           type: [string, "null"]
           description: |
-            SHA-256 of the `outputs` array, as 64 lower-case hex characters.
-            The hash is computed over the UTF-8 bytes of the canonical JSON
-            of the array, as defined by the JSON Canonicalization Scheme
-            (RFC 8785): no whitespace, object members sorted by name, numbers
-            and strings in their canonical form. A client recomputes it from
-            the received `outputs` alone. Enables reproducibility
-            verification across sessions without re-transferring outputs.
-            Null while the job is running.
-          example: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            SHA-256 of the `outputs` array as 64 lower-case hex characters.
+            The hash is computed over the **UTF-8 bytes of the RFC 8785 JSON
+            Canonicalization Scheme (JCS) text** of the `outputs` array, so a
+            client can recompute it from the received `outputs` alone (enables
+            reproducibility verification across sessions without
+            re-transferring outputs). Null while the job is running.
+
+            What exactly is canonicalised and hashed:
+
+            1. The value is the `outputs` array itself, including its outer
+               `[` and `]`; array element order is preserved. An empty `outputs`
+               array canonicalises to `[]` (checksum
+               `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`).
+            2. The canonical JSON text is produced per RFC 8785, with no
+               whitespace between tokens:
+               - `null`, `true`, `false` as literals.
+               - Strings are quoted and escaped as ECMAScript `JSON.stringify`
+                 does: `"` and `\` escaped, control characters below U+0020
+                 as `\b`, `\t`, `\n`, `\f`, `\r` or `\u00xx` (lower-case
+                 hex); all other characters are written as UTF-8 (no `\u`
+                 escaping of non-ASCII).
+               - Object members are sorted by their names compared as UTF-16
+                 code units, and written `"name":value`.
+               - Numbers are IEEE 754 doubles written as ECMAScript
+                 `Number::toString` does: the shortest digit string that
+                 round-trips to the same double (ties to even), fixed notation
+                 where ECMAScript uses it, otherwise `e+X`/`e-X`; `-0` is
+                 written `0`. Numbers outside the finite double range cannot
+                 appear in valid JSON output.
+            3. SHA-256 is taken over those UTF-8 bytes and formatted as 64
+               lower-case hexadecimal characters.
+
+            The Runner produces `outputs` from the binary's stdout first (see
+            `JobOutput`: a JSON array stays an array, any other single JSON
+            value becomes a one-element array, non-JSON trimmed text becomes a
+            one-element string array, empty stdout becomes `[]`), then hashes
+            that array as above.
+          example: "2b55b9698db6ab64d172805f5123db6dcf481a9032206e85e42d9c274eae7f5e"
 
     AsanFinding:
       type: object
@@ -1834,7 +2060,8 @@ components:
           `queue_position` is null.
         - `complete`: All repetitions finished. Metric and output fields
           reflect final values. Individual metric fields may still be `null`
-          if the corresponding tool was unavailable or not configured.
+          if the corresponding tool was unavailable or not configured; when a
+          tool was broken or timed out, `tool_errors` says why.
         - `timed_out`: The binary's runs exceeded `timeout_secs` and were
           stopped. An ordinary run outcome (the ML-L was too slow), not an
           infrastructure failure. `error` says what timed out; `metrics` are
@@ -1943,10 +2170,10 @@ components:
       additionalProperties: true
       description: |
         Optional structured context of an error, with free-form keys, e.g.
-        `{"tool": "valgrind"}` for a failed tool. The reference Runner fills it
-        for a failed tool's `JobError` only, not for the validation errors of an
-        `ErrorResponse`, which carry a message alone. A client shows it to the
-        operator as it is (SRS-REL-003); it does not depend on any key.
+        `{"stage": "compile"}`. The reference Runner fills it only where it has
+        structured context; a validation error of an `ErrorResponse` carries a
+        message alone. A client shows it to the operator as it is
+        (SRS-REL-003); it does not depend on any key.
 
     JobError:
       type: object
@@ -1962,19 +2189,18 @@ components:
           enum:
             - TIMEOUT
             - EXECUTION_ERROR
-            - TOOL_ERROR
             - INFRASTRUCTURE_ERROR
             - CANCELLED
           description: |
+            A broken or timed-out measurement tool is **not** a `JobError`: the
+            job completes with the affected metrics `null` and a `tool_errors`
+            entry on the `JobStatusResponse`.
+
             - `TIMEOUT`: the binary's runs outlasted `timeout_secs`. Always
               with status `timed_out`, an ordinary run outcome; every other
               code but `CANCELLED` comes with status `failed`.
             - `EXECUTION_ERROR`: the binary-under-test could not be built
               or started.
-            - `TOOL_ERROR`: the measurement tool of the job's
-              `instrumentation` failed after the binary ran successfully;
-              `details.tool` names it. A tool that fails after a failed run
-              does not fail the job; its figure is null.
             - `INFRASTRUCTURE_ERROR`: the Runner's own infrastructure failed
               (container engine, workspace, configuration).
             - `CANCELLED`: the client cancelled the job; always with status
@@ -1988,10 +2214,10 @@ components:
             - $ref: "#/components/schemas/ErrorDetails"
             - type: "null"
       example:
-        code: "TOOL_ERROR"
-        message: "valgrind failed: no leak summary in the valgrind log"
+        code: "EXECUTION_ERROR"
+        message: "compilation failed (exit 1)"
         details:
-          tool: "valgrind"
+          stage: "compile"
 
     ErrorResponse:
       type: object
@@ -2011,12 +2237,22 @@ components:
                 - TIMEOUT
                 - UNAUTHORIZED
                 - PAYLOAD_TOO_LARGE
+                - QUEUE_FULL
+                - DOCS_UNAVAILABLE
                 - INTERNAL_ERROR
               description: |
                 Machine-readable error code. `TIMEOUT` is reserved: no operation
                 returns it today; a job that outlasts `timeout_secs` ends
                 `timed_out` with `JobError.code` `TIMEOUT`, not an
                 `ErrorResponse`.
+
+                - `QUEUE_FULL` (429): `POST /api/v1/jobs` was refused because the
+                  Runner's waiting queue is full; no job was created. Wait the
+                  `Retry-After` seconds and resubmit.
+                - `DOCS_UNAVAILABLE` (503): the Runner's configured requirement
+                  documents directory is missing or cannot be read. Distinct
+                  from a 200 with an empty `documents` list (the Runner
+                  declares no documents).
             message:
               type: string
               description: Human-readable error description.

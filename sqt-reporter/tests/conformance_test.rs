@@ -72,6 +72,7 @@ fn status(job_id: &str, status: JobStatus) -> JobStatusResponse {
         output: None,
         asan_findings: None,
         profile: None,
+        tool_errors: Vec::new(),
     }
 }
 
@@ -590,4 +591,137 @@ async fn an_oversized_spec_input_is_refused_before_any_job_is_submitted() {
         assert!(text.contains(expected), "pre-flight output lacks {expected:?}:\n{text}");
     }
     assert_eq!(m.submitted.load(Ordering::SeqCst), 0, "no job was submitted");
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one CLI end-to-end test covers run, its blocked report and preflight together"
+)]
+/// A 503 `DOCS_UNAVAILABLE` stops both `run` and `preflight` before any job is
+/// submitted: the message says the Runner's requirement documents are
+/// unavailable, the exit code is 1 (the blocked-run rule), and the blocked-run
+/// report lists the specification as an infrastructure error (#160).
+/// Verifies: SRS-FUNC-018, SRS-OPS-007, SRS-OPS-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unavailable_documents_stop_run_and_preflight_with_exit_one() {
+    let submitted = Arc::new(AtomicUsize::new(0));
+    let counter = submitted.clone();
+    let app = Router::new()
+        .route(
+            "/api/v1/version",
+            get(|| async {
+                Json(VersionResponse {
+                    api_version: "3.0".into(),
+                    runner_version: "0.1.0-test".into(),
+                    target_id: "test-x86".into(),
+                    os: "linux".into(),
+                    toolchain_versions: HashMap::new(),
+                    max_concurrent_jobs: None,
+                    max_input_bytes: 64 * 1024 * 1024,
+                })
+            }),
+        )
+        .route(
+            "/api/v1/docs",
+            get(|| async {
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "error": {
+                            "code": "DOCS_UNAVAILABLE",
+                            "message": "the Runner's requirement documents are unavailable",
+                            "timestamp": "2026-01-01T00:00:00Z"
+                        }
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/jobs",
+            post(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Json(JobAccepted {
+                        job_id: "should-not-exist".into(),
+                        status: sqt_types::AcceptedStatus::Accepted,
+                        queue_position: 1,
+                        created_at: "2026-01-01T00:00:00Z".into(),
+                    })
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("a.spec.yaml");
+    std::fs::write(
+        &spec,
+        "requirement_uid: REQ-DOCS-503\nuse_case: regression\nconstraints:\n  \
+         - metric: return_code\n    operator: eq\n    value: 0\n",
+    )
+    .unwrap();
+    let cfg_path = dir.path().join("sqt-reporter.yaml");
+    let out = dir.path().join("out");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "project:\n  name: C\n  version: \"1.0\"\ntest_specs:\n  files:\n    - \"{}\"\n\
+             runner:\n  url: \"{url}\"\n  retry_max: 0\n  retry_backoff_initial_secs: 0\n\
+             report:\n  output_dir: \"{}\"\n",
+            spec.display(),
+            out.display()
+        ),
+    )
+    .unwrap();
+
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_sqt-reporter"))
+        .args(["run", "-c", cfg_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(1), "a run blocked at the start exits 1");
+    let text =
+        format!("{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+    assert!(
+        text.contains("the Runner's requirement documents are unavailable"),
+        "run output lacks the clear message:\n{text}"
+    );
+    assert_eq!(submitted.load(Ordering::SeqCst), 0, "no job was submitted");
+
+    // The blocked-run report was written with the spec as an infrastructure error.
+    let runs_root = out.join("runs");
+    let run_dir = std::fs::read_dir(&runs_root)
+        .unwrap()
+        .next()
+        .expect("a run directory was created")
+        .unwrap()
+        .path();
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(run_dir.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["results"][0]["outcome_kind"], "INFRA_ERROR", "{report}");
+    assert!(
+        report["results"][0]["outcomes"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("requirement documents are unavailable"),
+        "{report}"
+    );
+
+    let preflight = std::process::Command::new(env!("CARGO_BIN_EXE_sqt-reporter"))
+        .args(["preflight", "-c", cfg_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(preflight.status.code(), Some(1), "pre-flight fails");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&preflight.stdout),
+        String::from_utf8_lossy(&preflight.stderr)
+    );
+    assert!(
+        text.contains("the Runner's requirement documents are unavailable"),
+        "pre-flight output lacks the clear message:\n{text}"
+    );
+    assert_eq!(submitted.load(Ordering::SeqCst), 0, "no job was submitted");
 }

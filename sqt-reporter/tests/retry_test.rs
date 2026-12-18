@@ -24,11 +24,14 @@ const VERSION_BODY: &str = r#"{"api_version":"3.0","runner_version":"0.1.0","tar
 const ACCEPTED_BODY: &str = r#"{"job_id":"job-1","status":"accepted","queue_position":0,"created_at":"2026-01-01T00:00:00Z"}"#;
 const ERROR_BODY: &str =
     r#"{"error":{"code":"INTERNAL_ERROR","message":"boom","timestamp":"2026-01-01T00:00:00Z"}}"#;
+const QUEUE_FULL_BODY: &str = r#"{"error":{"code":"QUEUE_FULL","message":"the job queue is full: 1 jobs are already waiting; try again later","timestamp":"2026-01-01T00:00:00Z"}}"#;
 
 /// What the server does with one connection, after reading the request.
 #[derive(Clone, Copy)]
 enum Step {
     Respond(u16, &'static str),
+    /// 429 `QUEUE_FULL` with a `Retry-After` header holding the given value.
+    QueueFull(&'static str),
     /// Send the headers and part of the body, then reset the connection.
     ResetMidBody,
     /// Reset the connection without answering.
@@ -65,6 +68,14 @@ async fn handle(mut stream: TcpStream, step: Step) {
             );
             stream.write_all(head.as_bytes()).await.unwrap();
             stream.write_all(body.as_bytes()).await.unwrap();
+        }
+        Step::QueueFull(retry_after) => {
+            let head = format!(
+                "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\nretry-after: {retry_after}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                QUEUE_FULL_BODY.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(QUEUE_FULL_BODY.as_bytes()).await.unwrap();
         }
         Step::ResetMidBody => {
             let head =
@@ -118,6 +129,19 @@ fn client(url: &str, retry_max: u32) -> ApiClient {
         retry_max,
         retry_backoff_initial_secs: 0,
         request_timeout_secs: 1,
+        ..ClientOptions::default()
+    };
+    ApiClient::new(url, None, options).unwrap()
+}
+
+/// A client whose job safety bound (which also bounds queue-full waits) is
+/// `safety_secs`.
+fn queue_client(url: &str, retry_max: u32, safety_secs: u64) -> ApiClient {
+    let options = ClientOptions {
+        retry_max,
+        retry_backoff_initial_secs: 0,
+        request_timeout_secs: 1,
+        job_safety_timeout_secs: safety_secs,
         ..ClientOptions::default()
     };
     ApiClient::new(url, None, options).unwrap()
@@ -224,4 +248,57 @@ async fn submission_is_resent_when_the_connection_was_refused() {
     };
     let err = client(&url, 2).submit_job(&job_request()).await.unwrap_err();
     assert!(format!("{err:#}").contains("gave up after 3 attempts"), "{err:#}");
+}
+
+/// On 429 `QUEUE_FULL` the Reporter waits the `Retry-After` seconds and
+/// resubmits; the wait does not count against `retry_max` (0 here), and each
+/// response is recorded as evidence (#160).
+/// Verifies: SRS-FUNC-020, SRS-REL-003
+#[tokio::test]
+async fn queue_full_is_waited_and_resubmitted_without_counting_against_retry_max() {
+    let (url, served) =
+        scripted_server(vec![Step::QueueFull("1"), Step::Respond(202, ACCEPTED_BODY)]).await;
+    let client = queue_client(&url, 0, 5);
+    let started = std::time::Instant::now();
+    let job_id = client.submit_job(&job_request()).await.expect("resubmitted after the wait");
+    assert_eq!(job_id, "job-1");
+    assert_eq!(served.load(Ordering::SeqCst), 2, "one 429, then the accepted resubmission");
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "the Reporter must wait Retry-After before resubmitting: {:?}",
+        started.elapsed()
+    );
+    let statuses: Vec<u16> = client.take_recorded().iter().map(|r| r.status).collect();
+    assert_eq!(statuses, [429, 202]);
+}
+
+/// Without a `Retry-After` header the Reporter falls back to its own back-off
+/// (and still does not count the wait against `retry_max`).
+/// Verifies: SRS-FUNC-020
+#[tokio::test]
+async fn queue_full_without_retry_after_falls_back_to_the_backoff() {
+    let (url, served) = scripted_server(vec![
+        Step::Respond(429, QUEUE_FULL_BODY),
+        Step::Respond(202, ACCEPTED_BODY),
+    ])
+    .await;
+    let job_id = queue_client(&url, 0, 5).submit_job(&job_request()).await.expect("resubmitted");
+    assert_eq!(job_id, "job-1");
+    assert_eq!(served.load(Ordering::SeqCst), 2);
+}
+
+/// Past `job_safety_timeout_secs` a queue that stays full ends the submission
+/// with an error that says so, keeping the Runner's `QUEUE_FULL` code (#160).
+/// Verifies: SRS-FUNC-020, SRS-REL-003
+#[tokio::test]
+async fn queue_full_gives_up_after_the_job_safety_bound() {
+    let (url, served) = scripted_server(vec![Step::QueueFull("0")]).await;
+    let err = queue_client(&url, 0, 0)
+        .submit_job(&job_request())
+        .await
+        .expect_err("a queue full past the bound must fail");
+    let text = format!("{err:#}");
+    assert!(text.contains("job queue stayed full"), "{text}");
+    assert!(text.contains("QUEUE_FULL"), "{text}");
+    assert_eq!(served.load(Ordering::SeqCst), 1, "no further resubmission past the bound");
 }

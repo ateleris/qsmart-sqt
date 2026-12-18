@@ -69,6 +69,7 @@ fn job_status(job_id: String, status: JobStatus, failed: bool) -> JobStatusRespo
         output: None,
         asan_findings: None,
         profile: None,
+        tool_errors: Vec::new(),
     }
 }
 

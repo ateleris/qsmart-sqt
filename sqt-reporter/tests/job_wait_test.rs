@@ -46,6 +46,7 @@ async fn spawn_runner(statuses: Vec<JobStatus>) -> String {
                     asan_findings: None,
                     profile: None,
                     status,
+                    tool_errors: Vec::new(),
                 })
             }
         }),
@@ -139,6 +140,7 @@ async fn poll_interval_grows_monotonically_up_to_the_configured_maximum() {
                     output: None,
                     asan_findings: None,
                     profile: None,
+                    tool_errors: Vec::new(),
                 })
             }
         }),

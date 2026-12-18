@@ -25,9 +25,10 @@ pub const FORMAT: &str = "gprof-flat";
 /// # Errors
 ///
 /// Returns an error when the run left no `gmon.out` (the binary did not exit
-/// normally) or gprof fails. The job was asked for the profile, so after a
-/// successful run this fails the job with `TOOL_ERROR`, `details.tool`
-/// naming gprof (#65); it does not report an absent profile.
+/// normally) or gprof fails. The job was asked for the profile, so the error
+/// leaves the profile null and is recorded in
+/// `JobStatusResponse.tool_errors` under `gprof` (#65, #160); it does not
+/// report an absent profile, and the job still completes.
 pub fn collect(image: &str, binary: &str, workspace: &Path, timeout: Duration) -> Result<Profile> {
     let gmon = workspace.join("gmon.out");
     if !gmon.is_file() {
@@ -82,8 +83,8 @@ mod tests {
     #[test]
     fn a_run_without_gmon_out_fails_the_gprof_tool() {
         // A run that left no gmon.out cannot yield a profile; the error the
-        // caller sees is what turns the job into `TOOL_ERROR` (#65), not a
-        // job that reports an absent profile.
+        // caller sees becomes a `tool_errors` entry with a null profile
+        // (#65, #160), not a job that reports an absent profile.
         let dir = tempfile::tempdir().unwrap();
         let err = collect("unused", "/bin/true", dir.path(), Duration::from_secs(1))
             .expect_err("no gmon.out");

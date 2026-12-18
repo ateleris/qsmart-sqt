@@ -26,7 +26,7 @@ use sqt_types::{
     HardwareInfo, HardwareType, HealthCheckValue, HealthChecks, HealthResponse, HealthStatus,
     InputEncoding, Instrumentation, JobAccepted, JobError, JobErrorCode, JobInput, JobMetrics,
     JobOutput, JobRequest, JobStatus, JobStatusResponse, MeasurementMode, OutputType, Profile,
-    StrictdocDocument, VersionResponse, WorkloadType,
+    StrictdocDocument, ToolError, VersionResponse, WorkloadType,
 };
 
 fn openapi() -> Value {
@@ -396,12 +396,19 @@ fn full_job_metrics() -> JobMetrics {
     }
 }
 
+fn full_tool_error() -> ToolError {
+    ToolError {
+        tool: "valgrind".to_string(),
+        reason: "valgrind: failed to read XML output".to_string(),
+    }
+}
+
 fn full_job_error() -> JobError {
     let mut details = sqt_types::ErrorDetails::new();
-    details.insert("tool".to_string(), serde_json::json!("valgrind"));
+    details.insert("stage".to_string(), serde_json::json!("compile"));
     JobError {
-        code: JobErrorCode::ToolError,
-        message: "valgrind failed: no leak summary".to_string(),
+        code: JobErrorCode::ExecutionError,
+        message: "compilation failed (exit 1)".to_string(),
         details: Some(details),
     }
 }
@@ -424,6 +431,7 @@ fn full_job_status_response() -> JobStatusResponse {
         output: Some(full_job_output()),
         asan_findings: Some(vec![full_asan_finding()]),
         profile: Some(full_profile()),
+        tool_errors: vec![full_tool_error()],
     }
 }
 
@@ -541,6 +549,7 @@ fn response_and_request_schemas_match_the_dtos() {
     assert_schema(&doc, schema!("JobError"), &full_job_error());
     assert_schema(&doc, schema!("AsanFinding"), &full_asan_finding());
     assert_schema(&doc, schema!("Profile"), &full_profile());
+    assert_schema(&doc, schema!("ToolError"), &full_tool_error());
     assert_schema(&doc, schema!("ErrorResponse"), &full_error_response());
     assert_schema(&doc, schema!("JobAccepted"), &full_job_accepted());
     assert_schema(&doc, schema!("HardwareInfo"), &full_hardware_info());
@@ -715,6 +724,8 @@ fn error_code_wire_names_match_the_contract() {
             ErrorCode::Timeout,
             ErrorCode::Unauthorized,
             ErrorCode::PayloadTooLarge,
+            ErrorCode::QueueFull,
+            ErrorCode::DocsUnavailable,
             ErrorCode::InternalError,
         ],
     );
@@ -724,14 +735,18 @@ fn error_code_wire_names_match_the_contract() {
         &[
             JobErrorCode::Timeout,
             JobErrorCode::ExecutionError,
-            JobErrorCode::ToolError,
             JobErrorCode::InfrastructureError,
             JobErrorCode::Cancelled,
         ],
     );
 
     // The codes' `as_str` and `Display` must agree with what serde writes.
-    for code in [ErrorCode::ValidationError, ErrorCode::InternalError] {
+    for code in [
+        ErrorCode::ValidationError,
+        ErrorCode::QueueFull,
+        ErrorCode::DocsUnavailable,
+        ErrorCode::InternalError,
+    ] {
         assert_eq!(wire_name(&code), code.as_str());
         assert_eq!(code.to_string(), code.as_str());
     }
