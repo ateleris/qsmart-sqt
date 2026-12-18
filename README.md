@@ -69,6 +69,16 @@ cargo run -p sqt-reporter -- preflight -c examples/sqt-reporter.example.yaml
 cargo run -p sqt-reporter -- run -c examples/sqt-reporter.example.yaml -o report.json
 ```
 
+`docs:` is optional in the Runner configuration; without it `GET /api/v1/docs`
+returns no documents. A run still writes `traceability.json` and
+`traceability.txt`: with no Runner-declared requirement baseline, the matrix has
+one `project_declared` row per requirement UID of the project's test specs with
+that spec's outcome, and a `note` that no requirement baseline was available so
+coverage against it could not be checked (the report JSON, the PDF and the
+terminal summary carry the same note, and preflight warns about it). Configure
+`docs.directory` on the Runner to serve StrictDoc requirements; the matrix then
+also lists the declared baseline and checks coverage against it.
+
 The runner treats the binary under test as untrusted: its tool containers have
 no network (`--network none`), no capabilities and no way to gain privileges,
 run as the runner's own user and are bounded by `--memory` and `--pids-limit`;
@@ -130,6 +140,9 @@ effective config); the matrix lists every declared requirement and every
 project-declared result UID, with the constraint values; `traceability.json`
 and `traceability.txt` carry the same facts. A duplicate requirement UID declared
 by the Runner is kept once and recorded in the report's `discovery` block.
+Without Runner documents (`discovery.status: empty`) the matrix is built from
+the project's specifications as `project_declared` rows and carries a note that
+no requirement baseline was available.
 
 Both binaries name the commit they were built from (SRS-CDR-001):
 `sqt-reporter --version` and `sqt-runner --version` print `crate version (git

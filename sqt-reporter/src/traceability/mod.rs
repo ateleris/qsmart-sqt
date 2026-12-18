@@ -6,6 +6,10 @@
 //! Builds a traceability matrix from the run report and the declared
 //! `RequirementSet`, then writes it as both `traceability.json` and
 //! `traceability.txt` from one model (SRS-FUNC-010, SRS-DATA-002, SRS-DATA-003).
+//! When the Runner declares no requirement documents, the matrix is still
+//! written: its rows are the project's specifications, marked
+//! `project_declared`, with a note that no requirement baseline was available
+//! (#158).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -25,6 +29,13 @@ use crate::report::{OutcomeKind, Report, RunProvenance, SpecReport};
 /// constraint values (SRS-FUNC-010) and the per-specification measurement
 /// settings. The two representations are rendered from the same facts.
 pub const SCHEMA_VERSION: &str = "3.0";
+
+/// Note carried by a matrix built without a Runner-declared requirement
+/// baseline (#158): the project's specifications are listed as
+/// `project_declared` rows and coverage against a baseline cannot be checked.
+pub const NO_BASELINE_NOTE: &str = "No requirement baseline was available from the Runner, so \
+coverage against a baseline could not be checked; the matrix lists the project's specifications \
+as project-declared rows.";
 
 /// How a requirement is covered in a run.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -119,6 +130,11 @@ pub struct TraceabilityMatrix {
     pub generated_at: String,
     /// Provenance: the same record as the report (SRS-DATA-003).
     pub provenance: RunProvenance,
+    /// Present when the Runner declared no requirement baseline: the matrix
+    /// is built from the project's specifications only (#158). Optional and
+    /// additive within schema 3.0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// Counts by coverage and outcome.
     pub summary: TraceSummary,
     /// One row per requirement or project-declared result UID.
@@ -289,6 +305,9 @@ fn entry_for(
 ///   has any (SRS-FUNC-018)
 /// - a result UID the Runner did not declare → `ProjectDeclared`
 ///
+/// Without a declared requirement set every result UID is `ProjectDeclared`
+/// and the matrix carries [`NO_BASELINE_NOTE`] (#158).
+///
 /// A requirement with several results (a specification expanded per workload
 /// type, SRS-FUNC-019) gets the combined outcome of [`combined_outcome`], the
 /// evidence of all of them and all their constraint values.
@@ -352,6 +371,7 @@ pub fn build(report: &Report, req_set: &RequirementSet) -> TraceabilityMatrix {
         schema_version: SCHEMA_VERSION,
         generated_at: report.timestamp.clone(),
         provenance: report.provenance.clone(),
+        note: req_set.is_empty().then(|| NO_BASELINE_NOTE.to_owned()),
         summary: TraceSummary {
             total: entries.len(),
             tested: count_status(&TraceStatus::Tested),
@@ -395,6 +415,9 @@ impl TraceabilityMatrix {
 
         push("schema_version", "Schema version", self.schema_version.to_owned());
         push("generated_at", "Generated", self.generated_at.clone());
+        if let Some(note) = &self.note {
+            push("note", "Note", note.clone());
+        }
 
         let p = &self.provenance;
         push("provenance.sqt_version", "SQT version", p.sqt_version.clone());
@@ -953,6 +976,24 @@ mod tests {
             }
         }
         Some(current)
+    }
+
+    /// Verifies: SRS-FUNC-018, SRS-FUNC-010, SRS-DATA-002
+    #[test]
+    fn a_matrix_without_a_runner_baseline_carries_the_project_declared_rows_and_note() {
+        let req_set = empty_req_set();
+        let report = report_from(&with_result("REQ-PROJECT"));
+        let matrix = build(&report, &req_set);
+        assert_eq!(matrix.entries.len(), 1);
+        assert_eq!(matrix.entries[0].status, TraceStatus::ProjectDeclared);
+        assert_eq!(matrix.entries[0].outcome.as_deref(), Some("PASS"));
+        assert_eq!(matrix.summary.project_declared, 1);
+        assert_eq!(matrix.note.as_deref(), Some(NO_BASELINE_NOTE));
+        let facts = matrix.facts();
+        assert!(
+            facts.iter().any(|f| f.path == "note" && f.value == NO_BASELINE_NOTE),
+            "the note is a shared JSON/text fact: {facts:?}"
+        );
     }
 
     /// Verifies: SRS-FUNC-010, SRS-DATA-002

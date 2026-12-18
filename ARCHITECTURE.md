@@ -1878,9 +1878,13 @@ once per qualification session before any jobs are submitted.
 1. Fetch `GET /api/v1/docs`. If the fetch fails after retries (transport error,
    401, 500, unparsable body), the run stops with exit code 1 before any job is
    submitted: a failed discovery is not an empty one. An empty `documents` array
-   proceeds with the project's specs only, and the terminal summary and report
+   proceeds with the project's specs only: the terminal summary and report
    (`discovery.status: empty`) say that no Runner-declared requirements were
-   obtained (SRS-FUNC-018).
+   obtained, pre-flight warns that the matrix will be built from the specs only,
+   and the traceability matrix is still written with one `project_declared` row
+   per project spec requirement UID and a note that no requirement baseline was
+   available so coverage against it could not be checked (report JSON and PDF
+   carry the same note) (SRS-FUNC-018, SRS-FUNC-010).
 2. Parse each `content` string as StrictDoc; extract all `[REQUIREMENT]` blocks.
 3. For each requirement, inspect the verification method (`VERIFICATION_METHOD`, or the older `VERIFICATION`):
    - Contains `Test` → schedule for normal constraint evaluation (requires a listed spec in config).
@@ -2532,7 +2536,9 @@ copy never prevents the artefacts in the run directory from being written (#157)
 <report.output_dir>/runs/<run_id>/       run_id = UTC timestamp, e.g. 20261022T101530123Z
     report.json                          run report, schema 3.0 (SRS-FUNC-009)
     report.pdf
-    traceability.json, traceability.txt  when the Runner serves a baseline
+    traceability.json, traceability.txt  always: union of the Runner baseline and
+                                         project results, or project_declared
+                                         rows with a note without a baseline
     qdp.zip                              the whole run directory
     COMPLETE                             completion marker: run_id + manifest SHA-256,
                                          written as the very last step (#157)
@@ -2601,7 +2607,8 @@ responses received so far and the manifest are still written.
   list (#157). 3.0 is the major bump #158 forces: removing `target.binary` and
   changing the outcome rows of an unevaluated specification are not additive;
   the new optional fields (project identity, measurement settings, discovery
-  duplicates) are included. The per-spec outcome evidence files carry the same
+  duplicates, and `note` when no requirement baseline was available) are
+  included. The per-spec outcome evidence files carry the same
   version
 
 #### PDF Report (ECSS-oriented summary)
@@ -2614,9 +2621,10 @@ responses received so far and the manifest are still written.
 
 #### Traceability Matrix (dual-audience)
 - Emitted as both `traceability.json` and `traceability.txt` from one fact set
-  (SRS-FUNC-010, SRS-DATA-002); produced when the Runner serves a baseline.
-  Both representations carry the same facts: status, methods, outcome,
-  evidence ids, constraint values, measurement settings and provenance.
+  (SRS-FUNC-010, SRS-DATA-002) on every run, including a run where the Runner
+  declared no requirement documents. Both representations carry the same facts:
+  status, methods, outcome, evidence ids, constraint values, measurement settings
+  and provenance.
 - Rows are the union of the declared requirements (`testable`,
   `compliant_by_declaration`, `unclassified`) and the UIDs that have results
   (#158). A requirement the Runner declares compliant by declaration that also
@@ -2626,6 +2634,10 @@ responses received so far and the manifest are still written.
   did not declare gets a `project_declared` row. A UID declared in two
   documents is one row, logged as a warning and recorded in
   `discovery.duplicate_uids`.
+- Without a Runner-declared baseline every row is `project_declared`, one per
+  requirement UID of the project specifications, with the outcome from that
+  spec's result, and the matrix carries a `note` that no requirement baseline
+  was available so coverage against a baseline could not be checked (#158).
 - Each row carries the values of its evaluated constraints (`metric`,
   `operator`, `expected`, `actual`, `unit`, `outcome`, `message`), the
   measurement settings of its specifications (`repetitions`,

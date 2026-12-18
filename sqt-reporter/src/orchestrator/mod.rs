@@ -994,9 +994,10 @@ pub struct RunStopped {
     /// The Runner's version reply, if `/version` answered before the stop;
     /// the provenance of the blocked run is built from it (SRS-DATA-003).
     pub version: Option<VersionResponse>,
-    /// The Runner-declared requirement set, once discovery succeeded. A stop
-    /// after discovery (UNCOVERED, SRS-FUNC-018) still carries it so the
-    /// matrix is written with its Uncovered rows (#158).
+    /// The Runner-declared requirement set, once discovery succeeded (possibly
+    /// empty when the Runner declared no requirement documents). A stop after
+    /// discovery still carries it so the matrix is written with its Uncovered
+    /// or project-declared rows (#158).
     pub requirement_set: Option<crate::baseline::RequirementSet>,
     /// What discovery returned, once it succeeded, so the blocked run's report
     /// keeps its discovery block (#158).
@@ -1411,22 +1412,28 @@ async fn session(
     let baseline_req_set: Option<crate::baseline::RequirementSet> = if req_set.is_empty() {
         tracing::warn!(
             "The Runner declared no requirements (empty requirement set); proceeding with the \
-             project's qualification specifications only"
+             project's qualification specifications only; the traceability matrix is built from \
+             those specifications and marked project-declared"
         );
         progress::ok(
             progress::Step::RequirementsDiscovery,
             format!(
                 "the Runner declared no requirements ({} document(s), no requirement); the \
-                 project's {} qualification specification(s) are run as declared",
+                 project's {} qualification specification(s) are run as declared and the \
+                 traceability matrix is built from them",
                 docs.documents.len(),
                 specs.len()
             ),
         );
         progress::ok(
             progress::Step::CoverageCheck,
-            "no requirement set was declared, so no coverage check applies",
+            "no requirement set was declared, so no coverage check applies; the traceability \
+             matrix will list the project's specifications only",
         );
-        None
+        // Keep even an empty requirement set so the matrix is still written
+        // from the project-declared specifications (#158).
+        state.requirement_set = Some(req_set.clone());
+        Some(req_set)
     } else {
         tracing::info!(
             documents = docs.documents.len(),

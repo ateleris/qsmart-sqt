@@ -38,8 +38,9 @@ use sqt_types::WorkloadType;
 /// reports one outcome per declared constraint (SRS-FUNC-009) instead of a
 /// synthetic `metric: "infra"` row. It also adds the project identity and the
 /// per-specification measurement settings (`repetitions`,
-/// `warmup_repetitions`, `mode`), the discovery duplicate list and the
-/// extended config summary (SRS-DATA-003).
+/// `warmup_repetitions`, `mode`), the discovery duplicate list, the extended
+/// config summary (SRS-DATA-003) and the optional `note` field recording that
+/// no requirement baseline was available (#158).
 ///
 /// The per-specification evidence files (`evidence/outcomes/*.json`) carry the
 /// same version in their own `schema_version` field (#157).
@@ -158,6 +159,11 @@ pub struct Report {
     /// (SRS-FUNC-018).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discovery: Option<crate::baseline::DiscoveryRecord>,
+    /// Present when the Runner declared no requirement baseline: the
+    /// traceability matrix was built from the project's specifications only
+    /// (#158). Omitted from the JSON when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// Counts of specifications by outcome.
     pub summary: Summary,
     /// One entry per specification.
@@ -382,6 +388,11 @@ impl Report {
             interrupted: result.interrupted,
             provenance,
             discovery: result.discovery.clone(),
+            note: result
+                .discovery
+                .as_ref()
+                .filter(|d| d.status == "empty")
+                .map(|_| crate::traceability::NO_BASELINE_NOTE.to_owned()),
             summary: Summary {
                 total,
                 passed,
@@ -778,6 +789,9 @@ pub fn render_terminal(report: &Report, run_dir: &Path) -> String {
         }
         None => {}
     }
+    if let Some(note) = &report.note {
+        let _ = writeln!(out, "Note: {note}");
+    }
     render_counts(&mut out, report);
     if !report.summary.output_errors.is_empty() {
         let _ = writeln!(
@@ -1041,6 +1055,10 @@ fn report_lines(report: &Report) -> Vec<PdfLine> {
         )),
         PdfLine::blank(),
     ];
+    if let Some(note) = &report.note {
+        lines.push(PdfLine::normal(format!("Note: {note}")));
+        lines.push(PdfLine::blank());
+    }
 
     for spec in &report.results {
         let status = match spec.outcome_kind {
@@ -1708,6 +1726,36 @@ mod tests {
         let message = format!("{err:#}");
         assert!(message.contains("0001-get_version.json"), "{message}");
         assert!(!qdp_path.exists(), "a failed archive must leave no partial qdp.zip");
+    }
+
+    /// Verifies: SRS-FUNC-018, SRS-FUNC-009
+    #[test]
+    fn a_report_without_a_requirement_baseline_carries_the_note() {
+        let mut result = make_run_result(vec![passing_spec_result("REQ-001", "build/app")]);
+        result.discovery = Some(crate::baseline::DiscoveryRecord {
+            status: "empty",
+            response_evidence_id: None,
+            documents: vec![],
+            attachments: vec![],
+            testable: 0,
+            compliant_by_declaration: 0,
+            unclassified: 0,
+            duplicate_uids: vec![],
+        });
+        let report = Report::from_run_result(&result, make_provenance());
+        assert_eq!(report.note.as_deref(), Some(crate::traceability::NO_BASELINE_NOTE));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["note"], crate::traceability::NO_BASELINE_NOTE);
+        assert!(
+            report_lines(&report)
+                .iter()
+                .any(|line| line.text.contains(crate::traceability::NO_BASELINE_NOTE)),
+            "the PDF lines carry the report's note"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            render_terminal(&report, dir.path()).contains(crate::traceability::NO_BASELINE_NOTE)
+        );
     }
 
     /// Verifies: SRS-FUNC-009

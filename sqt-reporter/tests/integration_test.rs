@@ -463,6 +463,32 @@ async fn run_and_write(
     outputs::write_run_outputs(&mut result, provenance, &mut ev_store, report_copy)
 }
 
+/// Run several spec files against the mock Runner and write all run outputs
+/// into `out`. Returns the report and where it was written.
+async fn run_and_write_files(
+    url: &str,
+    spec_paths: &[&std::path::Path],
+    out: &std::path::Path,
+    report_copy: Option<&std::path::Path>,
+) -> (sqt_reporter::report::Report, outputs::RunOutputs) {
+    let cfg = make_test_config_files(url, spec_paths, out);
+    let loaded_specs = specs::loader::load_specs(
+        &cfg.test_specs.files,
+        cfg.runner.job_timeout_secs,
+        cfg.runner.job_safety_timeout_secs,
+    )
+    .unwrap();
+    let client = api::ApiClient::new(&cfg.runner.url, None, (&cfg.runner).into()).unwrap();
+    let run_dir = evidence::RunDir::create(&cfg.report.output_dir).unwrap();
+    let mut ev_store = evidence::EvidenceStore::new(run_dir).unwrap();
+    let (mut result, provenance) =
+        orchestrator::run(&loaded_specs, &client, &cfg, CancellationToken::new(), &mut ev_store)
+            .await
+            .unwrap();
+    orchestrator::persist_runner_responses(&client, &mut ev_store);
+    outputs::write_run_outputs(&mut result, provenance, &mut ev_store, report_copy)
+}
+
 fn sha256_hex(data: &[u8]) -> String {
     use sha2::Digest as _;
     use std::fmt::Write as _;
@@ -961,6 +987,71 @@ async fn a_document_without_requirements_is_an_empty_discovery_not_a_coverage_fa
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&written.report_json).unwrap()).unwrap();
     assert_eq!(json["discovery"]["status"], "empty");
+}
+
+/// Verifies: SRS-FUNC-010, SRS-FUNC-018, SRS-DATA-002
+#[tokio::test]
+async fn a_run_without_runner_docs_writes_the_matrix_from_the_specs_with_a_note() {
+    let no_docs = sqt_types::DocsResponse { documents: vec![], attachments: vec![] };
+    let url = spawn_mock_runner_full("3.0", Arc::new(AtomicUsize::new(0)), Some(no_docs)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let pass_spec = dir.path().join("pass.spec.yaml");
+    std::fs::write(
+        &pass_spec,
+        "requirement_uid: REQ-NODOCS-PASS\nuse_case: regression\nconstraints:\n  \
+         - metric: return_code\n    operator: eq\n    value: 0\n",
+    )
+    .unwrap();
+    let fail_spec = dir.path().join("fail.spec.yaml");
+    std::fs::write(
+        &fail_spec,
+        "requirement_uid: REQ-NODOCS-FAIL\nuse_case: regression\nconstraints:\n  \
+         - metric: time.avg_ms\n    operator: lte\n    value: \"10ms\"\n",
+    )
+    .unwrap();
+
+    let (report, written) =
+        run_and_write_files(&url, &[&pass_spec, &fail_spec], &dir.path().join("out"), None).await;
+
+    let note = sqt_reporter::traceability::NO_BASELINE_NOTE;
+    let trace: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(written.run_dir.join("traceability.json")).expect("traceability.json"),
+    )
+    .unwrap();
+    assert_eq!(trace["schema_version"], sqt_reporter::traceability::SCHEMA_VERSION);
+    assert_eq!(trace["note"], note);
+    assert_eq!(trace["summary"]["project_declared"], 2);
+    let entries = trace["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "one row per spec requirement UID: {entries:?}");
+    let row = |uid: &str| {
+        entries
+            .iter()
+            .find(|e| e["uid"] == uid)
+            .unwrap_or_else(|| panic!("no matrix row for {uid}: {entries:?}"))
+    };
+    assert_eq!(row("REQ-NODOCS-PASS")["status"], "project_declared");
+    assert_eq!(row("REQ-NODOCS-PASS")["outcome"], "PASS");
+    assert_eq!(row("REQ-NODOCS-FAIL")["status"], "project_declared");
+    assert_eq!(row("REQ-NODOCS-FAIL")["outcome"], "FAIL");
+
+    let text = std::fs::read_to_string(written.run_dir.join("traceability.txt"))
+        .expect("traceability.txt");
+    assert!(text.contains(&format!("Note: {note}")), "{text}");
+    assert!(text.contains("Entry REQ-NODOCS-PASS UID: REQ-NODOCS-PASS"), "{text}");
+    assert!(text.contains("Entry REQ-NODOCS-PASS status: project_declared"), "{text}");
+    assert!(text.contains("Entry REQ-NODOCS-PASS outcome: PASS"), "{text}");
+    assert!(text.contains("Entry REQ-NODOCS-FAIL status: project_declared"), "{text}");
+    assert!(text.contains("Entry REQ-NODOCS-FAIL outcome: FAIL"), "{text}");
+
+    let report_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&written.report_json).unwrap()).unwrap();
+    assert_eq!(report_json["discovery"]["status"], "empty");
+    assert_eq!(report_json["note"], note, "report.json carries the same note");
+    assert_eq!(report.note.as_deref(), Some(note));
+
+    let mut qdp = zip::ZipArchive::new(std::fs::File::open(&written.qdp).unwrap()).unwrap();
+    assert!(qdp.by_name("traceability.json").is_ok(), "qdp.zip includes traceability.json");
+    assert!(qdp.by_name("traceability.txt").is_ok(), "qdp.zip includes traceability.txt");
 }
 
 /// Verifies: SRS-FUNC-018, SRS-FUNC-010
