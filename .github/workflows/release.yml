@@ -36,6 +36,10 @@ jobs:
           fi
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
           echo "epoch=$(git log -1 --format=%ct "$tag")" >> "$GITHUB_OUTPUT"
+          # The build stamp of the release (SRS-CDR-001): git is here, not in the
+          # CI build image, so the binaries get the tag and commit from here.
+          echo "SQT_BUILD_DESCRIBE=$(git describe --tags --always --dirty)" >> "$GITHUB_ENV"
+          echo "SQT_BUILD_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: Lint
         uses: ./.github/actions/ci-docker

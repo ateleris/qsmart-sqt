@@ -67,7 +67,8 @@ pub struct AppState {
     /// Cached encoded response of GET /api/v1/docs, rebuilt when a file's
     /// mtime/size or the directory listing changes (#146).
     pub docs_cache: Arc<Mutex<DocsCache>>,
-    /// Runner crate version, populated from `env!("CARGO_PKG_VERSION")` at startup.
+    /// Runner crate version with its build stamp (`git describe` and commit,
+    /// SRS-CDR-001), populated at startup.
     pub runner_version: String,
     /// Operating system name, e.g. `"linux"`.
     ///

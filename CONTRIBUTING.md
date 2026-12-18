@@ -180,7 +180,12 @@ SW plan in `REVIEW_FINDINGS.md`).
      Test requirement planned up to this release must have a passing test;
    - runs the end-to-end test;
    - builds the static binaries, the two container images, the SBOMs and the
-     source archive, reproducibly from the tag commit time;
+     source archive, reproducibly from the tag commit time, with the tag and
+     commit stamped into the binaries (`sqt --version`, `sqt-runner
+     --version`, the Runner's `runner_version`, the report's provenance;
+     SRS-CDR-001). The CI build image has no git, so the workflow passes
+     `SQT_BUILD_DESCRIBE` and `SQT_BUILD_COMMIT`; `ci/release-build.sh`
+     refuses a binary whose `--version` does not name them;
    - writes `SHA256SUMS`, `IMAGES.txt` and the release notes
      (`ci/release-notes.py`), including the crates added, removed and updated
      since the previous release tag;

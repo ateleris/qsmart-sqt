@@ -245,7 +245,8 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   `Report` (schema 3.0, #158) with run id, manifest, per-spec evidence ids and
   workload type, specification and requirement counts (cancelled and
   not-supported counted apart), and
-  provenance (SRS-DATA-001/003) carrying project name/version and the
+  provenance (SRS-DATA-001/003) carrying the SQT build stamp (`sqt_version`:
+  crate version, `git describe` and commit, #166), project name/version and the
   sanitised config summary; each spec entry carries its measurement settings
   (`repetitions`, `warmup_repetitions`, `mode`) and the always-empty
   `target.binary` is gone (#158); an `INFRA_ERROR` or `CANCELLED` spec reports
@@ -266,6 +267,16 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   text rendered from one shared fact set (#158, SRS-FUNC-010/018,
   SRS-DATA-002/003); `qdp.zip` of the run directory (streamed entries, ZIP64,
   unreadable entry fails the archive).
+- **Build stamp** (`build.rs`, `build_info.rs`): the commit and `git describe
+  --tags --always --dirty` are stamped at build time into `sqt-reporter`, so
+  `sqt --version` prints `0.1.0 (v0.2.0-3-g4f2a1b3, commit 4f2a1b3c…)` and the
+  report's `provenance.sqt_version` records the same string (SRS-CDR-001,
+  SRS-DATA-003). The values come from `SQT_BUILD_DESCRIBE` /
+  `SQT_BUILD_COMMIT` when set (the CI build image has no git, so the release
+  workflow passes them), else from git, else `unknown` (a source archive); the
+  decision is `sqt_types::build_info::resolve`, tested without git, and the
+  build script re-runs only when HEAD, its ref or the tags change, or an
+  override changes (#166).
 - **CLI** (`cli.rs`, `main.rs`, `signals.rs`): `sqt run` and `sqt preflight` (also
   `run --preflight`); exit codes 0/1/2 via `report::exit_code`, stated in
   `sqt run --help` (SRS-HF-001); the `-o` target is validated at startup before
@@ -287,7 +298,11 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   that `main.rs` serves and the tests exercise route by route (#147).
   Bearer-token middleware on every route except `/health`
   when `auth.token_env` is configured, 401 otherwise (SRS-IF-006); without a
-  token, auth is off with a startup warning. The token has its surrounding
+  token, auth is off with a startup warning. `GET /api/v1/version` (and
+  `/api/v1/health`) report `runner_version` as the crate version with the
+  binary's build stamp — `0.1.0 (v0.2.0-3-g4f2a1b3, commit 4f2a1b3c…)`, from
+  `build.rs` / `build_info.rs` like the reporter's (SRS-CDR-001); the
+  Orchestrator records it verbatim (SRS-DATA-003). The token has its surrounding
   whitespace trimmed (a trailing newline), an unset or blank variable stops
   startup, both tokens are compared in constant time (`subtle`) and the
   `Bearer` scheme is matched case-insensitively with one or more spaces after
@@ -462,7 +477,12 @@ Single `lib.rs` with all shared DTOs and their tests pinning wire names (e.g. th
 six `WorkloadType` values, sent in the `use_case` field). The DTOs are the single
 source of truth shared by both sides; there is intentionally no per-crate
 duplication. `tests/openapi_contract.rs` fails the build if `job-api.openapi.yaml`
-and the DTOs disagree on field names.
+and the DTOs disagree on field names. `build_info.rs` holds what both build
+scripts share for the build stamp (SRS-CDR-001): `resolve` (the override /
+git / `unknown` decision, tested without git), `emit_build_stamp` (the git
+lookups and the `cargo:rerun-if-*` directives, `watched_refs` handling a
+worktree's git directory) and the `build_version!` macro that formats `crate
+version (describe, commit …)` once for both crates.
 
 ---
 
@@ -514,6 +534,17 @@ Runner (HF-002), a null constrained metric through a session (REL-002), an
 accuracy constraint without reference labels end to end (FUNC-017), the
 per-job schema-failure path (IF-007), and the SonarQube API tests (issue
 counts by severity, auth header, error paths).
+
+**Commit stamp and release gates (#166).** The binaries name their commit
+(`sqt --version`, `sqt-runner --version`, the Runner's `runner_version`, the
+report's `provenance.sqt_version`), and `ci/release-build.sh` refuses a release
+binary that does not print the tag and commit the workflow passed
+(`SQT_BUILD_DESCRIBE`, `SQT_BUILD_COMMIT`); a build without git and without an
+override says `unknown`, which is what a source-archive build does
+(SRS-CDR-001, SRS-CDR-002). Not in the code, and left to the repository owner
+as GitHub settings: the `rustfmt`, `clippy`, `test`, `supply-chain` and `e2e`
+jobs are required on `dev` and `main` (SRS-CDR-003), and a tag ruleset blocks
+updating or deleting `v*` tags.
 
 **Runner security (#145).** The hardening and the input allow-list are in place
 (`ARCHITECTURE.md` §5). Open point: the containers run as the Runner's own

@@ -120,6 +120,13 @@ project-declared result UID, with the constraint values; `traceability.json`
 and `traceability.txt` carry the same facts. A duplicate requirement UID declared
 by the Runner is kept once and recorded in the report's `discovery` block.
 
+Both binaries name the commit they were built from (SRS-CDR-001):
+`sqt-reporter --version` and `sqt-runner --version` print `crate version (git
+describe, commit <sha>)`, the Runner reports the same string as `runner_version`
+and the report's `provenance.sqt_version` records the Reporter's. A build
+outside a git checkout takes the stamp from `SQT_BUILD_DESCRIBE` and
+`SQT_BUILD_COMMIT`, or says `unknown`.
+
 Credentials live only in the environment variable named by `runner.token_env`;
 a `runner.url` with a user name or password is refused. The bearer token is
 redacted from every response the reporter records (even when a Runner echoes

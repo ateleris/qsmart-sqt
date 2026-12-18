@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 
+pub mod build_info;
 pub mod canonical;
 
 use serde::{Deserialize, Serialize};
@@ -529,7 +530,9 @@ pub struct JobStatusResponse {
 pub struct VersionResponse {
     /// API major.minor version string, e.g. `"2.1"`.
     pub api_version: String,
-    /// Crate version of the runner binary (from `CARGO_PKG_VERSION`).
+    /// Crate version of the runner binary (from `CARGO_PKG_VERSION`), with
+    /// the build stamp — `git describe` and commit — where the binary carries
+    /// one (SRS-CDR-001).
     pub runner_version: String,
     /// Identifier of the target hardware the binary under test runs on, as
     /// configured in the runner, e.g. `"gr740-leon4"`. The report's target
@@ -602,7 +605,8 @@ pub struct HealthChecks {
 pub struct HealthResponse {
     /// Overall health.
     pub status: HealthStatus,
-    /// Crate version of the running runner binary.
+    /// Crate version of the running runner binary, with the build stamp
+    /// (SRS-CDR-001).
     pub runner_version: String,
     /// Hardware target identifier configured in the runner.
     pub target_id: String,
