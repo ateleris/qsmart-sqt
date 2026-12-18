@@ -30,8 +30,8 @@ use sqt_reporter::{
     specs,
 };
 use sqt_types::{
-    Instrumentation, JobErrorCode, JobRequest, JobStatus, JobStatusResponse, MeasurementMode,
-    WorkloadType,
+    InputEncoding, Instrumentation, JobErrorCode, JobInput, JobRequest, JobStatus,
+    JobStatusResponse, MeasurementMode, WorkloadType,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -183,6 +183,11 @@ fn write(path: &Path, content: &str) {
     std::fs::write(path, content).unwrap();
 }
 
+/// An inline UTF-8 job input carrying `text` (contract 3.0).
+fn utf8_input(text: &str) -> JobInput {
+    JobInput { encoding: InputEncoding::Utf8, data: text.to_string() }
+}
+
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
@@ -226,6 +231,26 @@ fn start_runner_with_extra_and_binary(
     extra_config: &str,
     binary_content: &str,
 ) -> (RunnerProcess, String) {
+    start_runner_with_input_mode(
+        dir,
+        run_image,
+        valgrind_image,
+        extra_config,
+        binary_content,
+        "stdin",
+    )
+}
+
+/// As [`start_runner_with_extra_and_binary`], with `binary.input_mode` set to
+/// `input_mode` (`stdin` or `arg`).
+fn start_runner_with_input_mode(
+    dir: &Path,
+    run_image: &str,
+    valgrind_image: Option<&str>,
+    extra_config: &str,
+    binary_content: &str,
+    input_mode: &str,
+) -> (RunnerProcess, String) {
     let binary = dir.join("bin/fake-ml.sh");
     write(&binary, binary_content);
     #[cfg(unix)]
@@ -235,9 +260,6 @@ fn start_runner_with_extra_and_binary(
     }
     write(&dir.join("docs/e2e.sdoc"), BASELINE_SDOC);
     write(&dir.join("docs/attestation.txt"), "signed off\n");
-    // The job inputs the specs name: a client-supplied input path must lie
-    // under an allowed input directory (#145).
-    write(&dir.join("inputs/slow.txt"), "slow\n");
     // An image that exists (so preflight passes) but has no valgrind in it:
     // the tooling job then fails to measure, exactly what the infra-error case
     // below needs.
@@ -248,17 +270,16 @@ fn start_runner_with_extra_and_binary(
     write(
         &config,
         &format!(
-            "backend: docker\nbinary:\n  path: {binary}\n  input_mode: stdin\n\
+            "backend: docker\nbinary:\n  path: {binary}\n  input_mode: {input_mode}\n\
              workspace: {workspace}\n\
-             job_input:\n  allowed_dirs:\n    - {inputs}\n\
              docker:\n  tools:\n    run:\n      image: {run_image}\n\
              {valgrind_tool}\
              {extra_config}\
              docs:\n  directory: {docs}\nhardware:\n  type: cpu\n  os: busybox\n\
              runner_hardware:\n  target_id: e2e\n  toolchain_versions: {{e2e-workdir: \"{marker}\"}}\n",
             binary = binary.display(),
+            input_mode = input_mode,
             workspace = dir.join("runner-workspace").display(),
-            inputs = dir.join("inputs").display(),
             docs = dir.join("docs").display(),
             marker = dir.display(),
         ),
@@ -374,11 +395,10 @@ async fn orchestrator_against_the_reference_runner() {
     let (_tmp, dir) = workdir();
     let (_runner, url) = start_runner(&dir, None);
 
-    let slow_input = dir.join("inputs/slow.txt");
-    let slow_extra = format!("input: {}\ntimeout_secs: 3\n", slow_input.display());
+    let slow_extra = "input:\n  text: \"slow\\n\"\ntimeout_secs: 3\n";
     let pass = spec(&dir, "pass.sqt.yaml", "REQ-E2E-PASS", "", 0);
     let fail = spec(&dir, "fail.sqt.yaml", "REQ-E2E-FAIL", "", 1);
-    let slow = spec(&dir, "slow.sqt.yaml", "REQ-E2E-SLOW", &slow_extra, 0);
+    let slow = spec(&dir, "slow.sqt.yaml", "REQ-E2E-SLOW", slow_extra, 0);
 
     // Pass, fail and a job that outlasts its timeout in one session. The
     // timeout is a qualification outcome, FAIL, not an infrastructure error
@@ -547,9 +567,9 @@ async fn oversized_output_fails_the_job_and_the_runner_stays_responsive() {
         "output_limits:\n  max_stdout_bytes: 65536\n  max_stderr_bytes: 65536\n",
     );
     let client = ApiClient::new(&url, None, ClientOptions::default()).unwrap();
-    let request = |input: String| JobRequest {
+    let request = |input: &str| JobRequest {
         use_case: WorkloadType::Regression,
-        input: Some(serde_json::Value::from(input)),
+        input: Some(utf8_input(input)),
         repetitions: 1,
         instrumentation: Instrumentation::None,
         mode: MeasurementMode::Latency,
@@ -558,9 +578,7 @@ async fn oversized_output_fails_the_job_and_the_runner_stays_responsive() {
         tags: None,
     };
 
-    let flood = dir.join("inputs/flood.txt");
-    write(&flood, "flood\n");
-    let id = client.submit_job(&request(flood.display().to_string())).await.expect("job accepted");
+    let id = client.submit_job(&request("flood\n")).await.expect("job accepted");
     let status = client.wait_for_job(&id, Duration::from_mins(2)).await.expect("job ends");
     assert_eq!(status.status, JobStatus::Failed, "{status:?}");
     let error = status.error.as_ref().expect("a failed job says why");
@@ -569,33 +587,31 @@ async fn oversized_output_fails_the_job_and_the_runner_stays_responsive() {
     assert!(error.message.contains("stdout"), "{}", error.message);
 
     // The Runner still accepts and completes the next job.
-    let normal = dir.join("inputs/normal.txt");
-    write(&normal, "normal\n");
-    let id = client
-        .submit_job(&request(normal.display().to_string()))
-        .await
-        .expect("the Runner accepts another job");
+    let id = client.submit_job(&request("normal\n")).await.expect("the Runner accepts another job");
     let status = client.wait_for_job(&id, Duration::from_mins(2)).await.expect("job ends");
     assert_eq!(status.status, JobStatus::Complete, "{status:?}");
 }
 
-/// A job naming an input file outside the Runner's allowed input directories
-/// is refused at submission, so no host directory the operator did not allow
-/// is ever mounted (#145).
+/// A job whose inline input decodes to more than the Runner's configured
+/// `job_input.max_bytes` is refused at submission with 400
+/// `VALIDATION_ERROR`, the message names the size and the limit, and
+/// `GET /api/v1/version` declares the limit as `max_input_bytes` (#58).
 ///
-/// Verifies: SRS-RES-001, SRS-IF-002
+/// Verifies: SRS-RES-003, SRS-IF-002
 #[tokio::test]
 #[ignore = "needs Docker; run with --ignored"]
-async fn an_input_outside_the_allowed_directories_is_refused() {
+async fn an_oversized_input_is_refused_and_the_limit_is_declared() {
     let (_tmp, dir) = workdir();
-    let (_runner, url) = start_runner(&dir, None);
+    let (_runner, url) =
+        start_runner_with_extra(&dir, RUN_IMAGE, None, "job_input:\n  max_bytes: 8\n");
     let client = ApiClient::new(&url, None, ClientOptions::default()).unwrap();
 
-    // A file of the Runner's own configuration, outside `job_input.allowed_dirs`.
-    let secret = dir.join("sqt-runner.yaml");
-    let request = |input: String| JobRequest {
+    let version = client.get_version().await.expect("version answers");
+    assert_eq!(version.max_input_bytes, 8, "the configured limit is declared");
+
+    let request = |input: &str| JobRequest {
         use_case: WorkloadType::Regression,
-        input: Some(serde_json::Value::from(input)),
+        input: Some(utf8_input(input)),
         repetitions: 1,
         instrumentation: Instrumentation::None,
         mode: MeasurementMode::Latency,
@@ -604,17 +620,16 @@ async fn an_input_outside_the_allowed_directories_is_refused() {
         tags: None,
     };
 
-    let err = client
-        .submit_job(&request(secret.display().to_string()))
-        .await
-        .expect_err("an input outside the allowed directories must be refused");
+    let err = client.submit_job(&request("123456789")).await.expect_err("9 bytes over 8");
     let message = format!("{err:#}");
     assert!(message.contains("VALIDATION_ERROR"), "{message}");
-    assert!(message.contains("not an allowed input path"), "{message}");
-    // The message names the path the client sent, not a directory of the Runner.
-    assert!(!message.contains(&dir.join("inputs").display().to_string()), "{message}");
+    assert!(message.contains("9 bytes"), "{message}");
+    assert!(message.contains("limit of 8 bytes"), "{message}");
 
-    assert!(client.submit_job(&request("/".to_string())).await.is_err(), "`/` is no input");
+    // At the limit the job is accepted and completes: only the size was wrong.
+    let id = client.submit_job(&request("12345678")).await.expect("8 bytes is accepted");
+    let status = client.wait_for_job(&id, Duration::from_mins(2)).await.expect("job ends");
+    assert_eq!(status.status, JobStatus::Complete, "{status:?}");
 }
 
 /// Cancelling a running job kills and removes its container and its workspace,
@@ -626,11 +641,9 @@ async fn cancelling_a_running_job_removes_its_container_and_workspace() {
     let (_tmp, dir) = workdir();
     let (_runner, url) = start_runner(&dir, None);
     let client = ApiClient::new(&url, None, ClientOptions::default()).unwrap();
-    let slow = dir.join("inputs/slow.txt");
-    write(&slow, "slow\n");
     let request = JobRequest {
         use_case: WorkloadType::Regression,
-        input: Some(serde_json::Value::from(slow.display().to_string())),
+        input: Some(utf8_input("slow\n")),
         repetitions: 1,
         instrumentation: Instrumentation::None,
         mode: MeasurementMode::Latency,
@@ -659,12 +672,7 @@ async fn cancelling_a_running_job_removes_its_container_and_workspace() {
     }
 
     // The Runner still serves the next job after the cancel.
-    let normal = dir.join("inputs/normal.txt");
-    write(&normal, "normal\n");
-    let next = JobRequest {
-        input: Some(serde_json::Value::from(normal.display().to_string())),
-        ..request
-    };
+    let next = JobRequest { input: Some(utf8_input("normal\n")), ..request };
     let id = client.submit_job(&next).await.expect("next job accepted");
     let status = client.wait_for_job(&id, Duration::from_mins(2)).await.expect("next job ends");
     assert_eq!(status.status, JobStatus::Complete, "{status:?}");
@@ -680,11 +688,9 @@ async fn graceful_shutdown_cancels_running_and_queued_jobs() {
     let (_tmp, dir) = workdir();
     let (mut runner, url) = start_runner(&dir, None);
     let client = ApiClient::new(&url, None, ClientOptions::default()).unwrap();
-    let slow = dir.join("inputs/slow.txt");
-    write(&slow, "slow\n");
     let request = JobRequest {
         use_case: WorkloadType::Regression,
-        input: Some(serde_json::Value::from(slow.display().to_string())),
+        input: Some(utf8_input("slow\n")),
         repetitions: 1,
         instrumentation: Instrumentation::None,
         mode: MeasurementMode::Latency,
@@ -802,11 +808,9 @@ async fn valgrind_job_gets_the_job_input() {
         start_runner_with_extra_and_binary(&dir, RUN_IMAGE, Some(image), "", binary);
     let client = ApiClient::new(&url, None, ClientOptions::default()).unwrap();
 
-    let input = dir.join("inputs/ok.txt");
-    write(&input, "ok\n");
     let request = JobRequest {
         use_case: WorkloadType::Regression,
-        input: Some(serde_json::Value::from(input.display().to_string())),
+        input: Some(utf8_input("ok\n")),
         repetitions: 1,
         instrumentation: Instrumentation::Valgrind,
         mode: MeasurementMode::Latency,
@@ -823,4 +827,55 @@ async fn valgrind_job_gets_the_job_input() {
         "valgrind measured the binary with its input: {:?}",
         status.metrics
     );
+}
+
+/// Inline job input reaches the binary decoded, whatever its encoding: a
+/// `utf8` input and a `base64` input are both handed to the binary, via stdin
+/// (`input_mode: stdin`) and via the workspace file path
+/// (`input_mode: arg`). The binary exits non-zero unless its input is the
+/// decoded text, so a wrong encoding or a missing file fails the job (#58).
+///
+/// Verifies: SRS-IF-002, SRS-RES-003, SRS-INST-001
+#[tokio::test]
+#[ignore = "needs Docker; run with --ignored"]
+async fn inline_utf8_and_base64_inputs_reach_the_binary_via_stdin_and_the_path_mode() {
+    use base64::Engine as _;
+    let check = "case \"$got\" in\n  utf8-ok|base64-ok) echo ok; exit 0 ;;\n  *) echo \"unexpected input: $got\" >&2; exit 5 ;;\nesac\n";
+    let stdin_binary = format!("#!/bin/sh\ngot=$(cat)\n{check}");
+    let arg_binary = format!("#!/bin/sh\ngot=$(cat \"$1\")\n{check}");
+    let base64_ok = base64::engine::general_purpose::STANDARD.encode("base64-ok");
+
+    for (mode, binary) in [("stdin", stdin_binary), ("arg", arg_binary)] {
+        let (_tmp, dir) = workdir();
+        let (_runner, url) = start_runner_with_input_mode(&dir, RUN_IMAGE, None, "", &binary, mode);
+        let client = ApiClient::new(&url, None, ClientOptions::default()).unwrap();
+        for job_input in [
+            utf8_input("utf8-ok"),
+            JobInput { encoding: InputEncoding::Base64, data: base64_ok.clone() },
+        ] {
+            let request = JobRequest {
+                use_case: WorkloadType::Regression,
+                input: Some(job_input.clone()),
+                repetitions: 1,
+                instrumentation: Instrumentation::None,
+                mode: MeasurementMode::Latency,
+                warmup_repetitions: None,
+                timeout_secs: Some(60),
+                tags: None,
+            };
+            let id = client.submit_job(&request).await.expect("job accepted");
+            let status = client.wait_for_job(&id, Duration::from_mins(2)).await.expect("job ends");
+            assert_eq!(
+                status.status,
+                JobStatus::Complete,
+                "input_mode {mode}, {job_input:?}: {status:?}"
+            );
+            assert_eq!(
+                status.metrics.return_code,
+                Some(0),
+                "the binary read the decoded input (input_mode {mode}, {job_input:?}): {:?}",
+                status.error
+            );
+        }
+    }
 }

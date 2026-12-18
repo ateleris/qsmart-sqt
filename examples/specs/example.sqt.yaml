@@ -9,7 +9,11 @@
 
 requirement_uid: REQ-ML-L-001
 use_case: image_classification   # object_detection | image_classification | pixel_segmentation | classification | regression | time_series_forecasting
-# input: datasets/sample.bin     # optional: path delivered to the binary (stdin/arg/env per runner config)
+# input:                        # optional inline input sent with the job request, either
+#   text: "sample-1\n"          #   literal text (utf8), or
+#                               #   file: datasets/sample.bin   (relative to this spec file; utf8 if valid, else base64)
+#                               # The Runner writes the decoded bytes into the job workspace and hands it to
+#                               # the binary per its input_mode (stdin/arg/env). Omit for a job without input.
 # timeout_secs: 300              # optional: time for the binary's runs, tools excluded (defaults to runner.job_timeout_secs)
 # repetitions: 10               # optional: measured runs of the binary (default 1)
 # warmup_repetitions: 3          # optional: unmeasured runs before measuring (default 0)

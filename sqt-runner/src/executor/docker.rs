@@ -39,10 +39,10 @@ pub struct DockerExecutor {
     binary_config: BinaryConfig,
     build_config: Option<BuildConfig>,
     tool_config: ToolConfig,
-    /// The directories a client-supplied job `input` path may come from
-    /// (`job_input.allowed_dirs`, else the binary's directory, #145). Empty -
-    /// as constructed when nothing was configured - allows no input at all.
-    allowed_input_dirs: Vec<PathBuf>,
+    /// Largest inline job input the Runner accepts, in decoded bytes
+    /// (`job_input.max_bytes`, declared as `max_input_bytes` in
+    /// `GET /api/v1/version`, #58).
+    max_input_bytes: u64,
     hardware: HardwareInfo,
     target_id: String,
     toolchain_versions: std::collections::HashMap<String, String>,
@@ -55,50 +55,6 @@ pub struct DockerExecutor {
     /// File content hashes remembered per `(path, size, mtime)`, so neither a
     /// binary nor an unchanged source is re-read every job (#149).
     file_keys: FileKeyCache,
-}
-
-/// Canonicalise a client-supplied job `input` path and check that it lies under
-/// one of the Runner's allowed input directories (#145).
-///
-/// `input` is untrusted: its directory is bind-mounted into the tool container,
-/// so the Runner accepts only a file under a directory the operator allows
-/// (`job_input.allowed_dirs`, else the binary's directory). Both sides are
-/// canonicalised first, so `..` and symlinks cannot leave an allowed directory;
-/// the canonical directory of the file is what gets mounted. `"/"` is never an
-/// allowed directory, and the input must be strictly inside one, so that the
-/// directory to mount is inside it as well.
-///
-/// The error returned names only the path the client sent, never a host
-/// directory of the Runner; the reason is logged.
-///
-/// # Errors
-///
-/// Returns an error when the path does not exist or is not under an allowed
-/// directory. The caller refuses the job with 400 `VALIDATION_ERROR`.
-pub fn resolve_input_path(input: &str, allowed_dirs: &[PathBuf]) -> Result<PathBuf> {
-    let refuse = |reason: String| {
-        tracing::warn!(
-            input = %input,
-            reason = %reason,
-            "refusing a job input outside the allowed input directories"
-        );
-        anyhow::anyhow!("input '{input}' is not an allowed input path")
-    };
-
-    let canonical =
-        std::fs::canonicalize(input).map_err(|e| refuse(format!("not an accessible path: {e}")))?;
-    if canonical.parent().is_none() {
-        return Err(refuse("the file system root is not an input file".into()));
-    }
-
-    for dir in allowed_dirs.iter().filter_map(|d| std::fs::canonicalize(d).ok()) {
-        // `canonical != dir` keeps the file - and with it the directory to
-        // mount, its parent - inside the allowed directory.
-        if dir.as_os_str() != "/" && canonical != dir && canonical.starts_with(&dir) {
-            return Ok(canonical);
-        }
-    }
-    Err(refuse(format!("not under any of {} allowed directories", allowed_dirs.len())))
 }
 
 /// How long `/health` reuses a Docker readiness check before asking the
@@ -115,7 +71,10 @@ pub struct Prepared {
     /// Binary config with `path` resolved to the actual executable (the
     /// pre-built binary, or the freshly compiled one in build mode).
     binary_config: BinaryConfig,
-    /// Resolved input path for this job, if any.
+    /// Path of the file inside the job workspace that holds the job's decoded
+    /// inline input, if it has one. The container sees the same path (the
+    /// workspace is bind-mounted at the same path and the input directory is
+    /// mounted read-only).
     input: Option<String>,
 }
 
@@ -142,7 +101,7 @@ impl DockerExecutor {
             binary_config,
             build_config,
             tool_config,
-            allowed_input_dirs: Vec::new(),
+            max_input_bytes: crate::config::JobInputConfig::default().max_bytes,
             hardware,
             target_id,
             toolchain_versions,
@@ -153,10 +112,10 @@ impl DockerExecutor {
         }
     }
 
-    /// Allow job inputs only from `dirs` (`job_input.allowed_dirs`, else the
-    /// binary's directory, #145). Without it no job may name an input.
-    pub fn with_allowed_input_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
-        self.allowed_input_dirs = dirs;
+    /// Set the largest inline job input this backend accepts, in decoded
+    /// bytes (`job_input.max_bytes`, #58).
+    pub fn with_max_input_bytes(mut self, max_input_bytes: u64) -> Self {
+        self.max_input_bytes = max_input_bytes;
         self
     }
 
@@ -277,18 +236,6 @@ impl LifecycleBackend for DockerExecutor {
 
         docker::check_docker().context("Docker check failed")?;
 
-        // A missing allowed input directory is not fatal — the ML-L Provider
-        // may fill it before the first job — but the operator should know, as
-        // every job input under it will be refused (#145).
-        for dir in &self.allowed_input_dirs {
-            if !dir.is_dir() {
-                tracing::warn!(
-                    directory = %dir.display(),
-                    "allowed job input directory does not exist; job inputs from it are refused"
-                );
-            }
-        }
-
         let images: Vec<(&str, &str)> = [
             (self.tool_config.run_image.as_deref(), "run"),
             (self.tool_config.valgrind_image.as_deref(), "valgrind"),
@@ -338,11 +285,11 @@ impl LifecycleBackend for DockerExecutor {
             );
         }
         instrumentation_plan(&request.instrumentation, self.tools())?;
-        // A client-supplied input must not name a file outside the allowed
-        // input directories (#145). Checked here, at submission, so a refused
-        // job is never queued.
-        if let Some(input) = request.input.as_ref().and_then(serde_json::Value::as_str) {
-            resolve_input_path(input, &self.allowed_input_dirs)?;
+        // Inline input is validated at submission, so a refused job is never
+        // queued: the data must decode, and its decoded size must fit the
+        // Runner's `job_input.max_bytes` limit (#58).
+        if let Some(input) = request.input.as_ref() {
+            super::decode_input_within(input, self.max_input_bytes)?;
         }
         Ok(())
     }
@@ -390,12 +337,12 @@ impl LifecycleBackend for DockerExecutor {
             push_dir(&mut paths, &build.engine_lib);
             paths.extend(build.include_dirs.iter().cloned());
         }
-        paths.extend(self.allowed_input_dirs.iter().map(|d| d.display().to_string()));
         paths
     }
 
     /// Phase 1: resolve the binary to run (compile in build mode, else use the
-    /// pre-built one) and the input path for this job.
+    /// pre-built one) and, when the request carries inline input, decode it
+    /// into a file in the job workspace (#58).
     fn prepare(&self, ctx: &JobContext) -> Result<Self::Prepared> {
         let binary_config = if let Some(build) = self.build_config.as_ref() {
             let output = ctx.workspace.join("binary");
@@ -445,12 +392,21 @@ impl LifecycleBackend for DockerExecutor {
             self.binary_config.clone()
         };
 
-        let input = match ctx.request.input.as_ref().and_then(serde_json::Value::as_str) {
-            // Canonicalised again (it was checked at submission) so that the
-            // directory mounted and the path given to the binary are the ones
-            // verified to be under an allowed input directory (#145).
+        // Decode the inline input into a file inside the job workspace; the
+        // binary receives that path (or its bytes on stdin, per input_mode).
+        // Checked again here so the limit holds for a backend used without
+        // the HTTP submission check.
+        let input = match ctx.request.input.as_ref() {
             Some(raw) => {
-                Some(resolve_input_path(raw, &self.allowed_input_dirs)?.display().to_string())
+                let bytes = super::decode_input_within(raw, self.max_input_bytes)?;
+                let dir = ctx.workspace.join("input");
+                let file = dir.join("input.bin");
+                std::fs::create_dir_all(&dir).with_context(|| {
+                    format!("cannot create the input directory {}", dir.display())
+                })?;
+                std::fs::write(&file, &bytes)
+                    .with_context(|| format!("cannot write the job input {}", file.display()))?;
+                Some(file.display().to_string())
             }
             None => None,
         };
@@ -807,103 +763,14 @@ mod tests {
         super::super::job_error(err).code == sqt_types::JobErrorCode::Timeout
     }
 
-    // --- Job input allow-list (#145) ---------------------------------------
+    // --- Inline job input (#58) ---------------------------------------------
 
-    /// A file under an allowed input directory is accepted, and comes back
-    /// canonicalised; the canonical path is what gets mounted and passed to
-    /// the binary.
-    /// Verifies: SRS-RES-001
+    /// A valid inline input passes the submission check, and one whose
+    /// decoded bytes exceed the Runner's `max_input_bytes` is refused there
+    /// with a message naming the size and the limit.
+    /// Verifies: SRS-RES-003, SRS-IF-002
     #[test]
-    fn an_input_under_an_allowed_directory_is_accepted_canonicalised() {
-        let root = tempfile::tempdir().unwrap();
-        let allowed = root.path().join("inputs");
-        std::fs::create_dir(&allowed).unwrap();
-        let file = allowed.join("sample.bin");
-        std::fs::write(&file, b"x").unwrap();
-
-        let resolved =
-            resolve_input_path(file.to_str().unwrap(), std::slice::from_ref(&allowed)).unwrap();
-        assert_eq!(resolved, std::fs::canonicalize(&file).unwrap());
-        assert!(resolved.starts_with(std::fs::canonicalize(&allowed).unwrap()));
-        // Also accepted through a path that climbs out and back in.
-        let wandering = format!("{}/inputs/../inputs/sample.bin", root.path().display());
-        assert_eq!(resolve_input_path(&wandering, &[allowed]).unwrap(), resolved);
-    }
-
-    /// A file outside the allowed input directories is refused, whether named
-    /// directly, through `..` or through a symlink pointing out of them, and
-    /// no host directory of the Runner appears in the error.
-    /// Verifies: SRS-RES-001
-    #[test]
-    fn an_input_outside_the_allowed_directories_is_refused() {
-        let root = tempfile::tempdir().unwrap();
-        let allowed = root.path().join("inputs");
-        let outside = root.path().join("secrets");
-        std::fs::create_dir(&allowed).unwrap();
-        std::fs::create_dir(&outside).unwrap();
-        let secret = outside.join("passwd");
-        std::fs::write(&secret, b"x").unwrap();
-        std::os::unix::fs::symlink(&secret, allowed.join("link")).unwrap();
-
-        let attempts = [
-            secret.to_str().unwrap().to_string(),
-            format!("{}/../secrets/passwd", allowed.display()),
-            allowed.join("link").to_str().unwrap().to_string(),
-            // A directory of its own: mounting it would mount its parent.
-            allowed.to_str().unwrap().to_string(),
-        ];
-        for attempt in attempts {
-            let err = resolve_input_path(&attempt, std::slice::from_ref(&allowed))
-                .expect_err("outside the allowed directory");
-            // The message is exactly the client's own path and nothing else:
-            // no directory of the Runner's configuration is named.
-            assert_eq!(
-                format!("{err:#}"),
-                format!("input '{attempt}' is not an allowed input path")
-            );
-        }
-    }
-
-    /// A path that does not exist, and the file system root, are refused; with
-    /// no allowed directory configured no input at all is accepted.
-    /// Verifies: SRS-RES-001
-    #[test]
-    fn a_missing_input_and_the_file_system_root_are_refused() {
-        let root = tempfile::tempdir().unwrap();
-        let allowed = root.path().join("inputs");
-        std::fs::create_dir(&allowed).unwrap();
-        let allowed = [allowed];
-
-        assert!(resolve_input_path("relative/does-not-exist.bin", &allowed).is_err());
-        assert!(
-            resolve_input_path("/", &allowed)
-                .expect_err("`/` is no input")
-                .to_string()
-                .contains("not an allowed input path")
-        );
-        // Even a configuration that allowed `/` would not accept it: `/` is
-        // never an allowed directory and is not a file inside one.
-        assert!(resolve_input_path("/", &[PathBuf::from("/")]).is_err());
-
-        let file = root.path().join("inputs/sample.bin");
-        std::fs::write(&file, b"x").unwrap();
-        assert!(resolve_input_path(file.to_str().unwrap(), &[]).is_err(), "no allowed dir");
-        assert!(resolve_input_path(file.to_str().unwrap(), &allowed).is_ok());
-    }
-
-    /// A request naming an input outside the allowed directories is refused at
-    /// submission with the backend's `check_request`, so the job never queues.
-    /// Verifies: SRS-RES-001, SRS-IF-002
-    #[test]
-    fn check_request_refuses_an_input_outside_the_allowed_directories() {
-        let root = tempfile::tempdir().unwrap();
-        let allowed = root.path().join("inputs");
-        std::fs::create_dir(&allowed).unwrap();
-        let inside = allowed.join("sample.bin");
-        std::fs::write(&inside, b"x").unwrap();
-        let outside = root.path().join("outside.txt");
-        std::fs::write(&outside, b"x").unwrap();
-
+    fn check_request_refuses_an_input_over_the_size_limit() {
         let executor = DockerExecutor::new(
             make_config("/opt/bin/app", &[], crate::config::InputMode::Stdin),
             None,
@@ -923,23 +790,115 @@ mod tests {
             "test".into(),
             std::collections::HashMap::new(),
         )
-        .with_allowed_input_dirs(vec![allowed]);
+        .with_max_input_bytes(8);
 
-        let with_input = |input: &str| {
+        let with_input = |input: sqt_types::JobInput| {
             let mut req = request(1, None, MeasurementMode::Latency);
-            req.input = Some(serde_json::Value::from(input));
+            req.input = Some(input);
             req
         };
-        assert!(executor.check_request(&with_input(inside.to_str().unwrap())).is_ok());
         assert!(executor.check_request(&request(1, None, MeasurementMode::Latency)).is_ok());
+        assert!(
+            executor
+                .check_request(&with_input(sqt_types::JobInput {
+                    encoding: sqt_types::InputEncoding::Utf8,
+                    data: "12345678".into(),
+                }))
+                .is_ok(),
+            "exactly the limit fits"
+        );
+        let utf8_err = executor
+            .check_request(&with_input(sqt_types::JobInput {
+                encoding: sqt_types::InputEncoding::Utf8,
+                data: "123456789".into(),
+            }))
+            .expect_err("9 bytes over a limit of 8 must be refused");
+        let message = format!("{utf8_err:#}");
+        assert!(message.contains("9 bytes"), "{message}");
+        assert!(message.contains("limit of 8 bytes"), "{message}");
+
+        // The limit applies to the decoded bytes, not to the base64 string:
+        // "MTIzNDU2Nzg5" is 9 bytes in 12 characters.
+        let b64_err = executor
+            .check_request(&with_input(sqt_types::JobInput {
+                encoding: sqt_types::InputEncoding::Base64,
+                data: "MTIzNDU2Nzg5".into(),
+            }))
+            .expect_err("decoded 9 bytes over a limit of 8");
+        assert!(format!("{b64_err:#}").contains("9 bytes"), "{b64_err:#}");
+        executor
+            .check_request(&with_input(sqt_types::JobInput {
+                encoding: sqt_types::InputEncoding::Base64,
+                data: "MTIzNDU2Nzg=".into(),
+            }))
+            .expect("decode to 8 bytes");
+        // Invalid base64 is refused at submission too.
         let err = executor
-            .check_request(&with_input(outside.to_str().unwrap()))
-            .expect_err("outside the allowed directory");
-        assert!(format!("{err:#}").contains("not an allowed input path"), "{err:#}");
-        assert!(executor.check_request(&with_input("/")).is_err());
+            .check_request(&with_input(sqt_types::JobInput {
+                encoding: sqt_types::InputEncoding::Base64,
+                data: "not base64!".into(),
+            }))
+            .expect_err("invalid base64");
+        assert!(format!("{err:#}").contains("base64"), "{err:#}");
     }
 
-    /// Helper for [`check_request_refuses_an_input_outside_the_allowed_directories`].
+    /// `prepare` decodes the inline input into a file inside the job
+    /// workspace: UTF-8 text as it stands, base64 to its bytes. That file is
+    /// what the binary receives (via stdin or the path per `input_mode`).
+    /// Verifies: SRS-IF-002, SRS-RES-003
+    #[test]
+    fn prepare_writes_the_decoded_inline_input_into_the_workspace() {
+        let executor = DockerExecutor::new(
+            make_config("/opt/bin/app", &[], crate::config::InputMode::Stdin),
+            None,
+            ToolConfig {
+                run_image: Some("sqt-run:latest".into()),
+                valgrind_image: None,
+                valgrind_nofile_limit: None,
+                coverage_image: None,
+                sonar_url: None,
+                sonar_token: None,
+                sonar_connect_timeout: Duration::from_secs(5),
+                sonar_request_timeout: Duration::from_secs(10),
+                sonar_project_key: None,
+                static_image: None,
+            },
+            sqt_types::HardwareInfo::default(),
+            "test".into(),
+            std::collections::HashMap::new(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path();
+        let mut request = request(1, None, MeasurementMode::Latency);
+        request.input = Some(sqt_types::JobInput {
+            encoding: sqt_types::InputEncoding::Utf8,
+            data: "hello\n".into(),
+        });
+        let ctx = JobContext { request: &request, workspace, timeout: Duration::from_mins(1) };
+        let prepared = executor.prepare(&ctx).unwrap();
+        let path = prepared.input.expect("prepared input path");
+        assert_eq!(
+            Path::new(&path),
+            workspace.join("input").join("input.bin"),
+            "the input lives in the workspace"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello\n");
+
+        request.input = Some(sqt_types::JobInput {
+            encoding: sqt_types::InputEncoding::Base64,
+            data: "AAEC/w==".into(),
+        });
+        let ctx = JobContext { request: &request, workspace, timeout: Duration::from_mins(1) };
+        let prepared = executor.prepare(&ctx).unwrap();
+        let path = prepared.input.expect("prepared input path");
+        assert_eq!(std::fs::read(&path).unwrap(), [0, 1, 2, 255]);
+
+        // No input: no file and no path.
+        request.input = None;
+        let ctx = JobContext { request: &request, workspace, timeout: Duration::from_mins(1) };
+        assert!(executor.prepare(&ctx).unwrap().input.is_none());
+    }
+
     fn make_config(
         path: &str,
         args: &[&str],

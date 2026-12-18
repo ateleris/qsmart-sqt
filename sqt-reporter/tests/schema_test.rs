@@ -227,7 +227,25 @@ fn schema_rejects_inputs_the_loader_rejects() {
     });
     assert_valid(&spec_validator, &base_spec, "minimal spec");
 
+    // Contract 3.0 inline input: `{ file }` or `{ text }`.
+    for input in [serde_json::json!({"text": "sample\n"}), serde_json::json!({"file": "data.bin"})]
+    {
+        let mut with_input = base_spec.clone();
+        with_input["input"] = input;
+        assert_valid(&spec_validator, &with_input, "inline input");
+    }
+
     let mut invalid_specs: Vec<(&str, Value)> = Vec::new();
+    for (what, input) in [
+        ("plain string input", serde_json::json!("data.bin")),
+        ("unknown input key", serde_json::json!({"path": "data.bin"})),
+        ("both input keys", serde_json::json!({"file": "a", "text": "b"})),
+        ("non-string input file", serde_json::json!({"file": 1})),
+    ] {
+        let mut bad_input = base_spec.clone();
+        bad_input["input"] = input;
+        invalid_specs.push((what, bad_input));
+    }
     let mut repetitions_zero = base_spec.clone();
     repetitions_zero["repetitions"] = serde_json::json!(0);
     invalid_specs.push(("repetitions 0", repetitions_zero));

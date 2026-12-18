@@ -81,7 +81,8 @@ pub fn collect(
 /// shell with the same arguments, input redirection and `-e` variables as
 /// [`run_binary::collect`], under `valgrind --tool=memcheck --leak-check=full`
 /// writing its XML into the job workspace. The binary's directory and the
-/// input's directory are mounted read-only; only the workspace is writable.
+/// directory of the job's input file in the workspace are mounted read-only;
+/// the rest of the workspace is writable.
 fn valgrind_spec(
     image: &str,
     binary_config: &BinaryConfig,

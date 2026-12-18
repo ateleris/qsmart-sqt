@@ -24,9 +24,9 @@ use serde_json::Value;
 use sqt_types::{
     AcceptedStatus, ApiError, AsanFinding, Attachment, DocsResponse, ErrorCode, ErrorResponse,
     HardwareInfo, HardwareType, HealthCheckValue, HealthChecks, HealthResponse, HealthStatus,
-    Instrumentation, JobAccepted, JobError, JobErrorCode, JobMetrics, JobOutput, JobRequest,
-    JobStatus, JobStatusResponse, MeasurementMode, Profile, StrictdocDocument, VersionResponse,
-    WorkloadType,
+    InputEncoding, Instrumentation, JobAccepted, JobError, JobErrorCode, JobInput, JobMetrics,
+    JobOutput, JobRequest, JobStatus, JobStatusResponse, MeasurementMode, Profile,
+    StrictdocDocument, VersionResponse, WorkloadType,
 };
 
 fn openapi() -> Value {
@@ -321,7 +321,12 @@ fn full_version_response() -> VersionResponse {
         os: "linux".to_string(),
         toolchain_versions: HashMap::from([("gcc".to_string(), "12.3.0".to_string())]),
         max_concurrent_jobs: Some(1),
+        max_input_bytes: 67_108_864,
     }
+}
+
+fn full_job_input() -> JobInput {
+    JobInput { encoding: InputEncoding::Utf8, data: "sample-1\n".to_string() }
 }
 
 fn full_hardware_info() -> HardwareInfo {
@@ -425,7 +430,7 @@ fn full_job_status_response() -> JobStatusResponse {
 fn full_job_request() -> JobRequest {
     JobRequest {
         use_case: WorkloadType::Regression,
-        input: Some(Value::String("datasets/sample".to_string())),
+        input: Some(full_job_input()),
         repetitions: 1,
         instrumentation: Instrumentation::Gprof,
         mode: MeasurementMode::Latency,
@@ -531,6 +536,7 @@ fn response_and_request_schemas_match_the_dtos() {
 
     assert_schema(&doc, schema!("VersionResponse"), &full_version_response());
     assert_schema(&doc, schema!("JobStatusResponse"), &full_job_status_response());
+    assert_schema(&doc, schema!("JobInput"), &full_job_input());
     assert_schema(&doc, schema!("JobRequest"), &full_job_request());
     assert_schema(&doc, schema!("JobError"), &full_job_error());
     assert_schema(&doc, schema!("AsanFinding"), &full_asan_finding());
@@ -674,6 +680,11 @@ fn enum_values_match_the_contract() {
         ],
     );
     assert_enum(&doc, inline_enum!("JobAccepted", "status"), &[AcceptedStatus::Accepted]);
+    assert_enum(
+        &doc,
+        inline_enum!("JobInput", "encoding"),
+        &[InputEncoding::Utf8, InputEncoding::Base64],
+    );
 }
 
 /// The error codes appear as inline `enum` lists in the contract, not as named

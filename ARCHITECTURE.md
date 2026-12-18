@@ -471,14 +471,14 @@ output_limits:                        # captured container output; the pipes are
   max_stdout_bytes: 67108864          # 64 MiB; more stdout fails the job with EXECUTION_ERROR
   max_stderr_bytes: 16777216          # 16 MiB; kept as first + last half with a "[truncated N bytes]" marker
 
-# Which host directories a job's `input` path may come from (#145). The input
-# is a client-supplied path: it is canonicalised, must lie under one of these
-# directories and is mounted read-only. Anything else — `/` included — is
-# refused at submission with 400 VALIDATION_ERROR. Default when omitted: the
-# directory of `binary.path` (of `docker.build.source` in build mode).
+# Largest inline job input the Runner accepts, in decoded bytes (#58).
+# Default: 64 MiB; 0 refuses every non-empty input. Declared as
+# `max_input_bytes` in GET /api/v1/version; a larger input is refused at
+# submission with 400 VALIDATION_ERROR naming its size and this limit. Path
+# inputs were dropped in contract 3.0: `job_input.allowed_dirs` no longer
+# exists and a config naming it is refused at load.
 job_input:
-  allowed_dirs:
-    - /data/inputs
+  max_bytes: 67108864
 
 # Docker-backend-specific settings
 docker:
@@ -558,17 +558,23 @@ docs:
 The binary and artifacts are configured at Runner startup, not per job (AD-018).
 To qualify a different version, restart the Runner with an updated config file.
 
-**Untrusted input (#145).** A job's `input` is a path on the Runner host chosen
-by the client, so the Runner treats it as untrusted: it is canonicalised and
-must be a file strictly inside one of `job_input.allowed_dirs` (default: the
-directory of the binary, or of `build.source` in build mode; `/` is never
-allowed). A path outside is refused at submission with 400 `VALIDATION_ERROR`,
-and the error names only the path the client sent. The file's canonical
-directory is bind-mounted **read-only**. Every tool container mounts only the
-per-job workspace writable; the binary's directory, the input's directory, the
-build sources and the include directories are read-only, so nothing next to
-the binary can be modified from inside a container. Tools that write next to
-the binary redirect their output into the workspace instead: gcov writes its
+**Untrusted inline input (#58, replacing the path allow-list of #145).** A
+job's `input` travels inline with the request (`JobInput`: `encoding` + `data`)
+and is untrusted data, not a host path: the Runner has no Runner-side input
+state, no dataset reference and no input allow-list. At submission the Runner
+decodes it (invalid base64 is 400 `VALIDATION_ERROR`) and refuses decoded bytes
+above `job_input.max_bytes` (default 64 MiB, declared as `max_input_bytes` in
+`GET /api/v1/version`) with 400 `VALIDATION_ERROR` naming the size and limit.
+The HTTP body limit is sized to admit a base64-encoded input up to that limit
+plus JSON framing; a larger body is 413 `PAYLOAD_TOO_LARGE`. In `prepare` the
+Runner writes the decoded bytes to `<workspace>/input/input.bin` and hands
+that file to the binary per `binary.input_mode` (stdin redirection, path
+argument or env variable), including the Valgrind tooling job. The workspace's
+`input/` directory is bind-mounted **read-only** inside the tool containers;
+the rest of the per-job workspace is writable, and the binary's directory,
+build sources and include directories are read-only, so nothing next to the
+binary can be modified from inside a container. Tools that write next to the
+binary redirect their output into the workspace instead: gcov writes its
 `.gcda` files there (the coverage binary is built there), `gmon.out` is written
 to the container's working directory, the Valgrind XML and the ASan reports
 name workspace paths.
@@ -669,10 +675,11 @@ not by config validation.
 `load` parses the YAML with `deny_unknown_fields` on every config struct — a
 misspelt key, a typo in `auth:` above all, is a startup error instead of a
 silently ignored line (#147) — and resolves `binary.path`, `workspace`,
-`docs.directory`, `job_input.allowed_dirs`, and any `docker.build.*` paths to
-absolute (Docker bind mounts require absolute paths); it refuses a configuration
-whose allowed input directories contain `/`, whose `runner_hardware.target_id`
-is blank (the report's target hardware identifier, SRS-DATA-003), or whose
+`docs.directory` and any `docker.build.*` paths to absolute (Docker bind mounts
+require absolute paths); it refuses a configuration whose
+`runner_hardware.target_id` is blank (the report's target hardware identifier,
+SRS-DATA-003), whose `hardware.cores` is 0, or that still names the dropped
+`job_input.allowed_dirs` (contract 3.0, #58), or whose
 `hardware.cores` is 0 (reported verbatim in `hardware.cores`, and the divisor of
 `cpu.avg_normalized_pct`). The bearer token from `auth.token_env` has its
 surrounding whitespace trimmed and an unset or blank variable stops startup; the
@@ -891,7 +898,8 @@ Test spec files are listed explicitly in the Reporter config (see §3.1):
 # specs/REQ-ML-L-003.sqt.yaml
 requirement_uid: REQ-ML-L-003
 use_case: image_classification        # workload type (SRS-FUNC-019)
-input: datasets/reference_mnist.bin
+input:                                # optional inline input (contract 3.0):
+  file: datasets/reference_mnist.bin  #   read relative to this spec file; or `text: "..."` (sent as utf8)
 timeout_secs: 120                     # optional; overrides project-default (SRS-PERF-004)
 
 constraints:
@@ -1150,10 +1158,12 @@ normative for the Reporter and for every Runner, and `sqt-types` (ADD C-SHR-01)
 holds its data types once for both sides. `sqt-types/tests/openapi_contract.rs`
 fails the build when the OpenAPI field names and the DTOs drift apart.
 
-> **Known contract drift**: `input` is typed as a discriminated union in the
-> contract but sent as a bare path string by the code; which of the two becomes
-> the contract is a pending decision (rest of F-H2 in `REVIEW_FINDINGS.md`). The
-> workload field is `use_case` on both sides.
+In contract 3.0 the orphan `JobInput` union was replaced by the inline form
+`{ encoding: "utf8" | "base64", data: string }` and `JobRequest.input` points
+at it (optional, `null` = no input); path inputs and dataset references were
+dropped (#58). `VersionResponse` declares `max_input_bytes`, the Runner's
+configured limit in decoded bytes. The workload field is `use_case` on both
+sides.
 
 #### Base URL
 ```
@@ -1313,10 +1323,9 @@ parameters of `sh -c` (`"$1"`, `"$2"`), never as text spliced into the script.
 **Error messages and the client (#145).** A `JobError` or `ErrorResponse`
 returned to a client states the reason without the Runner's own host paths:
 the Runner logs the message in full and replaces its configured paths (binary,
-build paths, allowed input directories, the job workspace) with
-`<runner-path>`. A refusal of a job `input` names only the path the client
-sent. Environment variable values of `binary.env` are never logged, only their
-names (SRS-OPS-005).
+build paths, the job workspace) with `<runner-path>`. Environment variable
+values of `binary.env` are never logged, only their names (SRS-OPS-005). The
+job input is logged by encoding and size, never by content.
 
 Static analysis and SonarQube depend only on the binary and its source, so the
 reference Runner runs them once per analysed content and reuses the result in
@@ -1441,7 +1450,7 @@ verbatim.
 ```json
 {
   "use_case": "image_classification",
-  "input": { "type": "images", "images": ["<base64-image>", "..."] },
+  "input": { "encoding": "base64", "data": "<base64-bytes>" },
   "repetitions": 10,
   "warmup_repetitions": 3,
   "instrumentation": "none",
@@ -1455,14 +1464,17 @@ The Runner uses the model, inference engine, and main program configured at star
 The Reporter does not transmit the model — it only specifies the workload type
 and measurement parameters.
 
-For large image batches (hundreds or thousands of images), the request body will be
-proportionally large. The server's HTTP frontend must be configured to accept it
-(e.g. `client_max_body_size 2g` in nginx). Alternatively, reference a server-side
-pre-loaded dataset via `input.type = "dataset_ref"` with a server-assigned identifier.
-The ADD ("Resources allocation") says job submission carries the workload type and
-measurement parameters, and that Reporter memory must not scale with payload size
-(SRS-RES-003); inline batches sit uneasily with that, which is one input to the
-pending `input` decision (§5.1). The code today sends a server-side path string.
+The input is inline (`encoding` + `data`) or absent. The Runner decodes it and
+writes it to `<workspace>/input/input.bin` in the job workspace, mounted
+read-only into the tool containers; `binary.input_mode` decides whether the
+binary reads it on stdin, from the path argument or from an environment
+variable. The decoded bytes are bounded by the Runner's `max_input_bytes`
+(`job_input.max_bytes`, default 64 MiB), declared in `GET /api/v1/version`; a
+larger input is refused with 400 `VALIDATION_ERROR` naming the size and the
+limit, and SQT Reporter refuses it before submitting any job. SQT Reporter
+holds spec inputs inline (shared once per spec, not copied per result) and the
+Runner's HTTP body limit is sized to admit an input up to `max_input_bytes`
+base64-encoded plus JSON framing (`PAYLOAD_TOO_LARGE` above that, #156).
 
 **Response** (202 Accepted):
 ```json
@@ -1774,11 +1786,11 @@ cpu.avg_normalized_pct = (average CPU used across all cores) / (core_count * 100
 ```
 
 **Error Codes**:
-- `VALIDATION_ERROR`: Invalid request parameters (e.g., unknown workload type, or a job `input` path the Runner does not accept, §5)
+- `VALIDATION_ERROR`: Invalid request parameters (e.g., unknown workload type, an inline job `input` that is not valid base64 or whose decoded bytes exceed `max_input_bytes`, §5)
 - `NOT_FOUND`: Job not found
 - `TIMEOUT`: Reserved; no route returns it (a job that outlasts its timeout ends `timed_out` with `error.code` `TIMEOUT`, not an `ErrorResponse`)
 - `UNAUTHORIZED`: Missing or invalid Bearer token
-- `PAYLOAD_TOO_LARGE`: The request body exceeds the Runner's size limit (413); the reference Runner's limit is 2 MiB
+- `PAYLOAD_TOO_LARGE`: The request body exceeds the Runner's HTTP body limit (413). The reference Runner sizes it to admit `max_input_bytes` decoded bytes base64-encoded plus 64 KiB of JSON framing; an input over `max_input_bytes` is 400 `VALIDATION_ERROR`
 - `INTERNAL_ERROR`: Internal server error; also the refusal of a `POST /api/v1/jobs` when the queue is full (#146; the contract defines no 429/503 for that operation)
 
 `details` is an optional object with free-form keys (contract 2.0; a string before).
@@ -2458,8 +2470,9 @@ for them under `docker/` (`Dockerfile.run`, `.valgrind`, `.coverage`, `.static`,
 `.sonar`) built by `docker/build-all.sh`.
 
 For each job the backend creates a per-job workspace directory and bind-mounts it
-(writable) plus the binary's directory and any input's directory (read-only)
-into the relevant tool container. Every container runs unprivileged, without
+(writable), with the workspace's `input/` directory (the job's inline input
+written by the Runner) read-only, plus the binary's directory (read-only) into
+the relevant tool container. Every container runs unprivileged, without
 capabilities, without privileges to gain and without a network (§5, “Untrusted
 input”, “Container hardening”):
 
@@ -3164,8 +3177,9 @@ planning with ESA and the ML-L role. Each release is a tag on this repository
 1. **Close SQT-SW-0**: work off the SQT-SW-0 items in `REVIEW_FINDINGS.md` and
    tag `v0.1.0`.
 2. **Agree the Runner API contract with the ML-L role** (SQT-TN-AP assumption),
-   including the pending `input` decision (§5.1) and the shape of
-   verification-activity invocation (§13.2 item 8).
+   including the shape of verification-activity invocation (§13.2 item 8); the
+   `input` decision is settled (inline `JobInput` with `max_input_bytes`,
+   contract 3.0, §5.1, #58).
 3. **Align on the ML-L Provider delivery format**: obtain a sample artifact bundle
    (inference engine + model + main program) and pin down the "Prepare AI System"
    step (§8.2, §13.1 item 1).

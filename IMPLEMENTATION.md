@@ -76,7 +76,10 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   `test_specs.files` — no directory scan (SRS-MAINT-002). A file's metadata is
   checked against the 64 MiB spec-file size budget before it is read whole; all
   listed files are loaded and every file's every validation error is reported
-  at once. Parses `use_case`, `input`, optional
+  at once. Parses `use_case`, `input` (contract 3.0 inline input: `{ file:
+  <path relative to the spec file> }`, read as bytes and sent as `utf8` if
+  valid UTF-8 else `base64`, or `{ text: "..." }` sent as `utf8`; a plain
+  string path is refused with a message explaining the 3.0 change), optional
   `repetitions`/`warmup_repetitions`/`mode`/`timeout_secs` (sent with the job,
   SRS-IF-002; specs that differ in them run as separate jobs),
   `instrumentation: [...]` (one tooling job per requested instrumentation,
@@ -149,8 +152,12 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
 - **Orchestrator** (`orchestrator/mod.rs`): version-compatibility gate at session
   start and in pre-flight (SRS-IF-008): it accepts exactly the contract version it
   was built for (`SUPPORTED_API`, 3.0) and refuses any other major.minor and
-  malformed versions (#116, #127); groups specs by (workload type, input, measurement
-  settings) into jobs; submits and polls the
+  malformed versions (#116, #127); refuses a specification whose inline input
+  exceeds the Runner's declared `max_input_bytes` right after the version
+  check and before any job is submitted (pre-flight reports it too), with a
+  message naming the spec, the decoded size and the limit (#58); groups specs
+  by (workload type, inline input, measurement settings) into jobs; submits
+  and polls the
   jobs concurrently, holding a permit from submit to completion under a bound
   that is the configured `max_concurrent_jobs` lowered to the Runner's declared
   `max_concurrent_jobs` (SRS-PERF-001/002), then evaluates; INFRA_ERROR outcome category,
@@ -363,13 +370,15 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
 - **Config** (`config.rs`): `backend:` discriminant + `docker:` section (tools +
   optional build step + `container` limits), `binary`, `workspace`,
   `max_finished_jobs`, `max_queued_jobs`, `max_timeout_secs`, `output_limits`,
-  `job_input.allowed_dirs`, `hardware`, `runner_hardware`, optional `docs`,
+  `job_input.max_bytes` (largest decoded inline input, default 64 MiB,
+  declared as `max_input_bytes` in `GET /api/v1/version`; the old
+  `job_input.allowed_dirs` path allow-list is gone and a stale config naming
+  it is refused at load, #58), `hardware`, `runner_hardware`, optional `docs`,
   optional `auth` and `tls`. Every config struct carries
   `deny_unknown_fields`, so a misspelt key — a typo in `auth:` above all — is a
   startup error rather than a silently ignored line (#147). All
-  paths resolved to absolute at load. `job_input.allowed_dirs` defaults to the
-  directory of `binary.path` (of `build.source` in build mode); `"/"` is
-  refused at load; the numeric bounds must be at least 1;
+  paths resolved to absolute at load; the numeric bounds must be at least 1
+  (`job_input.max_bytes` may be 0, refusing every non-empty input);
   `runner_hardware.target_id` must not be blank (the report's target hardware
   identifier, SRS-DATA-003) and `hardware.cores` must be at least 1 when set
   (it is reported verbatim and divides `cpu.avg_normalized_pct`, #147).
@@ -397,11 +406,15 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   `docker.container.user`), `--memory` (default 8192 MiB), `--pids-limit`
   (default 1024), `--cpus` when configured, and `--network` (default `none`,
   SRS-RES-002). Only the per-job workspace is mounted writable; the binary's
-  directory, the input's directory, build sources and include directories are
-  mounted `:ro`. A client-supplied job `input` is canonicalised and must lie
-  strictly inside one of `job_input.allowed_dirs` (default: the binary's
-  directory); a path outside — `/` included — is refused at submission with 400
-  `VALIDATION_ERROR` naming only the path the client sent. Job error messages
+  directory, build sources, include directories and the workspace's `input/`
+  directory (the job's inline input) are mounted `:ro`. A job's `input` arrives
+  inline (`JobInput` `encoding` + `data`, contract 3.0): the Runner decodes it
+  at submission to check it against `job_input.max_bytes` (400
+  `VALIDATION_ERROR` naming the size and limit when too large, and an invalid
+  base64 payload is refused there too), then writes the decoded bytes to
+  `<workspace>/input/input.bin` and passes it to the binary per
+  `binary.input_mode` (stdin, path argument or env variable). There is no
+  Runner-side input path and no input allow-list any more. Job error messages
   returned to clients have the Runner's own host paths replaced by
   `<runner-path>` (logged in full), and `binary.env` / container env are logged
   by key only (SRS-OPS-005). lcov receives its paths as positional parameters,
@@ -564,8 +577,10 @@ as GitHub settings: the `rustfmt`, `clippy`, `test`, `supply-chain` and `e2e`
 jobs are required on `dev` and `main` (SRS-CDR-003), and a tag ruleset blocks
 updating or deleting `v*` tags.
 
-**Runner security (#145).** The hardening and the input allow-list are in place
-(`ARCHITECTURE.md` §5). Open point: the containers run as the Runner's own
+**Runner security (#145).** The container hardening is in place
+(`ARCHITECTURE.md` §5); the input path allow-list it introduced was replaced
+by inline input with a `job_input.max_bytes` limit in #58. Open point: the
+containers run as the Runner's own
 uid:gid, so a Runner started as root starts root containers — the configuration
 is the operator's. (The Valgrind descriptor limit is set by #149:
 `--ulimit nofile=N:N`, default 1024, configurable as
@@ -627,8 +642,6 @@ defining one would be a contract change. `sqt-runner` tests cite SRS-RES-003.
   `return_code`; the Reporter has no implicit exit-code gate. The Runner half
   of #144 is done (a binary that never ran fails the job with
   `EXECUTION_ERROR`), the Reporter half is still open.
-- `input`: the OpenAPI `JobInput` union versus the free-form value the code
-  accepts is still a pending contract decision (rest of F-H2).
 - SRS-IF-010 is implemented on the Orchestrator and the reference Runner: a
   plain-`http://` Runner URL to any host but the local one is refused, with or
   without a bearer token and never through a proxy, and the Runner refuses to
@@ -689,7 +702,9 @@ measured); counts/durations/sizes have `minimum: 0`, percentages `0..100`,
 timestamps `format: date-time`; the Reporter rejects responses outside those
 bounds and formats with a schema violation (`INFRA_ERROR`); and the drift guard
 checks property names, `required`, types, nullability and closed objects for
-every DTO. Inline job input (#58), the `output.type` enum (#53) and
+every DTO. Inline job input (#58) has since replaced the orphan `JobInput`
+union with the inline `encoding` + `data` form, dropped path inputs and added
+`max_input_bytes` to `VersionResponse`; the `output.type` enum (#53) and
 429/`DOCS_UNAVAILABLE`/tool-null encoding (#160) remain later contract tasks.
 
 **Dependencies:** cargo-audit reports no vulnerability and no warning (R-7

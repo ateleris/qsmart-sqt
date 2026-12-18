@@ -27,7 +27,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-const VERSION_BODY: &str = r#"{"api_version":"3.0","runner_version":"0.1.0","target_id":"x","os":"linux","toolchain_versions":{}}"#;
+const VERSION_BODY: &str = r#"{"api_version":"3.0","runner_version":"0.1.0","target_id":"x","os":"linux","toolchain_versions":{},"max_input_bytes":67108864}"#;
 
 /// What the scripted server does after reading one request.
 #[derive(Clone, Copy)]

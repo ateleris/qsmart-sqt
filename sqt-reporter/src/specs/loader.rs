@@ -17,12 +17,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use base64::Engine as _;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use sqt_types::{MeasurementMode, WorkloadType};
+use sqt_types::{InputEncoding, JobInput, MeasurementMode, WorkloadType};
 
 use crate::constraint::{Constraint, MetricKind, Op, metric_kind};
-use crate::metrics::Target;
+use crate::metrics::{SpecInput, Target};
 use crate::specs::{Measurement, TestSpec, UnreconcilableConstraint};
 
 /// Maximum size of one spec file: 64 MiB (room for inline reference data). The loader reads a spec only after
@@ -84,6 +85,86 @@ pub(crate) struct RawConstraint {
     value: RawValue,
 }
 
+/// The `input` of a specification as written in the file.
+///
+/// Since contract 3.0 the job input travels inline with the request: the
+/// specification names its data either as a file next to the specification
+/// (`input: { file: <path> }`) or as literal text (`input: { text: "..." }`).
+/// A plain string, which 2.x sent as a Runner-side input path, is refused
+/// with a message explaining the change.
+#[derive(Debug, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum RawInput {
+    /// Input read from a file, relative to the specification file's directory;
+    /// sent as `utf8` if the bytes are valid UTF-8, else as `base64`.
+    File {
+        /// Path to the input file, relative to the specification file's
+        /// directory (an absolute path is used as it is).
+        file: String,
+    },
+    /// Literal text input, sent as `utf8`.
+    Text {
+        /// The text itself.
+        text: String,
+    },
+}
+
+/// Length of `s` for an error message about a plain-string `input` path.
+fn shortened(s: &str) -> String {
+    const MAX: usize = 80;
+    match s.char_indices().nth(MAX) {
+        Some((end, _)) => format!("{}…", &s[..end]),
+        None => s.to_string(),
+    }
+}
+
+impl<'de> Deserialize<'de> for RawInput {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value {
+            serde_json::Value::String(path) => {
+                let shown = shortened(&path);
+                Err(serde::de::Error::custom(format!(
+                    "`input: \"{shown}\"` is a plain string; contract 3.0 carries job input inline \
+                     and dropped path inputs. Write `input: {{ file: \"{shown}\" }}` (read relative \
+                     to the specification file) or `input: {{ text: \"...\" }}`"
+                )))
+            }
+            serde_json::Value::Object(mut map) => {
+                if map.len() != 1 {
+                    return Err(serde::de::Error::custom(
+                        "`input` must have exactly one key: `file` (a path relative to the \
+                         specification file) or `text` (inline text)",
+                    ));
+                }
+                if let Some(value) = map.remove("file") {
+                    let file = value.as_str().ok_or_else(|| {
+                        serde::de::Error::custom("`input.file` must be a string path")
+                    })?;
+                    Ok(Self::File { file: file.to_string() })
+                } else if let Some(value) = map.remove("text") {
+                    let text = value
+                        .as_str()
+                        .ok_or_else(|| serde::de::Error::custom("`input.text` must be a string"))?;
+                    Ok(Self::Text { text: text.to_string() })
+                } else {
+                    let key = map.keys().next().map_or("", String::as_str);
+                    Err(serde::de::Error::custom(format!(
+                        "unknown `input` key '{key}'; write `input: {{ file: <path> }}` or \
+                         `input: {{ text: \"...\" }}`"
+                    )))
+                }
+            }
+            other => Err(serde::de::Error::custom(format!(
+                "`input` must be `{{ file: <path> }}` or `{{ text: \"...\" }}`, got {other}"
+            ))),
+        }
+    }
+}
+
 /// A declarative qualification specification (`*.sqt.yaml`): one ML-L
 /// requirement, the workload that exercises it, how the Runner measures it,
 /// and the constraints its measurements must meet. Unknown keys are refused,
@@ -102,9 +183,12 @@ pub(crate) struct RawTestSpec {
     #[serde(default, deserialize_with = "use_case_key")]
     #[schemars(with = "Option<String>")]
     use_case: UseCaseKey,
-    /// Optional path to the workload input delivered to the binary (for the
-    /// Runner: relative to its allowed input directories).
-    input: Option<PathBuf>,
+    /// Optional inline input delivered to the binary with the job request:
+    /// `{ file: <path relative to the specification file> }` (read as bytes;
+    /// sent as `utf8` if valid UTF-8, else `base64`) or `{ text: "..." }`
+    /// (sent as `utf8`). A plain string path is refused since contract 3.0.
+    #[serde(default)]
+    input: Option<RawInput>,
     /// Measured runs of the binary; 1 to 10000, default 1. Some metrics need
     /// a minimum (`time.latency_p50_ms` 2, `p95` 20, `p99` 100).
     #[serde(default)]
@@ -464,6 +548,7 @@ fn mode_name(mode: &MeasurementMode) -> &'static str {
 )]
 fn convert_spec(
     raw: RawTestSpec,
+    spec_dir: &Path,
     default_timeout_secs: u64,
     job_safety_timeout_secs: u64,
 ) -> anyhow::Result<Vec<TestSpec>> {
@@ -712,15 +797,22 @@ fn convert_spec(
         }
     };
 
+    let input = match raw.input.as_ref() {
+        Some(raw_input) => match load_spec_input(raw_input, spec_dir) {
+            Ok(input) => Some(input),
+            Err(e) => {
+                errors.push(format!("input in spec '{uid}': {e:#}"));
+                None
+            }
+        },
+        None => None,
+    };
+
     if !errors.is_empty() {
         bail!("invalid specification:\n{}", errors.join("\n"));
     }
 
-    let target = Target {
-        input: raw.input,
-        timeout: Duration::from_secs(timeout_secs),
-        ..Target::default()
-    };
+    let target = Target { input, timeout: Duration::from_secs(timeout_secs), ..Target::default() };
     let measurement = Measurement { repetitions, warmup_repetitions, mode };
     let spec = TestSpec {
         requirement_uid: trimmed_uid,
@@ -742,6 +834,39 @@ fn convert_spec(
         .iter()
         .map(|workload| TestSpec { workload_type: workload.clone(), ..spec.clone() })
         .collect())
+}
+
+/// Turn the specification's `input` (`{ file }` or `{ text }`) into the
+/// inline `JobInput` sent with the job request (contract 3.0). A file is read
+/// relative to `spec_dir`, the directory of the specification file; its bytes
+/// go as `utf8` when they are valid UTF-8, else as `base64`. Text goes as
+/// `utf8`.
+fn load_spec_input(raw: &RawInput, spec_dir: &Path) -> anyhow::Result<SpecInput> {
+    match raw {
+        RawInput::Text { text } => Ok(SpecInput {
+            wire: JobInput { encoding: InputEncoding::Utf8, data: text.clone() },
+            label: "inline text".to_string(),
+        }),
+        RawInput::File { file } => {
+            let given = Path::new(file);
+            let path = if given.is_absolute() { given.to_path_buf() } else { spec_dir.join(given) };
+            let bytes = std::fs::read(&path).with_context(|| {
+                format!(
+                    "cannot read input file '{}' (resolved from '{file}' against the \
+                     specification file's directory)",
+                    path.display()
+                )
+            })?;
+            let wire = match String::from_utf8(bytes) {
+                Ok(text) => JobInput { encoding: InputEncoding::Utf8, data: text },
+                Err(e) => JobInput {
+                    encoding: InputEncoding::Base64,
+                    data: base64::engine::general_purpose::STANDARD.encode(e.into_bytes()),
+                },
+            };
+            Ok(SpecInput { wire, label: file.clone() })
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -814,7 +939,12 @@ fn load_one_spec(
         std::fs::read_to_string(path).with_context(|| format!("reading '{}'", path.display()))?;
     let raw: RawTestSpec = serde_saphyr::from_str(&content)
         .with_context(|| format!("parsing YAML in '{}'", path.display()))?;
-    convert_spec(raw, default_timeout_secs, job_safety_timeout_secs)
+    convert_spec(
+        raw,
+        path.parent().unwrap_or_else(|| Path::new(".")),
+        default_timeout_secs,
+        job_safety_timeout_secs,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -838,7 +968,7 @@ mod tests {
         job_safety_timeout_secs: u64,
     ) -> anyhow::Result<Vec<TestSpec>> {
         let raw: RawTestSpec = serde_saphyr::from_str(yaml).with_context(|| "parsing test YAML")?;
-        convert_spec(raw, default_timeout_secs, job_safety_timeout_secs)
+        convert_spec(raw, Path::new("."), default_timeout_secs, job_safety_timeout_secs)
     }
 
     /// The first specification of a YAML string; for files that declare a `use_case`.
@@ -865,13 +995,14 @@ constraints:
         assert_eq!(spec.constraints.len(), 1);
     }
 
-    /// Verifies: SRS-FUNC-003
+    /// Verifies: SRS-FUNC-003, SRS-IF-002
     #[test]
     fn parse_full_spec_with_all_fields() {
         let yaml = r#"
 requirement_uid: REQ-ML-002
 use_case: regression
-input: datasets/reference.bin
+input:
+  text: "sample input\n"
 repetitions: 5
 timeout_secs: 120
 constraints:
@@ -888,9 +1019,103 @@ constraints:
         let spec = parse_yaml(yaml).expect("full spec should parse");
         assert_eq!(spec.requirement_uid, "REQ-ML-002");
         assert_eq!(spec.workload_type, WorkloadType::Regression);
-        assert_eq!(spec.target.input, Some(PathBuf::from("datasets/reference.bin")));
+        let input = spec.target.input.expect("the text input is loaded");
+        assert_eq!(
+            input.wire,
+            JobInput { encoding: InputEncoding::Utf8, data: "sample input\n".into() }
+        );
+        assert_eq!(input.label, "inline text");
+        assert_eq!(input.byte_len(), 13);
         assert_eq!(spec.target.timeout, Duration::from_mins(2));
         assert_eq!(spec.constraints.len(), 3);
+    }
+
+    /// A specification's `input: { text }` is sent as UTF-8 data inline with
+    /// the job request, and a plain string path — the 2.x Runner-side path
+    /// that contract 3.0 dropped — is refused with a message naming the new
+    /// forms.
+    /// Verifies: SRS-FUNC-003, SRS-IF-002
+    #[test]
+    fn a_plain_string_input_is_refused_with_the_3_0_explanation() {
+        let yaml = r"
+requirement_uid: REQ-OLD-INPUT
+use_case: regression
+input: datasets/sample.bin
+constraints:
+  - metric: return_code
+    operator: eq
+    value: 0
+";
+        let err = parse_yaml(yaml).expect_err("a plain string input must be refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("plain string"), "{message}");
+        assert!(message.contains("3.0"), "{message}");
+        assert!(message.contains("input: { file:"), "{message}");
+        assert!(message.contains("input: { text:"), "{message}");
+    }
+
+    /// `input: { file: <path> }` is read as bytes relative to the
+    /// specification file: valid UTF-8 goes as `utf8`, binary bytes as
+    /// `base64`. Unknown input keys are refused.
+    /// Verifies: SRS-FUNC-003, SRS-IF-002
+    #[test]
+    fn a_file_input_is_read_relative_to_the_spec_and_encoded_by_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let specs = dir.path().join("specs");
+        std::fs::create_dir(&specs).unwrap();
+        std::fs::write(specs.join("text.txt"), "héllo\n").unwrap();
+        std::fs::write(specs.join("bytes.bin"), [0u8, 1, 2, 255]).unwrap();
+        let text_spec = specs.join("text.sqt.yaml");
+        std::fs::write(
+            &text_spec,
+            "requirement_uid: REQ-FILE-TEXT\nuse_case: regression\ninput:\n  file: text.txt\n\
+             constraints:\n  - metric: return_code\n    operator: eq\n    value: 0\n",
+        )
+        .unwrap();
+        let binary_spec = specs.join("bytes.sqt.yaml");
+        std::fs::write(
+            &binary_spec,
+            "requirement_uid: REQ-FILE-BIN\nuse_case: regression\ninput:\n  file: bytes.bin\n\
+             constraints:\n  - metric: return_code\n    operator: eq\n    value: 0\n",
+        )
+        .unwrap();
+
+        let loaded = load_specs(&[text_spec, binary_spec], 300, 14_400).unwrap();
+        assert_eq!(loaded.len(), 2);
+        let text = loaded[0].target.input.as_ref().unwrap();
+        assert_eq!(text.wire, JobInput { encoding: InputEncoding::Utf8, data: "héllo\n".into() });
+        assert_eq!(text.label, "text.txt");
+        assert_eq!(text.byte_len(), 7);
+        let binary = loaded[1].target.input.as_ref().unwrap();
+        assert_eq!(
+            binary.wire,
+            JobInput {
+                encoding: InputEncoding::Base64,
+                data: base64::engine::general_purpose::STANDARD.encode([0u8, 1, 2, 255]),
+            }
+        );
+        assert_eq!(binary.label, "bytes.bin");
+        assert_eq!(binary.byte_len(), 4);
+
+        // A missing input file is a load error naming the path.
+        let missing = specs.join("missing.sqt.yaml");
+        std::fs::write(
+            &missing,
+            "requirement_uid: REQ-FILE-MISSING\nuse_case: regression\ninput:\n  file: nope.bin\n\
+             constraints:\n  - metric: return_code\n    operator: eq\n    value: 0\n",
+        )
+        .unwrap();
+        let err = load_specs(&[missing], 300, 14_400).unwrap_err();
+        assert!(format!("{err:#}").contains("nope.bin"), "{err:#}");
+
+        // Unknown or multiple input keys are refused.
+        for input in ["{ path: data.bin }", "{ file: a, text: b }", "{ file: 1 }"] {
+            let yaml = format!(
+                "requirement_uid: REQ-INPUT-KEY\nuse_case: regression\ninput: {input}\n\
+                 constraints:\n  - metric: return_code\n    operator: eq\n    value: 0\n"
+            );
+            assert!(parse_yaml_all(&yaml).is_err(), "{input} must be refused");
+        }
     }
 
     /// Verifies: SRS-FUNC-003
@@ -1075,14 +1300,15 @@ constraints:
     /// Verifies: SRS-FUNC-019
     #[test]
     fn spec_without_use_case_expands_to_every_workload_type() {
-        let yaml = r"
+        let yaml = r#"
 requirement_uid: REQ-ALL
-input: data/sample
+input:
+  text: "sample"
 constraints:
   - metric: return_code
     operator: eq
     value: 0
-";
+"#;
         let specs = parse_yaml_all(yaml).expect("a spec without use_case loads");
         let workloads: Vec<_> = specs.iter().map(|s| s.workload_type.clone()).collect();
         assert_eq!(workloads, ML_SPACE_PROFILE.to_vec());
@@ -1090,7 +1316,9 @@ constraints:
             assert_eq!(spec.requirement_uid, "REQ-ALL");
             assert!(spec.fan_out);
             assert_eq!(spec.constraints.len(), 1);
-            assert_eq!(spec.target.input.as_deref(), Some(std::path::Path::new("data/sample")));
+            let input = spec.target.input.as_ref().expect("input is kept in the fan-out");
+            assert_eq!(input.wire.data, "sample");
+            assert_eq!(input.wire.encoding, InputEncoding::Utf8);
         }
     }
 
@@ -1260,7 +1488,7 @@ constraints:
     value: 0
 ";
         let raw: RawTestSpec = serde_saphyr::from_str(yaml).unwrap();
-        let spec = convert_spec(raw, 600, 14_400).unwrap().remove(0);
+        let spec = convert_spec(raw, Path::new("."), 600, 14_400).unwrap().remove(0);
         assert_eq!(spec.target.timeout, Duration::from_mins(10));
     }
 

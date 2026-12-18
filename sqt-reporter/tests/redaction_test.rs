@@ -44,6 +44,7 @@ async fn spawn_echoing_runner() -> String {
                     os: format!("linux {TOKEN}"),
                     toolchain_versions: toolchain,
                     max_concurrent_jobs: Some(1),
+                    max_input_bytes: 64 * 1024 * 1024,
                 })
             }),
         )

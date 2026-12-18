@@ -15,8 +15,12 @@ info:
     transmitted per job. Clients supply only:
 
     - **Which workload** to run (`use_case` field - one of the predefined workload types)
-    - **What input** to feed it (workload-specific: images, tabular data, time series,
-      or a server-side dataset reference)
+    - **What input** to feed it: the input bytes, inline in the request
+      (`JobInput`: `encoding` + `data`), or no input at all. There is no
+      Runner-side input state and no dataset or path reference: the Runner
+      writes the decoded bytes into the job workspace and hands that file to
+      the binary as configured. The input is bounded by the Runner's
+      `max_input_bytes` (see `GET /api/v1/version`).
     - **How many times** to repeat (`repetitions`)
     - **What instrumentation** to attach (`instrumentation`: none / asan / valgrind / gprof / coverage)
     - **Which measurement mode** to use (`mode`: latency or throughput)
@@ -280,6 +284,7 @@ paths:
                   valgrind: "3.21.0"
                   lcov: "1.16"
                 max_concurrent_jobs: 1
+                max_input_bytes: 67108864
         "401":
           $ref: "#/components/responses/Unauthorized"
         "500":
@@ -315,28 +320,31 @@ paths:
               $ref: "#/components/schemas/JobRequest"
             examples:
               image_classification_latency:
-                summary: Image classification, 10 repetitions, latency mode
+                summary: Image classification, UTF-8 input, 10 repetitions, latency mode
                 value:
                   use_case: image_classification
-                  input: "datasets/imagenet_sample"
+                  input:
+                    encoding: utf8
+                    data: "sample-1\n"
                   repetitions: 10
                   instrumentation: none
                   mode: latency
                   timeout_secs: 60
               object_detection_valgrind:
-                summary: Object detection with Valgrind, dataset reference
+                summary: Object detection with Valgrind, base64 input
                 value:
                   use_case: object_detection
-                  input: "datasets/coco_val2017_sample"
+                  input:
+                    encoding: base64
+                    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lP5NDwAAAABJRU5ErkJggg=="
                   repetitions: 5
                   instrumentation: valgrind
                   mode: latency
                   timeout_secs: 300
               regression_throughput:
-                summary: Regression model, throughput mode
+                summary: Regression model without input, throughput mode
                 value:
                   use_case: regression
-                  input: "datasets/tabular_sample"
                   repetitions: 100
                   instrumentation: none
                   mode: throughput
@@ -691,8 +699,12 @@ components:
 
     PayloadTooLarge:
       description: |
-        The request body exceeds the Runner's size limit. The limit is
-        Runner-specific; the reference Runner accepts up to 2 MiB.
+        The request body exceeds the Runner's HTTP body limit. The limit is
+        Runner-specific and sized to admit any `JobInput` whose decoded bytes
+        are within the Runner's declared `max_input_bytes`, base64-encoded and
+        wrapped in its JSON request. An input whose decoded bytes exceed
+        `max_input_bytes` is refused with 400 `VALIDATION_ERROR` naming the
+        size and the limit, not with this status.
       content:
         application/json:
           schema:
@@ -819,7 +831,7 @@ components:
     VersionResponse:
       type: object
       additionalProperties: false
-      required: [api_version, runner_version, target_id, os, toolchain_versions]
+      required: [api_version, runner_version, target_id, os, toolchain_versions, max_input_bytes]
       description: |
         Runner identity and toolchain inventory. Returned by `GET /api/v1/version`.
         Used by SQT Reporter for API compatibility gating (SRS-IF-008) and
@@ -894,6 +906,19 @@ components:
             queue. Absent: the Runner makes no statement, and the client uses
             its configured bound. The reference Runner declares `1`.
           example: 1
+        max_input_bytes:
+          type: integer
+          minimum: 0
+          description: |
+            Largest job input this Runner accepts, in decoded bytes (the size
+            of `JobInput.data` after `utf8` encoding or `base64` decoding; not
+            the encoded size on the wire). The limit is Runner-configured
+            (`job_input.max_bytes` on the reference Runner, default 64 MiB).
+            A job whose input exceeds it is refused with 400
+            `VALIDATION_ERROR` naming the size and the limit. SQT Reporter
+            reads this field from `/version` and refuses an oversized
+            specification input before submitting any job.
+          example: 67108864
 
     # -------------------------------------------------------------------------
     # Enumerations
@@ -1012,111 +1037,41 @@ components:
         - text
 
     # -------------------------------------------------------------------------
-    # Job input (workload-specific, discriminated by `type`)
+    # Job input (inline data)
     # -------------------------------------------------------------------------
 
     JobInput:
+      type: object
+      additionalProperties: false
+      required: [encoding, data]
       description: |
-        Workload-specific input data. The `type` field selects the schema
-        variant. Use `dataset_ref` when the dataset is pre-loaded server-side
-        (preferred for large datasets or repeated use across jobs).
-      oneOf:
-        - $ref: "#/components/schemas/ImageInput"
-        - $ref: "#/components/schemas/DatasetRefInput"
-        - $ref: "#/components/schemas/TabularInput"
-        - $ref: "#/components/schemas/TimeSeriesInput"
-      discriminator:
-        propertyName: type
-        mapping:
-          images: "#/components/schemas/ImageInput"
-          dataset_ref: "#/components/schemas/DatasetRefInput"
-          tabular: "#/components/schemas/TabularInput"
-          timeseries: "#/components/schemas/TimeSeriesInput"
+        The input of a job, inline in the request. There is no Runner-side
+        input state: no dataset reference and no path on the Runner host. The
+        Runner decodes the data, writes it to a file in the job workspace and
+        hands that file to the binary according to its configured
+        `binary.input_mode` (stdin redirection, a path argument, an environment
+        variable, or whatever the Runner supports).
 
-    ImageInput:
-      type: object
-      additionalProperties: false
-      required: [type, images]
+        The size limit applies to the **decoded** bytes, not to the encoded
+        `data` string: the Runner refuses a larger input with 400
+        `VALIDATION_ERROR`, and SQT Reporter refuses it before submitting
+        (see `max_input_bytes` in `VersionResponse`).
       properties:
-        type:
+        encoding:
           type: string
-          enum: [images]
-        images:
-          type: array
-          minItems: 1
+          enum:
+            - utf8
+            - base64
           description: |
-            List of images to run inference on, base64-encoded. Each image
-            is one inference call. The response carries one result per
-            image, for `pixel_segmentation` too (see `JobOutput`).
-
-            For large batches (hundreds or thousands of images), the request
-            body will be correspondingly large. Ensure the server's HTTP
-            frontend is configured to accept the required
-            body size (e.g. `client_max_body_size 2g` in nginx).
-          items:
-            type: string
-            format: byte
-            description: Base64-encoded image (PNG or JPEG).
-
-    DatasetRefInput:
-      type: object
-      additionalProperties: false
-      required: [type, dataset_ref]
-      properties:
-        type:
-          type: string
-          enum: [dataset_ref]
-        dataset_ref:
-          type: string
-          description: |
-            Server-side identifier for a pre-loaded dataset. The server
-            resolves this to the appropriate input files for the configured
-            workload type. Format is server-defined (path, UUID, or name).
-          example: "datasets/coco_val2017_sample"
-
-    TabularInput:
-      type: object
-      additionalProperties: false
-      required: [type]
-      properties:
-        type:
-          type: string
-          enum: [tabular]
+            How `data` encodes the input bytes. `utf8` means `data` is the
+            input itself as a UTF-8 string; `base64` means `data` is standard
+            base64 (RFC 4648, with padding) of arbitrary bytes.
         data:
-          type: array
+          type: string
           description: |
-            Inline tabular data. Each element is one inference call (a row
-            of feature values). Mutually exclusive with `dataset_ref`.
-          items:
-            type: array
-            items:
-              type: number
-        dataset_ref:
-          type: string
-          description: Server-side dataset reference. Mutually exclusive with `data`.
-          example: "datasets/iris_test"
-
-    TimeSeriesInput:
-      type: object
-      additionalProperties: false
-      required: [type]
-      properties:
-        type:
-          type: string
-          enum: [timeseries]
-        series:
-          type: array
-          description: |
-            Inline time series sequences. Each element is one input sequence
-            (array of timestep values). Mutually exclusive with `dataset_ref`.
-          items:
-            type: array
-            items:
-              type: number
-        dataset_ref:
-          type: string
-          description: Server-side dataset reference. Mutually exclusive with `series`.
-          example: "datasets/ecg_test_sequences"
+            The input, encoded as `encoding` says. Its decoded size must not
+            exceed the Runner's `max_input_bytes`.
+          example: "sample-1\n"
 
     # -------------------------------------------------------------------------
     # Job request
@@ -1136,15 +1091,17 @@ components:
           $ref: "#/components/schemas/WorkloadType"
         input:
           description: |
-            Workload input. Any JSON value is accepted by the wire type; the
-            reference runner interprets a **string** as an input file path
-            (delivered to the binary via stdin/arg/env per the runner's config).
-            Optional when the runner has a default dataset for the use case.
-
-            Note: the `JobInput` discriminated-union schema below describes a
-            richer structured-input design that the reference implementation
-            does not yet parse — its shape is a pending contract decision.
-          example: "datasets/coco_val2017_sample"
+            Inline job input (`JobInput`: `encoding` and `data`) carrying the
+            bytes the binary under test reads. Optional; `null` (or absent)
+            means the job has no input. A path string or any other shape is
+            not accepted: path inputs were dropped in contract 3.0 and the
+            input travels inline with the request.
+          oneOf:
+            - $ref: "#/components/schemas/JobInput"
+            - type: "null"
+          example:
+            encoding: utf8
+            data: "sample-1\n"
         repetitions:
           type: integer
           minimum: 1

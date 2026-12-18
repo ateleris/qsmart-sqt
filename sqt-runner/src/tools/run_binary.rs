@@ -151,8 +151,10 @@ pub fn collect(
 }
 
 /// The bind mounts of a container that runs the binary: the binary's
-/// directory and the input's directory belong to the host and are mounted
-/// read-only, only the job's workspace is writable (#145).
+/// directory belongs to the host and is mounted read-only; the job's
+/// workspace is writable, except the directory holding the job's inline input
+/// (`<workspace>/input`, #58) which is mounted read-only so the binary cannot
+/// change its own input (#145).
 pub(crate) fn input_volumes(binary: &str, input: Option<&str>, workspace: &Path) -> Vec<Mount> {
     let binary_path = Path::new(binary);
     let binary_dir = binary_path.parent().unwrap_or(Path::new("/"));

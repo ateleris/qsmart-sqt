@@ -72,9 +72,12 @@ cargo run -p sqt-reporter -- run -c examples/sqt-reporter.example.yaml -o report
 The runner treats the binary under test as untrusted: its tool containers have
 no network (`--network none`), no capabilities and no way to gain privileges,
 run as the runner's own user and are bounded by `--memory` and `--pids-limit`;
-only the per-job workspace is mounted writable. A job's `input` must lie under
-`job_input.allowed_dirs` (default: the binary's directory) — anything else is
-refused at submission. The Runner is bounded against runaway input: captured
+only the per-job workspace is mounted writable. A job's `input` travels inline
+with the request (`JobInput`: `encoding` + `data`, contract 3.0); the Runner
+decodes it into the job workspace and hands it to the binary as configured
+(`input_mode`), and refuses an input over its configured `job_input.max_bytes`
+(default 64 MiB, declared as `max_input_bytes` in `GET /api/v1/version`) at
+submission. The Runner is bounded against runaway input: captured
 container output is capped (`output_limits`, default 64 MiB stdout / 16 MiB
 stderr, excess drained and discarded; stdout over its cap fails the job),
 `max_queued_jobs` (default 64) bounds the waiting queue, `max_timeout_secs`

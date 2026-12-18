@@ -277,6 +277,39 @@
         }
       ],
       "description": "A constraint value as written in the spec file: a plain number (in the\nmetric's canonical unit), a boolean (only for `output.result_consistent`),\nor a string that may carry a unit suffix (`\"100ms\"`, `\"2MB\"`, `\"30fps\"`)."
+    },
+    "Input": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "description": "Input read from a file, relative to the specification file's directory;\nsent as `utf8` if the bytes are valid UTF-8, else as `base64`.",
+          "properties": {
+            "file": {
+              "description": "Path to the input file, relative to the specification file's\ndirectory (an absolute path is used as it is).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "file"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Literal text input, sent as `utf8`.",
+          "properties": {
+            "text": {
+              "description": "The text itself.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "The `input` of a specification as written in the file.\n\nSince contract 3.0 the job input travels inline with the request: the\nspecification names its data either as a file next to the specification\n(`input: { file: <path> }`) or as literal text (`input: { text: \"...\" }`).\nA plain string, which 2.x sent as a Runner-side input path, is refused\nwith a message explaining the change."
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -292,11 +325,15 @@
       "type": "array"
     },
     "input": {
-      "description": "Optional path to the workload input delivered to the binary (for the\nRunner: relative to its allowed input directories).",
-      "type": [
-        "string",
-        "null"
-      ]
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Input"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional inline input delivered to the binary with the job request:\n`{ file: <path relative to the specification file> }` (read as bytes;\nsent as `utf8` if valid UTF-8, else `base64`) or `{ text: \"...\" }`\n(sent as `utf8`). A plain string path is refused since contract 3.0."
     },
     "instrumentation": {
       "default": [],

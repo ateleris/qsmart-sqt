@@ -10,7 +10,7 @@
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use anyhow::Result;
-use sqt_types::{Instrumentation, JobRequest, JobStatus, VersionResponse, WorkloadType};
+use sqt_types::{Instrumentation, JobInput, JobRequest, JobStatus, VersionResponse, WorkloadType};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -21,7 +21,7 @@ use crate::{
     config::SqtConfig,
     constraint::{ConstraintOutcome, evaluator::evaluate},
     evidence::{EvidenceMeta, EvidenceStore},
-    progress::{self, JobTracker},
+    progress::{self, JobTracker, Step},
     report::{ConfigSummary, RunProvenance},
     signals::CANCEL_WAIT,
     specs::{Measurement, OutcomeKind, RunResult, SpecResult, TestSpec},
@@ -34,14 +34,14 @@ use crate::{
 /// and an older minor lacks the cancel operation the Orchestrator relies on.
 const SUPPORTED_API: (u32, u32) = (3, 0);
 
-type GroupKey = (WorkloadType, Option<String>, Measurement);
+type GroupKey = (WorkloadType, Option<JobInput>, Measurement);
 
-/// Build the grouping key for a spec: (`workload_type`, `input_path`,
+/// Build the grouping key for a spec: (`workload_type`, inline `input`,
 /// measurement settings). Specs share a job only when all three match.
 fn group_key(spec: &TestSpec) -> GroupKey {
     (
         spec.workload_type.clone(),
-        spec.target.input.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        spec.target.input.as_ref().map(|input| input.wire.clone()),
         spec.measurement.clone(),
     )
 }
@@ -67,17 +67,18 @@ fn grouped_specs(specs: &[TestSpec]) -> Vec<(GroupKey, Vec<&TestSpec>)> {
 
 /// Build a `JobRequest` for a group of specs that share the same
 /// (`workload_type`, `input`, measurement). It carries every parameter the
-/// contract defines for running the job (SRS-IF-002).
+/// contract defines for running the job (SRS-IF-002). The input travels
+/// inline (contract 3.0).
 fn build_job_request(
     workload_type: &WorkloadType,
-    input: Option<&String>,
+    input: Option<&JobInput>,
     measurement: &Measurement,
     specs: &[&TestSpec],
 ) -> JobRequest {
     let max_timeout = specs.iter().map(|s| s.target.timeout.as_secs()).max().unwrap_or(30);
     JobRequest {
         use_case: workload_type.clone(),
-        input: input.map(|s| serde_json::Value::String(s.clone())),
+        input: input.cloned(),
         repetitions: measurement.repetitions,
         instrumentation: Instrumentation::default(),
         mode: measurement.mode.clone(),
@@ -887,6 +888,42 @@ pub fn check_api_version(version: &VersionResponse) -> Result<()> {
     Ok(())
 }
 
+/// Refuse a specification whose inline input exceeds the Runner's declared
+/// `max_input_bytes` (the limit applies to the decoded bytes). Called after
+/// the version check and before any job is submitted or any other work: an
+/// oversized input would be refused by the Runner, so the run stops here
+/// with a message naming each offending spec, its size and the limit.
+///
+/// # Errors
+///
+/// Returns an error naming every oversized specification, its decoded input
+/// size and the Runner's limit.
+pub fn check_input_sizes(specs: &[TestSpec], max_input_bytes: u64) -> Result<()> {
+    let oversized: Vec<String> = specs
+        .iter()
+        .filter_map(|spec| {
+            let input = spec.target.input.as_ref()?;
+            let size = input.byte_len();
+            (size > max_input_bytes).then(|| {
+                format!(
+                    "spec '{}' input is {size} bytes, over the Runner's max_input_bytes of \
+                     {max_input_bytes} bytes",
+                    spec.requirement_uid
+                )
+            })
+        })
+        .collect();
+    if oversized.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "the Runner's maximum input size is {max_input_bytes} bytes (decoded); \
+         {} specification(s) have a larger input:\n{}",
+        oversized.len(),
+        oversized.join("\n")
+    )
+}
+
 /// Error code of a specification blocked because the run stopped before it
 /// could be evaluated (see [`blocked_run`]).
 pub const RUN_ABORTED: &str = "RUN_ABORTED";
@@ -950,6 +987,7 @@ pub fn blocked_run(
         os: "unknown".to_string(),
         toolchain_versions: HashMap::new(),
         max_concurrent_jobs: None,
+        max_input_bytes: 0,
     };
     (
         RunResult {
@@ -1259,6 +1297,21 @@ async fn session(
     );
 
     tracing::info!("SQT Reporter {reporter} -- Runner {} at {runner_url}", version.runner_version);
+
+    // The Runner's input limit is known from `/version`: refuse an oversized
+    // specification input here, before any job is submitted (#58).
+    if let Err(e) = check_input_sizes(specs, version.max_input_bytes) {
+        progress::halted(
+            Step::ConfigAndSpecs,
+            format!("{e:#}"),
+            format!(
+                "shrink the input of each specification named above to at most {} bytes \
+                 (decoded), or raise job_input.max_bytes on the Runner; no job was submitted",
+                version.max_input_bytes
+            ),
+        );
+        return Err(e);
+    }
 
     let provenance = build_provenance(&version, config);
 
@@ -1826,10 +1879,10 @@ fn now_iso8601() -> String {
 mod tests {
     use std::{path::PathBuf, time::Duration};
 
-    use sqt_types::{JobMetrics, VersionResponse, WorkloadType};
+    use sqt_types::{JobInput, JobMetrics, VersionResponse, WorkloadType};
 
     use super::{
-        Failure, GroupItem, build_job_request, check_api_version,
+        Failure, GroupItem, build_job_request, check_api_version, check_input_sizes,
         client_side_metric_unavailable_reason, failing_outcome, group_key, jobs_in_flight,
         submit_and_poll_all, tooling_job_request,
     };
@@ -1892,6 +1945,7 @@ mod tests {
             os: "linux".into(),
             toolchain_versions: std::collections::HashMap::new(),
             max_concurrent_jobs: None,
+            max_input_bytes: 64 * 1024 * 1024,
         }
     }
 
@@ -1916,9 +1970,17 @@ mod tests {
         }
     }
 
+    /// An inline UTF-8 input carrying `text`, as the loader builds it.
+    fn spec_input(text: &str) -> crate::metrics::SpecInput {
+        crate::metrics::SpecInput {
+            wire: JobInput { encoding: sqt_types::InputEncoding::Utf8, data: text.to_string() },
+            label: format!("inline {text}"),
+        }
+    }
+
     fn make_target(input: Option<&str>, timeout_secs: u64) -> Target {
         Target {
-            input: input.map(PathBuf::from),
+            input: input.map(spec_input),
             platform: Platform::Local,
             working_dir: PathBuf::from("."),
             timeout: Duration::from_secs(timeout_secs),
@@ -1946,10 +2008,11 @@ mod tests {
 
         for _ in 0..8 {
             let groups = super::grouped_specs(&specs);
-            let inputs: Vec<Option<String>> = groups.iter().map(|(key, _)| key.1.clone()).collect();
+            let inputs: Vec<Option<JobInput>> =
+                groups.iter().map(|(key, _)| key.1.clone()).collect();
             assert_eq!(
                 inputs,
-                [Some("a.bin".to_owned()), Some("b.bin".to_owned()), None,],
+                [Some(spec_input("a.bin").wire), Some(spec_input("b.bin").wire), None,],
                 "groups must follow the spec list, not HashMap order"
             );
             assert_eq!(groups[0].1.len(), 2, "both a.bin specs share one job");
@@ -2098,24 +2161,41 @@ mod tests {
         assert_eq!(req.use_case, WorkloadType::ObjectDetection);
     }
 
-    /// Verifies: SRS-IF-002
+    /// Verifies: SRS-IF-002, SRS-RES-003
     #[test]
-    fn build_job_request_input_becomes_json_string() {
-        // The input path must be forwarded as a JSON string value in the request.
+    fn build_job_request_carries_the_inline_input() {
+        // Contract 3.0: the input travels inline in the job request.
         let spec = make_spec(WorkloadType::Regression, Some("data.csv"), 30);
         let refs = vec![&spec];
-        let input = Some("data.csv".to_string());
+        let input = spec_input("data.csv");
         let req = build_job_request(
             &WorkloadType::Regression,
-            input.as_ref(),
+            Some(&input.wire),
             &Measurement::default(),
             &refs,
         );
-        assert_eq!(
-            req.input,
-            Some(serde_json::Value::String("data.csv".into())),
-            "input path must be forwarded as a JSON string"
-        );
+        assert_eq!(req.input, Some(input.wire));
+    }
+
+    /// A spec input over the Runner's declared `max_input_bytes` is refused
+    /// with a message naming the spec, the decoded size and the limit;
+    /// inputs at or below the limit pass.
+    /// Verifies: SRS-RES-003, SRS-FUNC-002
+    #[test]
+    fn check_input_sizes_names_the_spec_size_and_limit() {
+        let mut small = make_spec(WorkloadType::Regression, Some("12345"), 30);
+        small.requirement_uid = "REQ-SMALL".into();
+        let mut big = make_spec(WorkloadType::Regression, Some("123456789"), 30);
+        big.requirement_uid = "REQ-BIG".into();
+        let specs = [small, big];
+
+        assert!(check_input_sizes(&specs, 9).is_ok(), "at the limit is accepted");
+        let err = check_input_sizes(&specs, 8).expect_err("9 bytes over 8");
+        let message = format!("{err:#}");
+        assert!(message.contains("REQ-BIG"), "{message}");
+        assert!(message.contains("9 bytes"), "{message}");
+        assert!(message.contains("max_input_bytes of 8 bytes"), "{message}");
+        assert!(!message.contains("REQ-SMALL"), "a fitting spec is not blamed: {message}");
     }
 
     // --- ml.* constraint guard (T-054) ---------------------------------------
@@ -2260,10 +2340,10 @@ mod tests {
 
         let items: Vec<GroupItem> = (0..njobs)
             .map(|i| {
-                let input = Some(format!("in-{i}"));
+                let input = Some(spec_input(&format!("in-{i}")).wire);
                 let request = sqt_types::JobRequest {
                     use_case: WorkloadType::Regression,
-                    input: input.clone().map(serde_json::Value::String),
+                    input: input.clone(),
                     repetitions: 1,
                     instrumentation: sqt_types::Instrumentation::default(),
                     mode: sqt_types::MeasurementMode::default(),
@@ -2289,7 +2369,10 @@ mod tests {
     fn valgrind_job_repeats_the_primary_job_once_under_valgrind() {
         let primary = sqt_types::JobRequest {
             use_case: WorkloadType::Regression,
-            input: Some(serde_json::Value::String("in.csv".into())),
+            input: Some(JobInput {
+                encoding: sqt_types::InputEncoding::Utf8,
+                data: "in.csv".into(),
+            }),
             repetitions: 50,
             instrumentation: sqt_types::Instrumentation::None,
             mode: sqt_types::MeasurementMode::Latency,
