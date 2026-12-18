@@ -1687,12 +1687,22 @@ declared. A spec may include a reproducibility constraint:
 
 ```yaml
 - metric: output.result_consistent
-  operator: eq
-  value: true
+  operator: eq      # eq or ne only; an ordering operator is refused at load
+  value: true       # a YAML boolean, never a number
 ```
 
-A `null` or absent `result_consistent` field is treated as a failing constraint. Non-identical
-outputs are recorded neutrally — without root-cause attribution — as non-determinism evidence.
+`output.result_consistent` is the Runner's own reproducibility indicator, read from the
+job response's `output` block (it is not a `JobMetrics` key). The SQT never compares
+outputs itself (SRS-REL-004, last sentence). A response without an `output` block
+therefore leaves the metric unavailable and the constraint fails (SRS-REL-002).
+Non-identical outputs are recorded neutrally — without root-cause attribution — as
+non-determinism evidence.
+
+In the report, `target.result_consistent` of a specification is combined over every job
+of its requirement (all workload types of a fan-out specification, and any further spec
+for the same UID): `true` when every job reported bit-identical outputs, `false` when
+one reported non-identical outputs, and `null` (omitted from the JSON) when a job
+reported no indicator at all.
 
 ### 5.7 CPU Utilisation Normalisation
 

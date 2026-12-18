@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2026 Ateleris GmbH
+# SPDX-License-Identifier: ESA-PL-permissive-2.4
+#
+# REQ-REL-L-001 — Repeated runs produce bit-identical outputs (SRS-REL-004).
+#
+# output.result_consistent is the Runner's own reproducibility indicator, taken
+# from the job response's `output` block; the SQT records it and never compares
+# outputs itself. It is a boolean: the threshold is true or false and the only
+# operators are eq and ne. A Runner that sends no `output` block leaves the
+# metric unavailable, and the constraint fails (SRS-REL-002).
+#
+# Deliberately not listed in examples/sqt-reporter.example.yaml: it needs a
+# Runner that returns an output block.
+
+requirement_uid: REQ-REL-L-001
+use_case: image_classification
+repetitions: 3                  # the Runner compares the outputs of all measured runs
+
+constraints:
+  - metric: output.result_consistent   # boolean; eq/ne only, value true or false
+    operator: eq
+    value: true
+  - metric: return_code
+    operator: eq
+    value: 0
