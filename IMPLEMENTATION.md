@@ -109,7 +109,12 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   closed metric vocabulary via `Constraint::from_name`. `eq`/`ne` compare with a
   relative tolerance of 1e-9 and an absolute floor of 1e-12 near zero; the other
   operators compare exactly. Missing metric → failing outcome (SRS-REL-002);
-  zero-constraint spec → FAIL (SRS-REL-001). `output.result_consistent`
+  zero-constraint spec → FAIL (SRS-REL-001). A spec that does not constrain
+  `return_code` itself gets an implicit exit-code gate on the primary job's
+  `return_code`: a non-zero or missing code fails it, reported as its own
+  `return_code == 0` outcome in the report, PDF and traceability matrix; a spec
+  that constrains `return_code` is decided by that constraint alone (#144).
+  `output.result_consistent`
   (SRS-REL-004) is the Runner's own indicator from the job response's `output`
   block, compared as a boolean with `eq` or `ne`; the SQT never compares outputs
   itself, and a response without an `output` block leaves it unavailable.
@@ -164,7 +169,11 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   including a failed submit, that does not abort the run (SRS-OPS-006); after a
   successful primary job, one tooling job per instrumentation a spec needs
   (valgrind, asan, gprof, coverage), and NOT_SUPPORTED for one the Runner
-  refuses at submission (400 VALIDATION_ERROR); a job that runs past the
+  refuses at submission (400 VALIDATION_ERROR); a spec without a `return_code`
+  constraint gets an implicit `return_code == 0` gate on its primary job's
+  binary run, appended as its own outcome (a non-zero or null code fails the
+  spec, #144), while a spec that constrains `return_code` is decided by that
+  constraint alone; a job that runs past the
   Reporter's safety bound (`runner.job_safety_timeout_secs`, default 4 h) or waits past
   `runner.queue_timeout_secs` is cancelled on the Runner and recorded as an
   infrastructure error, since the Runner's own timeouts end a job first (#115);
@@ -638,10 +647,15 @@ defining one would be a contract change. `sqt-runner` tests cite SRS-RES-003.
   placeholders and leave their constraints unavailable.
 
 **Contract / behaviour:**
-- A non-zero `return_code` fails a spec only when the spec constrains
-  `return_code`; the Reporter has no implicit exit-code gate. The Runner half
-  of #144 is done (a binary that never ran fails the job with
-  `EXECUTION_ERROR`), the Reporter half is still open.
+- Implicit exit-code gate (#144, end-to-end review 2026-12-17): fixed — a
+  completed primary job whose `return_code` is non-zero, or which reports no
+  `return_code`, fails the spec unless the spec itself constrains
+  `return_code` (then that constraint alone decides, e.g. `return_code eq 3`
+  passes on 3). The failure is its own `return_code == 0` outcome in the
+  report, PDF and traceability matrix; the gate applies to the primary job's
+  binary run only (tooling jobs run after a primary job that exited 0 and carry
+  their own failure modes). The Runner half is done too (a binary that never
+  ran fails the job with `EXECUTION_ERROR`). No known deviation remains there.
 - SRS-IF-010 is implemented on the Orchestrator and the reference Runner: a
   plain-`http://` Runner URL to any host but the local one is refused, with or
   without a bearer token and never through a proxy, and the Runner refuses to

@@ -19,7 +19,7 @@ use crate::{
     api::{ApiClient, client::strip_url_credentials},
     baseline,
     config::SqtConfig,
-    constraint::{ConstraintOutcome, evaluator::evaluate},
+    constraint::{Constraint, ConstraintOutcome, Op, evaluator::evaluate},
     evidence::{EvidenceMeta, EvidenceStore},
     progress::{self, JobTracker, Step},
     report::{ConfigSummary, RunProvenance},
@@ -115,6 +115,63 @@ fn failing_outcome(metric_name: &str, reason: &str) -> ConstraintOutcome {
         message: format!("{metric_name}: {reason}: FAIL"),
         evidence: HashMap::new(),
     }
+}
+
+/// Whether the specification itself declares a constraint on `return_code`
+/// (including one whose unit could not be reconciled): then that constraint
+/// alone decides about the exit code (#144).
+fn constrains_return_code(spec: &TestSpec) -> bool {
+    spec.constraints.iter().any(|c| c.metric_name() == "return_code")
+        || spec.unreconcilable.iter().any(|u| u.metric == "return_code")
+}
+
+/// The implicit exit-code gate of a specification that does not constrain
+/// `return_code` itself (#144): a completed primary job must have reported
+/// exit code 0, and a missing exit code fails too (SRS-REL-002). It is
+/// reported as its own `return_code == 0` outcome, so the report, PDF and
+/// traceability matrix carry the evidence instead of the spec silently
+/// flipping. `None` when the spec constrains `return_code` (that constraint
+/// decides), and the gate applies to the primary job only: tooling jobs run
+/// after a primary job that exited 0, and their own exit codes already have
+/// their own failure modes (`INFRA_ERROR`, `NOT_SUPPORTED`, timeout).
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "process exit codes are small integers, exactly representable in f64"
+)]
+fn implicit_return_code_outcome(
+    spec: &TestSpec,
+    response: &sqt_types::JobStatusResponse,
+    job_id: Option<&str>,
+    timed_out: Option<&str>,
+) -> Option<ConstraintOutcome> {
+    if constrains_return_code(spec) {
+        return None;
+    }
+    let constraint = Constraint::return_code(Op::Eq, 0);
+    let mut outcome = if let Some(code) = response.metrics.return_code {
+        let mut outcome = evaluate(code as f64, &constraint);
+        outcome.message = format!(
+            "the binary exited with code {code}; a spec that does not constrain \
+             return_code requires 0: {}",
+            if outcome.passed { "PASS" } else { "FAIL" }
+        );
+        outcome
+    } else {
+        let reason = timed_out.unwrap_or("the job reported no return_code");
+        let mut outcome = failing_outcome(
+            "return_code",
+            &format!(
+                "{reason}; a spec that does not constrain return_code requires 0 \
+                 (SRS-REL-002: a missing measurement does not pass)"
+            ),
+        );
+        outcome.expected = 0.0;
+        outcome
+    };
+    if let Some(id) = job_id {
+        outcome.evidence.insert("job_id".into(), id.to_owned());
+    }
+    Some(outcome)
 }
 
 /// Evidence kind of a raw Runner response.
@@ -1661,6 +1718,18 @@ async fn session(
                 _ => AccuracyMetrics::new(),
             };
 
+            // The implicit exit-code gate (#144) for a spec that does not
+            // constrain `return_code`: appended after the declared constraints
+            // and requested instrumentations so its outcome is visible as its
+            // own report row.
+            let gate = implicit_return_code_outcome(
+                spec,
+                response,
+                job_ids.get(&key).map(|(id, _)| id.as_str()),
+                timed_out.as_deref(),
+            );
+            let has_gate = gate.is_some();
+
             // Normal path: evaluate constraints.
             let outcomes: Vec<ConstraintOutcome> = spec
                 .constraints
@@ -1751,12 +1820,14 @@ async fn session(
                 })
                 .chain(spec.unreconcilable.iter().map(|u| failing_outcome(&u.metric, &u.reason)))
                 .chain(spec.instrumentation.iter().map(|i| requested_outcome(i, tooling_job(i))))
+                .chain(gate)
                 .collect();
             let mut spec_result = SpecResult::new(spec.clone(), outcomes);
             // The indicator is recorded on the result directly, from the
             // primary job's response (SRS-REL-004): no evidence lookup, so a
             // tooling or unavailable-metric outcome cannot hide it.
             spec_result.result_consistent = result_consistent;
+            spec_result.implicit_return_code_gate = has_gate;
             spec_result
         })
         .collect();

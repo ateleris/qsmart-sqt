@@ -535,20 +535,24 @@ pub(crate) fn spec_report(sr: &SpecResult, result_consistent: Option<bool>) -> S
             unevaluated_outcomes(sr, &report_outcome_kind)
         } else {
             // One outcome per constraint, followed by one per unreconcilable
-            // constraint (SRS-FUNC-004) and one per requested instrumentation
-            // (#103).
+            // constraint (SRS-FUNC-004), one per requested instrumentation
+            // (#103), and — for a spec that does not constrain `return_code` —
+            // the implicit exit-code gate (#144).
             debug_assert_eq!(
                 sr.spec.constraints.len()
                     + sr.spec.unreconcilable.len()
-                    + sr.spec.instrumentation.len(),
+                    + sr.spec.instrumentation.len()
+                    + usize::from(sr.implicit_return_code_gate),
                 sr.outcomes.len(),
                 "constraint and outcome counts must match — orchestrator bug"
             );
             let (evaluated, rest) =
                 sr.outcomes.split_at(sr.spec.constraints.len().min(sr.outcomes.len()));
-            let (unreconcilable, requested) =
+            let (unreconcilable, rest) =
                 rest.split_at(sr.spec.unreconcilable.len().min(rest.len()));
-            sr.spec
+            let (requested, gate) = rest.split_at(sr.spec.instrumentation.len().min(rest.len()));
+            let mut reported: Vec<OutcomeReport> = sr
+                .spec
                 .constraints
                 .iter()
                 .zip(evaluated)
@@ -589,7 +593,21 @@ pub(crate) fn spec_report(sr: &SpecResult, result_consistent: Option<bool>) -> S
                         evidence: outcome.evidence.clone(),
                     }
                 }))
-                .collect()
+                .collect();
+            if let Some(outcome) = gate.first() {
+                reported.push(OutcomeReport {
+                    metric: "return_code".to_owned(),
+                    operator: crate::constraint::Op::Eq.to_string(),
+                    outcome_kind: kind_of(outcome),
+                    passed: outcome.passed,
+                    actual: outcome.actual,
+                    expected: outcome.expected,
+                    unit: String::new(),
+                    message: outcome.message.clone(),
+                    evidence: outcome.evidence.clone(),
+                });
+            }
+            reported
         };
 
     SpecReport {
@@ -1942,6 +1960,7 @@ mod tests {
             passed: false,
             evidence: Vec::new(),
             result_consistent: None,
+            implicit_return_code_gate: false,
         };
         let report = Report::from_run_result(&make_run_result(vec![infra]), make_provenance());
         let text = render_terminal(&report, Path::new("/out"));

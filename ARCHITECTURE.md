@@ -932,6 +932,18 @@ passes are rejected (SRS-REL-001). The ADD enforces this at both ends (C-ORC-02,
 LLR-006): a spec file with an empty `constraints` list is also rejected when it
 is loaded.
 
+A spec that does not constrain `return_code` itself is held to an implicit exit
+code of 0 (#144): a completed primary job whose `return_code` is non-zero fails
+the spec, and a missing `return_code` fails it too (SRS-REL-002), even when
+every declared constraint passed. The gate is its own outcome in the report,
+PDF and traceability matrix (`metric: return_code`, operator `==`, threshold 0,
+the measured code, and a message naming the exit code), so the failure is
+evidence rather than a silent flip. A spec that constrains `return_code` is
+decided by that constraint alone (e.g. `return_code eq 3` passes on 3). The
+gate applies to the primary job's binary run only: tooling jobs run after a
+primary job that exited 0 and carry their own failure modes. With repetitions,
+`return_code` is the last measured run's code.
+
 Constraints are validated when the spec is loaded, and all errors over all listed
 files are reported at once: thresholds must be finite (no `inf`, `NaN` or
 unit-conversion overflow); an integer-count metric refuses a fractional
@@ -1971,6 +1983,7 @@ The SQT Reporter is what the SRS calls the **Orchestrator**.
    - Unit-aware evaluation: reconcile compatible units (ms↔s, KB↔bytes) (SRS-FUNC-004)
    - Map null/absent metrics to failed constraints (SRS-REL-002)
    - Reject vacuous passes: zero-constraint specs recorded as FAIL (SRS-REL-001)
+   - Implicit exit-code gate (#144): a spec that does not constrain `return_code` fails when the primary job's binary exited non-zero or reported no `return_code`; reported as its own `return_code == 0` outcome. A spec that constrains `return_code` is decided by that constraint alone (SRS-OPS-001, SRS-REL-002)
    - Numerical output precision comparison against reference values (SRS-FUNC-016)
    - Client-side accuracy metric computation per workload type (SRS-FUNC-017):
      - `image_classification` / `classification`: accuracy, macro-averaged F1, precision, recall
@@ -2233,7 +2246,8 @@ external interfaces for the Orchestrator; there are no others (SRS-RES-002):
 │    Unit-aware: reconcile compatible units before comparison.     │
 │    null metric → FAILED with missing-measurement message.        │
 │    Zero-constraint spec → FAILED (vacuous pass rejected).        │
-│    (SRS-FUNC-004, SRS-REL-001, SRS-REL-002)                     │
+│    Unconstrained return_code ≠ 0 (or null) → its own FAIL row.   │
+│    (SRS-FUNC-004, SRS-REL-001, SRS-REL-002, SRS-OPS-001, #144)   │
 │                                                                  │
 │    REQ-ML-L-001:                                                 │
 │      return_code = 0   == 0    → ✓ PASS                         │
