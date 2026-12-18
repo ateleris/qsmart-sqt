@@ -255,32 +255,60 @@ fn start_runner_with_extra_and_binary(
              {valgrind_tool}\
              {extra_config}\
              docs:\n  directory: {docs}\nhardware:\n  type: cpu\n  os: busybox\n\
-             runner_hardware:\n  target_id: e2e\n  toolchain_versions: {{}}\n",
+             runner_hardware:\n  target_id: e2e\n  toolchain_versions: {{e2e-workdir: \"{marker}\"}}\n",
             binary = binary.display(),
             workspace = dir.join("runner-workspace").display(),
             inputs = dir.join("inputs").display(),
             docs = dir.join("docs").display(),
+            marker = dir.display(),
         ),
     );
 
-    let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_sqt-runner"))
-        .arg("-c")
-        .arg(&config)
-        .args(["--port", &port.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
-    let runner = RunnerProcess(child);
-    let url = format!("http://127.0.0.1:{port}");
-
-    let deadline = Instant::now() + Duration::from_mins(1);
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "sqt-runner did not start");
-        std::thread::sleep(Duration::from_millis(200));
+    // `free_port` releases the port before the Runner binds it, so another
+    // test's Runner may take it first. Only a Runner that reports this test's
+    // work dir in `/api/v1/version` counts as started; if ours exits (it
+    // could not bind), start it again on another port.
+    let marker = dir.display().to_string();
+    for _ in 0..5 {
+        let port = free_port();
+        let child = Command::new(env!("CARGO_BIN_EXE_sqt-runner"))
+            .arg("-c")
+            .arg(&config)
+            .args(["--port", &port.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut runner = RunnerProcess(child);
+        let deadline = Instant::now() + Duration::from_mins(1);
+        loop {
+            if version_mentions(port, &marker) {
+                return (runner, format!("http://127.0.0.1:{port}"));
+            }
+            if runner.0.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "sqt-runner did not start");
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
-    (runner, url)
+    panic!("sqt-runner did not start on any of five ports");
+}
+
+/// Whether the server on `port` answers `GET /api/v1/version` with a body
+/// containing `marker`.
+fn version_mentions(port: u16, marker: &str) -> bool {
+    use std::io::{Read as _, Write as _};
+    let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    if stream.write_all(b"GET /api/v1/version HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").is_err() {
+        return false;
+    }
+    let mut response = String::new();
+    let _ = stream.read_to_string(&mut response);
+    response.contains(marker)
 }
 
 /// Write the reporter's config listing `specs`, run a session against `url`
