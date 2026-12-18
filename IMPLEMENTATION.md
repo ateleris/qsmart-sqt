@@ -129,7 +129,13 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   queue wait, or the safety bound for a running job) is returned as a
   `JobWaitExpired`, so the orchestrator can cancel it on the Runner (#115).
   Redirects are not followed: the client contacts
-  only the configured Runner URL (SRS-RES-002). At the most verbose log level
+  only the configured Runner URL (SRS-RES-002). Responses are validated against
+  the contract's closed objects and enums (deserialisation), `JobMetrics`
+  requires every contract key (a missing key is an error, `null` is "not
+  measured"), and `validate_job_status` rejects out-of-range metric counts and
+  percentages, a `hardware.clock_mhz` below 0, malformed RFC 3339 timestamps and
+  a wrong `job_id` as a schema violation (SRS-IF-007); the affected job is an
+  `INFRA_ERROR` with the discrepancy in its message. At the most verbose log level
   every request and response payload is logged, with the token redacted
   (SRS-OPS-002). Only the submit and cancel responses, every non-2xx/error
   response and each job's final status response are recorded for evidence;
@@ -142,7 +148,7 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   or printed (provenance, evidence metadata, logs, error messages).
 - **Orchestrator** (`orchestrator/mod.rs`): version-compatibility gate at session
   start and in pre-flight (SRS-IF-008): it accepts exactly the contract version it
-  was built for (`SUPPORTED_API`, 2.1) and refuses older or newer minors and
+  was built for (`SUPPORTED_API`, 3.0) and refuses any other major.minor and
   malformed versions (#116, #127); groups specs by (workload type, input, measurement
   settings) into jobs; submits and polls the
   jobs concurrently, holding a permit from submit to completion under a bound
@@ -481,8 +487,15 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
 Single `lib.rs` with all shared DTOs and their tests pinning wire names (e.g. the
 six `WorkloadType` values, sent in the `use_case` field). The DTOs are the single
 source of truth shared by both sides; there is intentionally no per-crate
-duplication. `tests/openapi_contract.rs` fails the build if `job-api.openapi.yaml`
-and the DTOs disagree on field names. `build_info.rs` holds what both build
+duplication. Every response/request DTO is closed (`deny_unknown_fields`), and
+`JobMetrics` requires all contract keys on the wire (an explicit `null` is
+allowed; a missing key is an error); `JobMetrics::validate_bounds` checks the
+contract's numeric bounds (SRS-IF-007). `tests/openapi_contract.rs` is the
+drift guard: it checks every DTO in `job-api.openapi.yaml` (including
+`HealthResponse`, `DocsResponse`, `StrictdocDocument`, `Attachment` and
+`JobMetrics`) on property names, `required` lists, JSON types and nullability,
+and closed objects (`additionalProperties: false`), and fails on any OpenAPI 3.0
+`nullable` keyword. `build_info.rs` holds what both build
 scripts share for the build stamp (SRS-CDR-001): `resolve` (the override /
 git / `unknown` decision, tested without git), `emit_build_stamp` (the git
 lookups and the `cargo:rerun-if-*` directives, `watched_refs` handling a
@@ -602,8 +615,9 @@ the contract defines for `POST /api/v1/jobs` (it defines no 429/503 there);
 defining one would be a contract change. `sqt-runner` tests cite SRS-RES-003.
 
 **Known limitations of `v0.1.0`**, recorded in the SRelD and carried into SW-1:
-- Runner responses are validated by type, required fields and enumerations, not
-  against the ranges and patterns of the OpenAPI schema (IF-007).
+- Runner responses are validated against the contract's closed objects, required
+  fields, enumerations, numeric bounds and timestamp formats (SRS-IF-007);
+  string patterns beyond `format` are not checked.
 - Client-side `ml.*` metrics cover classification and regression only;
   `object_detection` (mAP, IoU) and `pixel_segmentation` metrics are still
   placeholders and leave their constraints unavailable.
@@ -663,6 +677,20 @@ defining one would be a contract change. `sqt-runner` tests cite SRS-RES-003.
   `Arc` rather than deep-copied per result; `runner.request_timeout_secs` is an
   idle timeout with a derived overall deadline instead of a whole-request
   timeout; retry back-off is capped at 60 s. No known deviation remains there.
+
+**Contract schema hardening (#159, end-to-end review 2026-12-17):** fixed — the
+contract moved to 3.0 (`info.version` `3.0.0`, Runner `api_version` `3.0`,
+Reporter `SUPPORTED_API` `(3, 0)`, exact-match gate): every `nullable: true` is
+replaced with JSON Schema 2020-12 `type: [..., "null"]` (or `anyOf` with
+`{type: "null"}` for `$ref`s), no `nullable` remains; every object schema the
+DTOs treat as closed carries `additionalProperties: false`; `required` lists
+match the DTOs (`JobMetrics` lists every key as always present, null meaning not
+measured); counts/durations/sizes have `minimum: 0`, percentages `0..100`,
+timestamps `format: date-time`; the Reporter rejects responses outside those
+bounds and formats with a schema violation (`INFRA_ERROR`); and the drift guard
+checks property names, `required`, types, nullability and closed objects for
+every DTO. Inline job input (#58), the `output.type` enum (#53) and
+429/`DOCS_UNAVAILABLE`/tool-null encoding (#160) remain later contract tasks.
 
 **Dependencies:** cargo-audit reports no vulnerability and no warning (R-7
 fixed: `chrono` replaced by `jiff`, the YAML parser by the pure-Rust

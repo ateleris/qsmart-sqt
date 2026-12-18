@@ -72,7 +72,7 @@ impl MockRunner {
 
 async fn mock_version() -> Json<VersionResponse> {
     Json(VersionResponse {
-        api_version: "2.1".into(),
+        api_version: "3.0".into(),
         runner_version: "0.1.0-test".into(),
         target_id: "test-x86".into(),
         os: "linux".into(),

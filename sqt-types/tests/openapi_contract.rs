@@ -4,25 +4,29 @@
 //! Contract drift guard.
 //!
 //! Fails when `job-api.openapi.yaml` and the Rust DTOs in `sqt-types` disagree
-//! on a schema's property names or on the values of a closed enum. The historic
-//! break this guards: the contract used `model` where the code (and
-//! `ARCHITECTURE.md`) use `use_case`, so a conformant client generated from the
-//! `OpenAPI` file could not talk to the runner.
+//! on a schema's property names, `required` list, JSON types, nullability,
+//! closed-object rule (`additionalProperties: false`) or the values of a
+//! closed enum. The historic break this guards: the contract used `model`
+//! where the code (and `ARCHITECTURE.md`) use `use_case`, so a conformant
+//! client generated from the `OpenAPI` file could not talk to the runner.
 //!
 //! Both sides are derived, not written out twice: the contract side is read
 //! from the YAML, the DTO side from serialising a fully populated value (every
-//! `skip_serializing_if` field non-empty) or every enum variant. Property sets
-//! are compared as sets of wire names, so field order in either file is free.
+//! `skip_serializing_if` field non-empty), by removing or nulling one field at
+//! a time to see what deserialisation accepts, or by trying every enum
+//! variant. Property sets are compared as sets of wire names, so field order
+//! in either file is free.
 
 use std::collections::{BTreeSet, HashMap};
 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sqt_types::{
-    AcceptedStatus, ApiError, AsanFinding, ErrorCode, ErrorResponse, HardwareInfo, HardwareType,
-    HealthCheckValue, HealthStatus, Instrumentation, JobAccepted, JobError, JobErrorCode,
-    JobMetrics, JobOutput, JobRequest, JobStatus, JobStatusResponse, MeasurementMode, Profile,
-    VersionResponse, WorkloadType,
+    AcceptedStatus, ApiError, AsanFinding, Attachment, DocsResponse, ErrorCode, ErrorResponse,
+    HardwareInfo, HardwareType, HealthCheckValue, HealthChecks, HealthResponse, HealthStatus,
+    Instrumentation, JobAccepted, JobError, JobErrorCode, JobMetrics, JobOutput, JobRequest,
+    JobStatus, JobStatusResponse, MeasurementMode, Profile, StrictdocDocument, VersionResponse,
+    WorkloadType,
 };
 
 fn openapi() -> Value {
@@ -51,19 +55,93 @@ fn contract_properties(doc: &Value, path: &[&str]) -> BTreeSet<String> {
         .collect()
 }
 
-/// The values declared for the closed enum at `path` in the contract.
-fn contract_enum(doc: &Value, path: &[&str]) -> BTreeSet<String> {
-    node_at(doc, path)["enum"]
-        .as_array()
-        .unwrap_or_else(|| panic!("`{}` in the contract is not an enum", path.join(".")))
-        .iter()
-        .map(|value| {
-            value.as_str().unwrap_or_else(|| {
-                panic!("`{}` has an enum value that is not a string", path.join("."))
-            })
-        })
-        .map(str::to_string)
-        .collect()
+/// Resolve a local `$ref` (`#/...`) against the whole contract document.
+fn resolve<'a>(doc: &'a Value, node: &'a Value) -> &'a Value {
+    let Some(reference) = node.get("$ref").and_then(Value::as_str) else {
+        return node;
+    };
+    let pointer = reference
+        .strip_prefix('#')
+        .unwrap_or_else(|| panic!("only local $refs are supported, got {reference:?}"));
+    let mut target = doc;
+    for segment in pointer.trim_start_matches('/').split('/') {
+        target = target
+            .get(segment)
+            .unwrap_or_else(|| panic!("the contract has no schema at `{reference}`"));
+    }
+    target
+}
+
+/// What a contract schema node says about a value's JSON type and nullability.
+#[derive(Debug, Default)]
+struct ContractType {
+    /// Non-null JSON types the schema accepts; empty means unconstrained.
+    types: BTreeSet<String>,
+    /// Whether the schema accepts `null`.
+    nullable: bool,
+    /// Whether the schema has no type restriction at all (any JSON value).
+    unconstrained: bool,
+}
+
+/// Read the accepted JSON types and nullability of a schema node, following
+/// `$ref` and `anyOf`/`oneOf` (the `OpenAPI` 3.1 forms this contract uses).
+fn schema_type(doc: &Value, node: &Value) -> ContractType {
+    let node = resolve(doc, node);
+    if let Some(branches) =
+        node.get("anyOf").or_else(|| node.get("oneOf")).and_then(Value::as_array)
+    {
+        let mut out = ContractType::default();
+        for branch in branches {
+            let branch = schema_type(doc, branch);
+            out.types.extend(branch.types);
+            out.nullable |= branch.nullable;
+            out.unconstrained |= branch.unconstrained;
+        }
+        if out.unconstrained {
+            out.nullable = true;
+        }
+        return out;
+    }
+    if let Some(ty) = node.get("type") {
+        let mut out = ContractType::default();
+        match ty {
+            Value::String(name) => {
+                if name == "null" {
+                    out.nullable = true;
+                } else {
+                    out.types.insert(name.clone());
+                }
+            }
+            Value::Array(names) => {
+                for item in names {
+                    let name =
+                        item.as_str().expect("`type` entries in the contract must be strings");
+                    if name == "null" {
+                        out.nullable = true;
+                    } else {
+                        out.types.insert(name.to_string());
+                    }
+                }
+            }
+            other => panic!("unsupported `type` in the contract: {other:?}"),
+        }
+        return out;
+    }
+    // No `type`, `$ref`, `anyOf` or `oneOf`: any JSON value is accepted.
+    ContractType { types: BTreeSet::new(), nullable: true, unconstrained: true }
+}
+
+/// The JSON type name of a serialized value.
+fn json_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(number) if number.is_i64() || number.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 /// The wire names a fully populated DTO serialises to.
@@ -77,18 +155,109 @@ fn dto_properties<T: Serialize>(value: &T) -> BTreeSet<String> {
         .collect()
 }
 
-/// Assert the contract's properties at `path` are exactly what `value`
-/// serialises to.
-fn assert_properties<T: Serialize>(doc: &Value, path: &[&str], value: &T) {
+/// The properties a DTO requires: removing one from its fully populated JSON
+/// makes deserialisation fail.
+fn dto_required<T: DeserializeOwned>(full: &Value) -> BTreeSet<String> {
+    let object = full.as_object().expect("a DTO serialises to a JSON object");
+    let mut required = BTreeSet::new();
+    for name in object.keys() {
+        let mut probe = object.clone();
+        probe.remove(name);
+        if serde_json::from_value::<T>(Value::Object(probe)).is_err() {
+            required.insert(name.clone());
+        }
+    }
+    required
+}
+
+/// Assert one object schema of the contract matches the DTO `value`:
+/// property names, `required` list, JSON types and nullability of every
+/// property, and the closed-object rule (`additionalProperties: false`).
+fn assert_schema<T: Serialize + DeserializeOwned>(doc: &Value, path: &[&str], value: &T) {
+    let schema = node_at(doc, path);
+    let where_ = path.join(".");
+    assert_eq!(
+        schema.get("type").and_then(Value::as_str),
+        Some("object"),
+        "`{where_}` in the contract is not an object schema",
+    );
+    assert_eq!(
+        schema.get("additionalProperties"),
+        Some(&Value::Bool(false)),
+        "`{where_}` in the contract is not a closed object (`additionalProperties: false`)",
+    );
+
+    let full = serde_json::to_value(value).expect("a DTO serialises");
+    let object = full.as_object().expect("a DTO serialises to a JSON object");
+
+    // Property names.
     let contract = contract_properties(doc, path);
     let dto = dto_properties(value);
     assert_eq!(
         contract,
         dto,
-        "{} drifts between the contract and the DTO.\n  only in contract: {:?}\n  only in DTO: {:?}",
-        path.join("."),
+        "`{where_}` properties drift between the contract and {}.\n  only in contract: {:?}\n  only in DTO: {:?}",
+        std::any::type_name::<T>(),
         contract.difference(&dto).collect::<Vec<_>>(),
         dto.difference(&contract).collect::<Vec<_>>(),
+    );
+
+    // `required` list.
+    let contract_required: BTreeSet<String> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .map(|item| item.as_str().expect("`required` entries must be strings").to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let dto_required: BTreeSet<String> = dto_required::<T>(&full);
+    assert_eq!(
+        contract_required,
+        dto_required,
+        "`{where_}` required list drifts between the contract and {}.\n  required in contract: {:?}\n  required by DTO: {:?}",
+        std::any::type_name::<T>(),
+        contract_required,
+        dto_required,
+    );
+
+    let properties = schema["properties"].as_object().expect("a schema has properties");
+    for (name, dto_value) in object {
+        let property = properties.get(name).unwrap_or_else(|| {
+            panic!("`{where_}` has no property `{name}` in the contract");
+        });
+        let contract_type = schema_type(doc, property);
+
+        // JSON type.
+        let actual_type = json_type(dto_value);
+        if !contract_type.unconstrained {
+            assert!(
+                contract_type.types.contains(actual_type),
+                "`{where_}.{name}` type drifts: contract accepts {:?}, DTO serialises {actual_type} ({dto_value})",
+                contract_type.types,
+            );
+        }
+
+        // Nullability: the DTO accepts `null` exactly when the contract says
+        // the property is nullable.
+        let mut nulled = object.clone();
+        nulled.insert(name.clone(), Value::Null);
+        let dto_accepts_null = serde_json::from_value::<T>(Value::Object(nulled)).is_ok();
+        assert_eq!(
+            contract_type.nullable, dto_accepts_null,
+            "`{where_}.{name}` nullability drifts: contract nullable={}, DTO accepts null={dto_accepts_null}",
+            contract_type.nullable,
+        );
+    }
+
+    // Closed-object rule on the DTO side: an unknown field is rejected.
+    let mut with_unknown = object.clone();
+    with_unknown.insert("__unknown_contract_field".to_string(), Value::Null);
+    assert!(
+        serde_json::from_value::<T>(Value::Object(with_unknown)).is_err(),
+        "{} accepts an unknown field, but `{where_}` is closed in the contract",
+        std::any::type_name::<T>(),
     );
 }
 
@@ -99,6 +268,21 @@ fn wire_name<T: Serialize>(value: &T) -> String {
         .as_str()
         .expect("an enum variant serialises to a JSON string")
         .to_string()
+}
+
+/// The values declared for the closed enum at `path` in the contract.
+fn contract_enum(doc: &Value, path: &[&str]) -> BTreeSet<String> {
+    node_at(doc, path)["enum"]
+        .as_array()
+        .unwrap_or_else(|| panic!("`{}` in the contract is not an enum", path.join(".")))
+        .iter()
+        .map(|value| {
+            value.as_str().unwrap_or_else(|| {
+                panic!("`{}` has an enum value that is not a string", path.join("."))
+            })
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 /// Assert the contract's enum values at `path` are exactly the variants of
@@ -131,7 +315,7 @@ where
 /// a property from the comparison.
 fn full_version_response() -> VersionResponse {
     VersionResponse {
-        api_version: "2.1".to_string(),
+        api_version: "3.0".to_string(),
         runner_version: "0.1.0".to_string(),
         target_id: "x86_64-linux".to_string(),
         os: "linux".to_string(),
@@ -174,6 +358,39 @@ fn full_job_output() -> JobOutput {
     }
 }
 
+fn full_job_metrics() -> JobMetrics {
+    JobMetrics {
+        return_code: Some(0),
+        time_avg_ms: Some(87.3),
+        time_latency_p50_ms: Some(85.1),
+        time_latency_p95_ms: Some(99.2),
+        time_latency_p99_ms: Some(103.4),
+        time_throughput_fps: Some(12.5),
+        time_startup_ms: Some(10.0),
+        time_first_inference_ms: Some(12.0),
+        memory_avg_rss_kb: Some(3200.0),
+        memory_peak_rss_kb: Some(4096.0),
+        memory_leaks_bytes: Some(0),
+        memory_asan_errors: Some(0),
+        memory_stack_kb: Some(48.0),
+        memory_heap_allocations: Some(0),
+        cpu_avg_normalized_pct: Some(24.3),
+        coverage_line_pct: Some(87.2),
+        coverage_branch_pct: Some(72.1),
+        coverage_function_pct: Some(95.0),
+        coverage_lines_covered: Some(1234),
+        coverage_lines_total: Some(1416),
+        static_warnings: Some(1),
+        static_critical_issues: Some(0),
+        static_major_issues: Some(3),
+        binary_size_kb: Some(412.0),
+        harness_docker_overhead_ms: Some(180.0),
+        power_avg_watts: Some(4.2),
+        power_peak_watts: Some(5.8),
+        hardware_temperature_celsius: Some(52.3),
+    }
+}
+
 fn full_job_error() -> JobError {
     let mut details = sqt_types::ErrorDetails::new();
     details.insert("tool".to_string(), serde_json::json!("valgrind"));
@@ -198,7 +415,7 @@ fn full_job_status_response() -> JobStatusResponse {
         error: Some(full_job_error()),
         tags: Some(HashMap::from([("requirement_uid".to_string(), "REQ-1".to_string())])),
         hardware: Some(full_hardware_info()),
-        metrics: JobMetrics::default(),
+        metrics: full_job_metrics(),
         output: Some(full_job_output()),
         asan_findings: Some(vec![full_asan_finding()]),
         profile: Some(full_profile()),
@@ -240,6 +457,46 @@ fn full_job_accepted() -> JobAccepted {
     }
 }
 
+fn full_health_checks() -> HealthChecks {
+    HealthChecks {
+        job_store: HealthCheckValue::Ok,
+        workspace: HealthCheckValue::Ok,
+        docs_dir: HealthCheckValue::Ok,
+    }
+}
+
+fn full_health_response() -> HealthResponse {
+    HealthResponse {
+        status: HealthStatus::Healthy,
+        runner_version: "0.1.0".to_string(),
+        target_id: "x86_64-linux".to_string(),
+        checks: full_health_checks(),
+    }
+}
+
+fn full_strictdoc_document() -> StrictdocDocument {
+    StrictdocDocument {
+        filename: "baseline.sdoc".to_string(),
+        title: Some("Requirements".to_string()),
+        content: "[DOCUMENT]\nTITLE: Requirements\n".to_string(),
+    }
+}
+
+fn full_attachment() -> Attachment {
+    Attachment {
+        filename: "evidence.pdf".to_string(),
+        content_type: "application/pdf".to_string(),
+        data: "JVBERi0xLjQK".to_string(),
+    }
+}
+
+fn full_docs_response() -> DocsResponse {
+    DocsResponse {
+        documents: vec![full_strictdoc_document()],
+        attachments: vec![full_attachment()],
+    }
+}
+
 /// Verifies: SRS-IF-001
 #[test]
 fn job_request_uses_use_case_not_model() {
@@ -260,36 +517,78 @@ fn job_status_response_uses_use_case_not_model() {
     assert!(!props.contains("model"), "JobStatusResponse must not carry the stale `model` field");
 }
 
+/// Every DTO the contract defines matches the contract schema: property
+/// names, `required` list, JSON types, nullability and closed objects.
 /// Verifies: SRS-IF-007
 #[test]
-fn response_and_request_properties_match_the_dtos() {
+fn response_and_request_schemas_match_the_dtos() {
     let doc = openapi();
-    macro_rules! props {
-        ($schema:literal) => {
-            &["components", "schemas", $schema]
+    macro_rules! schema {
+        ($name:literal) => {
+            &["components", "schemas", $name]
         };
     }
 
-    assert_properties(&doc, props!("VersionResponse"), &full_version_response());
-    assert_properties(&doc, props!("JobStatusResponse"), &full_job_status_response());
-    assert_properties(&doc, props!("JobRequest"), &full_job_request());
-    assert_properties(&doc, props!("JobError"), &full_job_error());
-    assert_properties(&doc, props!("AsanFinding"), &full_asan_finding());
-    assert_properties(&doc, props!("Profile"), &full_profile());
-    assert_properties(&doc, props!("ErrorResponse"), &full_error_response());
-    assert_properties(&doc, props!("JobAccepted"), &full_job_accepted());
-    assert_properties(&doc, props!("HardwareInfo"), &full_hardware_info());
-    assert_properties(&doc, props!("JobOutput"), &full_job_output());
-    // JobMetrics has no `skip_serializing_if`, so a default value yields every
-    // wire name the DTO knows — the authoritative key set.
-    assert_properties(&doc, props!("JobMetrics"), &JobMetrics::default());
+    assert_schema(&doc, schema!("VersionResponse"), &full_version_response());
+    assert_schema(&doc, schema!("JobStatusResponse"), &full_job_status_response());
+    assert_schema(&doc, schema!("JobRequest"), &full_job_request());
+    assert_schema(&doc, schema!("JobError"), &full_job_error());
+    assert_schema(&doc, schema!("AsanFinding"), &full_asan_finding());
+    assert_schema(&doc, schema!("Profile"), &full_profile());
+    assert_schema(&doc, schema!("ErrorResponse"), &full_error_response());
+    assert_schema(&doc, schema!("JobAccepted"), &full_job_accepted());
+    assert_schema(&doc, schema!("HardwareInfo"), &full_hardware_info());
+    assert_schema(&doc, schema!("JobOutput"), &full_job_output());
+    assert_schema(&doc, schema!("JobMetrics"), &full_job_metrics());
+    assert_schema(&doc, schema!("HealthResponse"), &full_health_response());
+    assert_schema(&doc, schema!("DocsResponse"), &full_docs_response());
+    assert_schema(&doc, schema!("StrictdocDocument"), &full_strictdoc_document());
+    assert_schema(&doc, schema!("Attachment"), &full_attachment());
 
-    // The error envelope is an inline object in the contract, not a named
-    // schema, so its detail block is compared by path.
-    assert_properties(
+    // Inline object schemas inside named schemas: the per-subsystem health
+    // checks and the error envelope's detail block.
+    assert_schema(
+        &doc,
+        &["components", "schemas", "HealthResponse", "properties", "checks"],
+        &full_health_checks(),
+    );
+    assert_schema(
         &doc,
         &["components", "schemas", "ErrorResponse", "properties", "error"],
         &full_error_response().error,
+    );
+}
+
+/// The contract uses JSON Schema 2020-12 (`type: [ ..., "null" ]`), never the
+/// removed `OpenAPI` 3.0 `nullable` keyword.
+/// Verifies: SRS-IF-007
+#[test]
+fn the_contract_has_no_nullable_keyword() {
+    fn walk(node: &Value, path: &str, hits: &mut Vec<String>) {
+        match node {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    let child = format!("{path}.{key}");
+                    if key == "nullable" {
+                        hits.push(child.clone());
+                    }
+                    walk(value, &child, hits);
+                }
+            }
+            Value::Array(list) => {
+                for (index, value) in list.iter().enumerate() {
+                    walk(value, &format!("{path}[{index}]"), hits);
+                }
+            }
+            _ => {}
+        }
+    }
+    let doc = openapi();
+    let mut hits = Vec::new();
+    walk(&doc, "", &mut hits);
+    assert!(
+        hits.is_empty(),
+        "`nullable` is not valid OpenAPI 3.1 (use `type: [..., \"null\"]`): {hits:?}"
     );
 }
 

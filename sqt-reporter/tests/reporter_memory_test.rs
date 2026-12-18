@@ -27,7 +27,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-const VERSION_BODY: &str = r#"{"api_version":"2.1","runner_version":"0.1.0","target_id":"x","os":"linux","toolchain_versions":{}}"#;
+const VERSION_BODY: &str = r#"{"api_version":"3.0","runner_version":"0.1.0","target_id":"x","os":"linux","toolchain_versions":{}}"#;
 
 /// What the scripted server does after reading one request.
 #[derive(Clone, Copy)]
@@ -178,7 +178,7 @@ async fn a_slow_but_steady_body_succeeds_with_the_idle_timeout() {
         .get_version()
         .await
         .expect("chunks closer together than the idle timeout must succeed");
-    assert_eq!(version.api_version, "2.1");
+    assert_eq!(version.api_version, "3.0");
     assert_eq!(served.load(Ordering::SeqCst), 1);
 }
 

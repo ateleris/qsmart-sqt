@@ -244,14 +244,14 @@ fn load(cfg: &config::SqtConfig) -> Vec<specs::TestSpec> {
 /// Verifies: SRS-OPS-007, SRS-IF-008
 #[tokio::test]
 async fn preflight_refuses_an_incompatible_contract_version() {
-    let m = mock("3.0", 0);
+    let m = mock("2.1", 0);
     let url = spawn(m.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config_for(&url, dir.path(), &["regression"]);
 
     let result = preflight::preflight(&cfg, &client_for(&cfg)).await;
 
-    assert!(result.is_err(), "pre-flight must fail on contract major version 2");
+    assert!(result.is_err(), "pre-flight must fail on an incompatible contract version");
     assert_eq!(m.submitted.load(Ordering::SeqCst), 0);
 }
 
@@ -260,7 +260,7 @@ async fn preflight_refuses_an_incompatible_contract_version() {
 async fn a_run_refuses_a_runner_that_declares_zero_concurrency() {
     // The contract says `minimum: 1`, so a declared 0 is a non-conformant
     // `/version` response and must stop the run before any job is submitted.
-    let m = mock_with("2.1", Some(0), 0, Duration::ZERO);
+    let m = mock_with("3.0", Some(0), 0, Duration::ZERO);
     let url = spawn(m.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config_for(&url, dir.path(), &["regression"]);
@@ -280,7 +280,7 @@ async fn a_run_refuses_a_runner_that_declares_zero_concurrency() {
 /// Verifies: SRS-IF-007, SRS-OPS-007
 #[tokio::test]
 async fn preflight_refuses_a_runner_that_declares_zero_concurrency() {
-    let m = mock_with("2.1", Some(0), 0, Duration::ZERO);
+    let m = mock_with("3.0", Some(0), 0, Duration::ZERO);
     let url = spawn(m.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config_for(&url, dir.path(), &["regression"]);
@@ -295,7 +295,7 @@ async fn preflight_refuses_a_runner_that_declares_zero_concurrency() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_holds_the_bound_the_runner_declares() {
     // Eight jobs are configured, but the Runner says it runs one at a time.
-    let m = mock_declaring("2.1", 1);
+    let m = mock_declaring("3.0", 1);
     let url = spawn(m.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config_with_jobs(&url, dir.path(), 8, 8);
@@ -333,7 +333,7 @@ async fn a_session_holds_the_bound_the_runner_declares() {
 async fn the_concurrency_probe_sees_jobs_overlap_when_the_bound_allows_it() {
     // The control for the test above: with a bound of 8 the same probe must see
     // the jobs overlap, so a probe that always reads 1 cannot pass it.
-    let m = mock_declaring("2.1", 8);
+    let m = mock_declaring("3.0", 8);
     let url = spawn(m.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config_with_jobs(&url, dir.path(), 8, 8);
@@ -358,7 +358,7 @@ async fn the_concurrency_probe_sees_jobs_overlap_when_the_bound_allows_it() {
 /// Verifies: SRS-OPS-003, SRS-FUNC-009
 #[tokio::test]
 async fn a_run_that_stops_before_evaluation_still_reports_every_spec() {
-    let m = mock("3.0", 0);
+    let m = mock("2.1", 0);
     let url = spawn(m.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config_for(&url, dir.path(), &["regression", "classification"]);
@@ -396,7 +396,7 @@ async fn a_run_that_stops_before_evaluation_still_reports_every_spec() {
 /// Verifies: SRS-OPS-003, SRS-DATA-003, SRS-OPS-008
 #[tokio::test]
 async fn a_stopped_run_keeps_the_runner_version_and_the_signal() {
-    let m = mock("3.0", 0);
+    let m = mock("2.1", 0);
     let url = spawn(m.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config_for(&url, dir.path(), &["regression"]);
@@ -421,7 +421,7 @@ async fn a_stopped_run_keeps_the_runner_version_and_the_signal() {
     .expect_err("an incompatible contract version stops the run");
     assert!(stopped.interrupted, "the signal is reported with the stop");
     let version = stopped.version.as_ref().expect("/version answered before the stop");
-    assert_eq!(version.api_version, "3.0");
+    assert_eq!(version.api_version, "2.1");
 
     let (result, provenance) = orchestrator::blocked_run(
         &specs,
@@ -461,7 +461,7 @@ fn cancel_after_polled(m: &Arc<Mock>, n: usize, tokens: &[&CancellationToken]) {
 async fn a_termination_signal_awaits_the_running_jobs_and_submits_no_more() {
     // The job completes on its third poll, so it is still running when the
     // signal arrives right after its submission.
-    let m = mock("2.1", 2);
+    let m = mock("3.0", 2);
     let url = spawn(m.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config_for(&url, dir.path(), &["regression", "classification"]);
@@ -493,7 +493,7 @@ async fn a_second_signal_stops_waiting_for_running_jobs() {
     // The mock has no cancel route, so the cancel request fails (#154): the
     // spec is still CANCELLED, with the cancel error in its evidence, never
     // an INFRA_ERROR.
-    let m = mock("2.1", usize::MAX);
+    let m = mock("3.0", usize::MAX);
     let url = spawn(m.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config_for(&url, dir.path(), &["regression"]);

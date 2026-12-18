@@ -1194,10 +1194,23 @@ fn has_error_object(body: &[u8]) -> bool {
 // Response schema validators  (SRS-IF-007)
 // ---------------------------------------------------------------------------
 
-/// Validate required fields of a `JobStatusResponse` for the job
-/// `requested` (SRS-IF-007).
+/// Validate a timestamp field against the contract's `format: date-time`
+/// (RFC 3339), so a malformed time is reported as a non-conformant response
+/// (SRS-IF-007).
+fn validate_timestamp(field: &str, value: &str) -> anyhow::Result<()> {
+    if value.parse::<jiff::Timestamp>().is_err() {
+        anyhow::bail!(
+            "schema: {field} is not an RFC 3339 date-time in JobStatusResponse: {value:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Validate required fields, bounds and formats of a `JobStatusResponse` for
+/// the job `requested` (SRS-IF-007).
 ///
-/// An empty `job_id` or one for another job indicates a non-conformant
+/// An empty `job_id`, a `job_id` for another job, an out-of-range metric
+/// count or percentage, or a malformed timestamp indicates a non-conformant
 /// response; the caller records the affected job as infrastructure-failed.
 fn validate_job_status(resp: &sqt_types::JobStatusResponse, requested: &str) -> anyhow::Result<()> {
     if resp.job_id.is_empty() {
@@ -1208,6 +1221,27 @@ fn validate_job_status(resp: &sqt_types::JobStatusResponse, requested: &str) -> 
             "schema: JobStatusResponse job_id {:?} does not match the requested job {requested:?}",
             resp.job_id
         );
+    }
+    if resp.repetitions == 0 {
+        anyhow::bail!("schema: repetitions must be at least 1 in JobStatusResponse");
+    }
+    validate_timestamp("created_at", &resp.created_at)?;
+    if let Some(started_at) = &resp.started_at {
+        validate_timestamp("started_at", started_at)?;
+    }
+    if let Some(completed_at) = &resp.completed_at {
+        validate_timestamp("completed_at", completed_at)?;
+    }
+    if let Some(hardware) = &resp.hardware
+        && let Some(clock) = hardware.clock_mhz
+        && (!clock.is_finite() || clock < 0.0)
+    {
+        anyhow::bail!(
+            "schema: hardware.clock_mhz must be at least 0 in JobStatusResponse, got {clock}"
+        );
+    }
+    if let Err(message) = resp.metrics.validate_bounds() {
+        anyhow::bail!("schema: {message} in JobStatusResponse");
     }
     Ok(())
 }
@@ -1584,6 +1618,40 @@ mod tests {
         assert!(validate_job_status(&resp, "job-abc").is_ok());
     }
 
+    /// Verifies: SRS-IF-007
+    #[test]
+    fn validate_job_status_rejects_a_negative_metric_count() {
+        let mut resp = make_job_status_resp("job-abc");
+        resp.metrics.memory_asan_errors = Some(-1);
+        let err = validate_job_status(&resp, "job-abc").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("schema:"), "{msg}");
+        assert!(msg.contains("memory.asan_errors"), "{msg}");
+        assert!(msg.contains("at least 0"), "{msg}");
+    }
+
+    /// Verifies: SRS-IF-007
+    #[test]
+    fn validate_job_status_rejects_a_percentage_outside_0_to_100() {
+        let mut resp = make_job_status_resp("job-abc");
+        resp.metrics.cpu_avg_normalized_pct = Some(100.5);
+        let err = validate_job_status(&resp, "job-abc").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("cpu.avg_normalized_pct"), "{msg}");
+        assert!(msg.contains("between 0 and 100"), "{msg}");
+    }
+
+    /// Verifies: SRS-IF-007
+    #[test]
+    fn validate_job_status_rejects_a_malformed_timestamp() {
+        let mut resp = make_job_status_resp("job-abc");
+        resp.created_at = "yesterday".to_owned();
+        let err = validate_job_status(&resp, "job-abc").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("created_at"), "{msg}");
+        assert!(msg.contains("RFC 3339"), "{msg}");
+    }
+
     /// Verifies: SRS-OPS-008
     #[test]
     fn a_huge_configured_duration_cannot_overflow_an_instant() {
@@ -1636,7 +1704,7 @@ mod tests {
     /// Verifies: SRS-IF-007
     #[test]
     fn validate_version_response_rejects_zero_max_concurrent_jobs() {
-        let mut resp = make_version_resp("2.1", "1.0.0");
+        let mut resp = make_version_resp("3.0", "1.0.0");
         resp.max_concurrent_jobs = Some(0);
         let err = validate_version_response(&resp).unwrap_err();
         assert!(
@@ -1648,7 +1716,7 @@ mod tests {
     /// Verifies: SRS-IF-007
     #[test]
     fn validate_version_response_accepts_a_positive_max_concurrent_jobs() {
-        let mut resp = make_version_resp("2.1", "1.0.0");
+        let mut resp = make_version_resp("3.0", "1.0.0");
         resp.max_concurrent_jobs = Some(1);
         assert!(validate_version_response(&resp).is_ok());
     }

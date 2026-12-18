@@ -83,7 +83,7 @@ async fn spawn_mock(running: bool) -> (String, Arc<Mock>) {
             "/api/v1/version",
             get(|| async {
                 Json(VersionResponse {
-                    api_version: "2.1".into(),
+                    api_version: "3.0".into(),
                     runner_version: "0.1.0-test".into(),
                     target_id: "test-x86".into(),
                     os: "linux".into(),
