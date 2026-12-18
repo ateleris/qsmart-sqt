@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::config::BinaryConfig;
-use crate::docker::{self, DockerRun};
+use crate::docker::{self, DockerRun, Mount};
 
 /// Run valgrind memcheck on the binary and return the total number of
 /// leaked bytes.
@@ -53,7 +53,9 @@ pub fn collect(
     let spec = DockerRun {
         image: image.to_string(),
         command,
-        volumes: vec![docker::identity_mount(binary_dir), docker::identity_mount(workspace)],
+        // The binary's directory is the host's: read-only. Valgrind writes its
+        // XML report into the job workspace, the only writable mount (#145).
+        volumes: vec![Mount::read_only(binary_dir), Mount::writable(workspace)],
         working_dir: Some(binary_dir.display().to_string()),
         timeout,
         env,

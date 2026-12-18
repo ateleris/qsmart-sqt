@@ -224,7 +224,8 @@ async fn run_job(
             job.completed_at = Some(crate::now_iso());
             job.error = Some(sqt_types::JobError::new(
                 sqt_types::JobErrorCode::InfrastructureError,
-                format!("failed to create workspace: {e}"),
+                // The path stays in the log above, not in the client's response (#145).
+                "failed to create the job workspace".to_string(),
             ));
         }
         drop(store);
@@ -241,9 +242,15 @@ async fn run_job(
     })
     .await;
 
+    // Host paths never reach the client: the message is logged in full and
+    // stored with the Runner's own paths replaced (#145).
+    let mut host_paths = state.executor.host_paths();
+    host_paths.push(workspace.display().to_string());
+    host_paths.push(state.workspace.display().to_string());
+
     let mut store = state.store.write().await;
     if let Some(job) = store.get_mut(&id) {
-        record_result(job, result);
+        record_result(job, result, &host_paths);
         // Cancelled while running: whatever the steps after the kill
         // returned, the job ends `cancelled` (#63).
         if cancel.load(Ordering::SeqCst) {
@@ -265,9 +272,14 @@ async fn run_job(
 
 /// Store the outcome of a job's execution in its state: `complete` with the
 /// metrics, `timed_out` (#68) or `failed` with the error.
+///
+/// The error message is logged in full and stored with the Runner's host paths
+/// (`host_paths`) replaced: the client gets the reason, not the layout of the
+/// host (#145).
 fn record_result(
     job: &mut store::JobState,
     result: Result<anyhow::Result<crate::executor::ExecutionOutcome>, tokio::task::JoinError>,
+    host_paths: &[String],
 ) {
     let id = job.id.clone();
     job.completed_at = Some(crate::now_iso());
@@ -292,7 +304,7 @@ fn record_result(
         // The binary outlasted `timeout_secs`: a run outcome, not an
         // infrastructure failure (#68). Nothing was measured.
         Ok(Err(e)) => {
-            let error = crate::executor::job_error(&e);
+            let mut error = crate::executor::job_error(&e);
             if error.code == sqt_types::JobErrorCode::Timeout {
                 job.status = JobStatus::TimedOut;
                 tracing::warn!(job_id = %id, error = %error, "job timed out");
@@ -300,17 +312,72 @@ fn record_result(
                 job.status = JobStatus::Failed;
                 tracing::error!(job_id = %id, error = %error, "job failed");
             }
+            error.message = redact_host_paths(&error.message, host_paths);
             job.error = Some(error);
         }
         Err(e) => {
             job.status = JobStatus::Failed;
             tracing::error!(job_id = %id, error = %e, "job panicked");
+            let message = format!("task panicked: {e}");
             job.error = Some(sqt_types::JobError::new(
                 sqt_types::JobErrorCode::InfrastructureError,
-                format!("task panicked: {e}"),
+                redact_host_paths(&message, host_paths),
             ));
         }
     }
+}
+
+/// What a host path is replaced with in a message to a client.
+const REDACTED_PATH: &str = "<runner-path>";
+
+/// Replace every occurrence of a host path of the Runner in `message` with
+/// [`REDACTED_PATH`] (#145).
+///
+/// Paths are replaced longest first, so a directory does not hide a longer
+/// path inside it, and only at a path boundary, so `/opt/app` does not match
+/// inside `/opt/application`; `/` is never replaced. The Runner logs the
+/// message in full, so the operator still sees the real paths.
+fn redact_host_paths(message: &str, host_paths: &[String]) -> String {
+    let mut paths: Vec<&str> =
+        host_paths.iter().map(String::as_str).filter(|p| p.len() > 1 && *p != "/").collect();
+    paths.sort_unstable_by_key(|p| std::cmp::Reverse(p.len()));
+    let mut redacted = message.to_string();
+    let mut last = "";
+    for path in paths {
+        if path == last {
+            continue;
+        }
+        last = path;
+        redacted = replace_at_path_boundaries(&redacted, path);
+    }
+    redacted
+}
+
+/// Whether `c` may stand next to a path in a message.
+fn is_path_boundary(c: char) -> bool {
+    c.is_whitespace() || "'\",:;()[]{}".contains(c)
+}
+
+/// `message` with every boundary-delimited occurrence of `path` replaced.
+fn replace_at_path_boundaries(message: &str, path: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(at) = rest.find(path) {
+        let after = &rest[at + path.len()..];
+        let starts_here = at == 0 || rest[..at].chars().next_back().is_some_and(is_path_boundary);
+        let ends_here = after.is_empty()
+            || after.starts_with('/')
+            || after.chars().next().is_some_and(is_path_boundary);
+        if starts_here && ends_here {
+            out.push_str(&rest[..at]);
+            out.push_str(REDACTED_PATH);
+        } else {
+            out.push_str(&rest[..at + path.len()]);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Remove a finished job's working directory. The metrics and output are in
@@ -608,7 +675,9 @@ pub async fn get_docs(State(state): State<AppState>) -> Response {
                 Json(ErrorResponse {
                     error: ApiErrorBody {
                         code: ErrorCode::InternalError,
-                        message: format!("failed to read docs directory: {e}"),
+                        // The directory stays in the log above, not in the
+                        // client's response (#145).
+                        message: "failed to read the docs directory".to_string(),
                         details: None,
                         timestamp: crate::now_iso(),
                     },
@@ -1805,6 +1874,66 @@ mod tests {
         assert_eq!(status_of(&app, &queued).await.1["status"], "cancelled", "never started");
     }
 
+    /// A job naming an input file outside the Runner's allowed input
+    /// directories is refused at submission: 400 `VALIDATION_ERROR`, and the
+    /// message names the path the client sent, not a directory of the Runner
+    /// (#145).
+    /// Verifies: SRS-IF-002, SRS-RES-001
+    #[tokio::test]
+    async fn post_job_with_an_input_outside_the_allowed_directories_returns_400() {
+        let root = tempfile::tempdir().unwrap();
+        let allowed = root.path().join("inputs");
+        std::fs::create_dir(&allowed).unwrap();
+        let outside = root.path().join("outside.txt");
+        std::fs::write(&outside, b"x").unwrap();
+        let inside = allowed.join("sample.bin");
+        std::fs::write(&inside, b"x").unwrap();
+
+        let executor = crate::executor::docker::DockerExecutor::new(
+            crate::config::BinaryConfig {
+                path: "/opt/sqt/bin/app".into(),
+                args: vec![],
+                env: std::collections::HashMap::new(),
+                input_mode: crate::config::InputMode::Stdin,
+            },
+            None,
+            crate::config::ToolConfig {
+                run_image: Some("sqt-run:latest".into()),
+                valgrind_image: None,
+                coverage_image: None,
+                sonar_url: None,
+                sonar_token: None,
+                static_image: None,
+            },
+            HardwareInfo::default(),
+            "test-target".into(),
+            std::collections::HashMap::new(),
+        )
+        .with_allowed_input_dirs(vec![allowed.clone()]);
+        let app = test_app_with(None, Arc::new(executor));
+
+        // A refused job is never queued, so nothing is ever executed here; the
+        // accepted case is checked by the backend's own tests.
+        for input in [
+            outside.to_str().unwrap().to_string(),
+            "/".to_string(),
+            format!("{}/../outside.txt", allowed.display()),
+        ] {
+            let body = serde_json::json!({ "use_case": "regression", "input": input });
+            let resp = post_jobs(app.clone(), "application/json", body.to_string()).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "input {input}");
+            let json = body_json(resp.into_body()).await;
+            assert_eq!(json["error"]["code"], "VALIDATION_ERROR", "{json}");
+            // Exactly the path the client sent and nothing else: no directory
+            // of the Runner's configuration is named.
+            assert_eq!(
+                json["error"]["message"],
+                format!("input '{input}' is not an allowed input path"),
+                "{json}"
+            );
+        }
+    }
+
     /// Verifies: SRS-OPS-008
     #[tokio::test]
     async fn cancelling_a_finished_job_leaves_it_as_it_is() {
@@ -1816,5 +1945,73 @@ mod tests {
         assert_eq!(code, StatusCode::OK);
         assert_eq!(json["status"], "complete", "{json}");
         assert!(json["error"].is_null(), "{json}");
+    }
+
+    // --- Host paths never reach the client (#145) ---------------------------
+
+    /// A message to a client keeps the reason but not the Runner's own
+    /// directories: longest path first (so the job workspace does not leave a
+    /// tail of the path behind), at a path boundary only (so a prefix of
+    /// another name does not match), and `/` is never replaced.
+    /// Verifies: SRS-REL-003
+    #[test]
+    fn host_paths_are_replaced_in_a_client_message() {
+        let paths = vec![
+            "/var/sqt".to_string(),
+            "/var/sqt/workspace/job-1".to_string(),
+            "/opt/sqt/bin".to_string(),
+            "/".to_string(),
+        ];
+        let redact = |m: &str| redact_host_paths(m, &paths);
+
+        assert_eq!(
+            redact("the binary '/opt/sqt/bin/app' never ran: sh: not found"),
+            "the binary '<runner-path>/app' never ran: sh: not found"
+        );
+        assert_eq!(
+            redact("gprof: the binary left no /var/sqt/workspace/job-1/gmon.out"),
+            "gprof: the binary left no <runner-path>/gmon.out"
+        );
+        assert_eq!(
+            redact("cannot read /var/sqt/workspace/job-1: Permission denied"),
+            "cannot read <runner-path>: Permission denied"
+        );
+        // A longer name that merely starts with a host path stays intact.
+        assert_eq!(redact("cannot run /opt/sqt/binary"), "cannot run /opt/sqt/binary");
+        // `/` is never a host path to hide: every path in a message starts with it.
+        assert_eq!(redact("no such file: /etc/passwd"), "no such file: /etc/passwd");
+        assert_eq!(redact("timeout of 1s exceeded"), "timeout of 1s exceeded");
+    }
+
+    /// A job that fails with the Runner's own paths in its error reports the
+    /// reason to the client with those paths replaced; the full message is
+    /// what the Runner logs (asserted through `redact_host_paths` above).
+    /// Verifies: SRS-REL-003
+    #[test]
+    fn a_failed_jobs_error_names_no_host_path() {
+        let req = JobRequest {
+            use_case: sqt_types::WorkloadType::Regression,
+            input: None,
+            repetitions: 1,
+            instrumentation: sqt_types::Instrumentation::default(),
+            mode: MeasurementMode::Latency,
+            warmup_repetitions: None,
+            timeout_secs: None,
+            tags: None,
+        };
+        let mut job = store::JobState::new("job-1".to_string(), &req);
+        let error = anyhow::anyhow!(
+            "valgrind: failed to read XML output /var/sqt/workspace/job-1/valgrind.xml"
+        );
+        let paths = vec!["/var/sqt".to_string(), "/var/sqt/workspace/job-1".to_string()];
+        record_result(&mut job, Ok(Err(error)), &paths);
+
+        let stored = job.error.expect("a failed job says why");
+        assert_eq!(stored.code, sqt_types::JobErrorCode::InfrastructureError);
+        assert_eq!(
+            stored.message,
+            "valgrind: failed to read XML output <runner-path>/valgrind.xml"
+        );
+        assert_eq!(job.status, JobStatus::Failed);
     }
 }

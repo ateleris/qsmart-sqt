@@ -106,6 +106,9 @@ fn start_runner_with(
     }
     write(&dir.join("docs/e2e.sdoc"), BASELINE_SDOC);
     write(&dir.join("docs/attestation.txt"), "signed off\n");
+    // The job inputs the specs name: a client-supplied input path must lie
+    // under an allowed input directory (#145).
+    write(&dir.join("inputs/slow.txt"), "slow\n");
     // An image that exists (so preflight passes) but has no valgrind in it:
     // the tooling job then fails to measure, exactly what the infra-error case
     // below needs.
@@ -117,12 +120,15 @@ fn start_runner_with(
         &config,
         &format!(
             "backend: docker\nbinary:\n  path: {binary}\n  input_mode: stdin\n\
-             workspace: {workspace}\ndocker:\n  tools:\n    run:\n      image: {run_image}\n\
+             workspace: {workspace}\n\
+             job_input:\n  allowed_dirs:\n    - {inputs}\n\
+             docker:\n  tools:\n    run:\n      image: {run_image}\n\
              {valgrind_tool}\
              docs:\n  directory: {docs}\nhardware:\n  type: cpu\n  os: busybox\n\
              runner_hardware:\n  target_id: e2e\n  toolchain_versions: {{}}\n",
             binary = binary.display(),
             workspace = dir.join("runner-workspace").display(),
+            inputs = dir.join("inputs").display(),
             docs = dir.join("docs").display(),
         ),
     );
@@ -207,7 +213,6 @@ async fn orchestrator_against_the_reference_runner() {
     let (_runner, url) = start_runner(&dir, None);
 
     let slow_input = dir.join("inputs/slow.txt");
-    write(&slow_input, "slow\n");
     let slow_extra = format!("input: {}\ntimeout_secs: 3\n", slow_input.display());
     let pass = spec(&dir, "pass.sqt.yaml", "REQ-E2E-PASS", "", 0);
     let fail = spec(&dir, "fail.sqt.yaml", "REQ-E2E-FAIL", "", 1);
@@ -362,4 +367,42 @@ async fn a_binary_that_never_ran_fails_the_job() {
     assert!(removed.success(), "cannot remove the tag {gone_image}");
     let status = run_one_job(&gone_client).await;
     assert_never_ran(&status, "docker run failed");
+}
+
+/// A job naming an input file outside the Runner's allowed input directories
+/// is refused at submission, so no host directory the operator did not allow
+/// is ever mounted (#145).
+///
+/// Verifies: SRS-RES-001, SRS-IF-002
+#[tokio::test]
+#[ignore = "needs Docker; run with --ignored"]
+async fn an_input_outside_the_allowed_directories_is_refused() {
+    let (_tmp, dir) = workdir();
+    let (_runner, url) = start_runner(&dir, None);
+    let client = ApiClient::new(&url, None, ClientOptions::default()).unwrap();
+
+    // A file of the Runner's own configuration, outside `job_input.allowed_dirs`.
+    let secret = dir.join("sqt-runner.yaml");
+    let request = |input: String| JobRequest {
+        use_case: WorkloadType::Regression,
+        input: Some(serde_json::Value::from(input)),
+        repetitions: 1,
+        instrumentation: Instrumentation::None,
+        mode: MeasurementMode::Latency,
+        warmup_repetitions: None,
+        timeout_secs: Some(60),
+        tags: None,
+    };
+
+    let err = client
+        .submit_job(&request(secret.display().to_string()))
+        .await
+        .expect_err("an input outside the allowed directories must be refused");
+    let message = format!("{err:#}");
+    assert!(message.contains("VALIDATION_ERROR"), "{message}");
+    assert!(message.contains("not an allowed input path"), "{message}");
+    // The message names the path the client sent, not a directory of the Runner.
+    assert!(!message.contains(&dir.join("inputs").display().to_string()), "{message}");
+
+    assert!(client.submit_job(&request("/".to_string())).await.is_err(), "`/` is no input");
 }

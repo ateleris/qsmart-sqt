@@ -140,18 +140,22 @@ fn build_executor(
     docker: DockerBackendConfig,
     hardware: HardwareInfo,
     runner_hardware: HardwareConfig,
+    allowed_input_dirs: Vec<std::path::PathBuf>,
 ) -> Arc<dyn ExecutionBackend> {
     match backend {
         Backend::Docker => {
             let tool_config = ToolConfig::from_tools(&docker.tools);
-            Arc::new(DockerExecutor::new(
-                binary,
-                docker.build,
-                tool_config,
-                hardware,
-                runner_hardware.target_id,
-                runner_hardware.toolchain_versions,
-            ))
+            Arc::new(
+                DockerExecutor::new(
+                    binary,
+                    docker.build,
+                    tool_config,
+                    hardware,
+                    runner_hardware.target_id,
+                    runner_hardware.toolchain_versions,
+                )
+                .with_allowed_input_dirs(allowed_input_dirs),
+            )
         }
     }
 }
@@ -182,36 +186,28 @@ fn resolve_auth_token(auth: Option<&AuthConfig>) -> Option<String> {
     Some(token)
 }
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
-    let cli = Cli::parse();
-
-    let server_config = ServerConfig::load(&cli.config).expect("failed to load configuration file");
-
-    tracing::info!("backend: {:?}", server_config.backend);
-    tracing::info!("binary under test: {}", server_config.binary.path);
-    if !server_config.binary.args.is_empty() {
-        tracing::info!("binary args: {:?}", server_config.binary.args);
+/// Log the loaded configuration at startup. Only the *names* of the configured
+/// environment variables are logged: a value may be a credential
+/// (SRS-OPS-005, #145).
+fn log_config(config: &ServerConfig, allowed_input_dirs: &[std::path::PathBuf]) {
+    tracing::info!("backend: {:?}", config.backend);
+    tracing::info!("binary under test: {}", config.binary.path);
+    if !config.binary.args.is_empty() {
+        tracing::info!("binary args: {:?}", config.binary.args);
     }
-    if !server_config.binary.env.is_empty() {
-        tracing::info!("binary env: {:?}", server_config.binary.env);
+    if !config.binary.env.is_empty() {
+        tracing::info!("binary env keys: {:?}", config.binary.env_keys());
     }
-    tracing::info!("input mode: {:?}", server_config.binary.input_mode);
+    tracing::info!("input mode: {:?}", config.binary.input_mode);
+    tracing::info!("allowed job input directories: {allowed_input_dirs:?}");
 
-    if let Some(ref build) = server_config.docker.build {
+    if let Some(ref build) = config.docker.build {
         tracing::info!("build image: {}", build.image);
         tracing::info!("build source: {}", build.source);
         tracing::info!("build engine_lib: {}", build.engine_lib);
     }
 
-    if let Some(ref docs) = server_config.docs {
+    if let Some(ref docs) = config.docs {
         tracing::info!("docs directory: {}", docs.directory.display());
     } else {
         tracing::info!(
@@ -220,7 +216,7 @@ async fn main() {
         );
     }
 
-    let tools = &server_config.docker.tools;
+    let tools = &config.docker.tools;
     if let Some(ref t) = tools.run {
         tracing::info!("run image: {}", t.image);
     }
@@ -236,6 +232,28 @@ async fn main() {
     if let Some(ref t) = tools.static_analysis {
         tracing::info!("static analysis image: {}", t.image);
     }
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+
+    let server_config = ServerConfig::load(&cli.config).expect("failed to load configuration file");
+
+    // The directories a client-supplied job input may come from (#145), and
+    // the isolation and resource limits of every tool container (#145).
+    let allowed_input_dirs = server_config
+        .allowed_input_dirs()
+        .expect("invalid job_input.allowed_dirs; check the configuration");
+    log_config(&server_config, &allowed_input_dirs);
+    docker::configure_container(docker::ContainerSettings::from(&server_config.docker.container));
 
     let auth_token = resolve_auth_token(server_config.auth.as_ref());
 
@@ -251,6 +269,7 @@ async fn main() {
         server_config.docker,
         server_config.hardware,
         server_config.runner_hardware,
+        allowed_input_dirs,
     );
 
     run_preflight_checks(executor.as_ref(), server_config.docs.as_ref());

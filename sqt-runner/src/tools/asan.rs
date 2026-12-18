@@ -20,7 +20,7 @@ use std::{collections::HashSet, path::Path, time::Duration};
 use anyhow::{Context, Result, bail};
 use sqt_types::AsanFinding;
 
-use crate::docker::{self, DockerRun};
+use crate::docker::{self, DockerRun, Mount};
 
 /// Prefix of the report files, as given in `log_path`.
 pub const LOG_PREFIX: &str = "asan";
@@ -44,7 +44,7 @@ pub fn collect(image: &str, workspace: &Path, timeout: Duration) -> Result<Vec<A
     let spec = DockerRun {
         image: image.to_string(),
         command: vec!["sh".into(), "-c".into(), read_reports_script(workspace)],
-        volumes: vec![docker::identity_mount(workspace)],
+        volumes: vec![Mount::read_only(workspace)],
         working_dir: None,
         timeout,
         env: vec![],

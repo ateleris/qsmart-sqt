@@ -35,7 +35,7 @@ pub struct RunBinaryOutput {
     /// report to stderr, so stdout is the clean workload output (F-H1).
     pub stdout: Vec<u8>,
 }
-use crate::docker::{self, DockerRun};
+use crate::docker::{self, DockerRun, Mount};
 
 /// Run the binary inside a Docker container and collect execution metrics.
 ///
@@ -81,18 +81,20 @@ pub fn collect(
     let binary_path = Path::new(binary);
     let binary_dir = binary_path.parent().unwrap_or(Path::new("/"));
 
-    let mut volumes = vec![docker::identity_mount(binary_dir)];
+    // The binary's directory and the input's directory belong to the host:
+    // both are mounted read-only, only the job's workspace is writable (#145).
+    let mut volumes = vec![Mount::read_only(binary_dir)];
 
     // Mount input file directory if needed
     if let Some(inp) = input {
         let inp_dir = Path::new(inp).parent().unwrap_or(Path::new("/"));
         if inp_dir != binary_dir {
-            volumes.push(docker::identity_mount(inp_dir));
+            volumes.push(Mount::read_only(inp_dir));
         }
     }
 
-    // Mount workspace for any output
-    volumes.push(docker::identity_mount(workspace));
+    // Mount workspace for any output (gmon.out, gcov data, ASan reports)
+    volumes.push(Mount::writable(workspace));
 
     // Collect environment variables
     let mut env: Vec<(String, String)> =

@@ -205,6 +205,13 @@ pub trait ExecutionBackend: Send + Sync {
     /// `target_id` and `toolchain_versions` feed `GET /api/v1/version`.
     fn describe(&self) -> BackendDescriptor;
 
+    /// Host paths of the Runner's own configuration that must not reach a
+    /// client in an error message (#145). The Runner logs the message in full
+    /// and replaces these paths in what it stores for the client.
+    fn host_paths(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Remove a finished job's workspace directory (backlog F-M5).
     ///
     /// A directory that no longer exists counts as removed. Backends whose
@@ -270,6 +277,11 @@ pub trait LifecycleBackend: Send + Sync {
     /// See [`ExecutionBackend::describe`].
     fn describe(&self) -> BackendDescriptor;
 
+    /// See [`ExecutionBackend::host_paths`]. Defaults to none.
+    fn host_paths(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// See [`ExecutionBackend::check_request`]. Defaults to accepting every
     /// request; a backend that cannot provide every instrumentation overrides it.
     fn check_request(&self, _request: &JobRequest) -> Result<()> {
@@ -307,6 +319,10 @@ impl<T: LifecycleBackend> ExecutionBackend for T {
 
     fn describe(&self) -> BackendDescriptor {
         LifecycleBackend::describe(self)
+    }
+
+    fn host_paths(&self) -> Vec<String> {
+        LifecycleBackend::host_paths(self)
     }
 
     fn check_request(&self, request: &JobRequest) -> Result<()> {
