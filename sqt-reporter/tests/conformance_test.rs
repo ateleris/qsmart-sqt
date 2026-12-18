@@ -488,6 +488,9 @@ async fn a_termination_signal_awaits_the_running_jobs_and_submits_no_more() {
 /// Verifies: SRS-OPS-008
 #[tokio::test]
 async fn a_second_signal_stops_waiting_for_running_jobs() {
+    // The mock has no cancel route, so the cancel request fails (#154): the
+    // spec is still CANCELLED, with the cancel error in its evidence, never
+    // an INFRA_ERROR.
     let m = mock("2.1", usize::MAX);
     let url = spawn(m.clone()).await;
     let dir = tempfile::tempdir().unwrap();
@@ -501,13 +504,25 @@ async fn a_second_signal_stops_waiting_for_running_jobs() {
     cancel_after_polled(&m, 1, &[&shutdown, &abort]);
 
     let run = orchestrator::run_with_abort(&specs, &client, &cfg, shutdown, abort, &mut store);
-    let (result, _) = tokio::time::timeout(Duration::from_secs(20), run)
+    let (result, provenance) = tokio::time::timeout(Duration::from_secs(20), run)
         .await
         .expect("the second signal ends the wait for a job that never completes")
         .unwrap();
 
     assert!(result.interrupted);
     let r = &result.results[0];
-    assert_eq!(r.outcome, specs::OutcomeKind::InfraError);
-    assert!(r.outcomes[0].message.contains("second shutdown signal"), "{}", r.outcomes[0].message);
+    assert_eq!(r.outcome, specs::OutcomeKind::Cancelled, "a failed cancel is still cancelled");
+    assert_eq!(r.outcomes[0].evidence["error_code"], "CANCELLED");
+    let msg = &r.outcomes[0].message;
+    assert!(msg.contains("second shutdown signal"), "{msg}");
+    assert!(msg.contains("cancelling job") && msg.contains("404"), "{msg}");
+    let details = r.outcomes[0]
+        .evidence
+        .get("error_details")
+        .expect("the cancel error is recorded as evidence");
+    assert!(details.contains("cancel_error"), "{details}");
+    let report = report::Report::from_run_result(&result, provenance);
+    assert_eq!(report.summary.cancelled, 1);
+    assert_eq!(report.summary.infra_errors, 0);
+    assert!(!report.summary.is_gate_failure(true));
 }

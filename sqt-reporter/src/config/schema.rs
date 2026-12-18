@@ -71,9 +71,9 @@ pub struct RunnerConfig {
     #[schemars(range(min = 1), extend("x-unit" = "jobs"))]
     pub max_concurrent_jobs: u32,
     /// Default per-job timeout in seconds, for specifications that set none
-    /// (SRS-PERF-004); at least 1, default 300.
+    /// (SRS-PERF-004); `1..=31_536_000`, default 300.
     #[serde(default = "default_job_timeout_secs")]
-    #[schemars(range(min = 1), extend("x-unit" = "s"))]
+    #[schemars(range(min = 1, max = LONG_DURATION_LIMIT_SECS), extend("x-unit" = "s"))]
     pub job_timeout_secs: u64,
     /// Retries after a transient Runner error (SRS-FUNC-020); 0 to 10,
     /// default 3.
@@ -86,14 +86,14 @@ pub struct RunnerConfig {
     #[schemars(range(min = 0, max = RETRY_BACKOFF_INITIAL_LIMIT_SECS), extend("x-unit" = "s"))]
     pub retry_backoff_initial_secs: u64,
     /// Delay in seconds before the first job-status poll, doubling each poll
-    /// (SRS-PERF-003); at least 1, default 1.
+    /// (SRS-PERF-003); 1..=3600, default 1.
     #[serde(default = "default_poll_interval_initial_secs")]
-    #[schemars(range(min = 1), extend("x-unit" = "s"))]
+    #[schemars(range(min = 1, max = POLL_INTERVAL_LIMIT_SECS), extend("x-unit" = "s"))]
     pub poll_interval_initial_secs: u64,
-    /// Upper bound in seconds for the delay between polls; default 30. Must be
-    /// at least `poll_interval_initial_secs`.
+    /// Upper bound in seconds for the delay between polls; at most 3600,
+    /// default 30. Must be at least `poll_interval_initial_secs`.
     #[serde(default = "default_poll_interval_max_secs")]
-    #[schemars(range(min = 1), extend("x-unit" = "s"))]
+    #[schemars(range(min = 1, max = POLL_INTERVAL_LIMIT_SECS), extend("x-unit" = "s"))]
     pub poll_interval_max_secs: u64,
     /// Upper bound in seconds on one HTTP request to the Runner, body
     /// included; 1 to 600, default 30.
@@ -102,9 +102,9 @@ pub struct RunnerConfig {
     pub request_timeout_secs: u64,
     /// Upper bound in seconds on the time a job may wait in the Runner's
     /// queue before it starts; counted apart from its execution, which the
-    /// job's timeout bounds (#68). At least 1, default 3600.
+    /// job's timeout bounds (#68). `1..=31_536_000`, default 3600.
     #[serde(default = "default_queue_timeout_secs")]
-    #[schemars(range(min = 1), extend("x-unit" = "s"))]
+    #[schemars(range(min = 1, max = LONG_DURATION_LIMIT_SECS), extend("x-unit" = "s"))]
     pub queue_timeout_secs: u64,
     /// Upper bound in seconds on the Reporter's own wait for a job that has
     /// started (#115): a safety net for a Runner that stops progressing, not a
@@ -112,10 +112,10 @@ pub struct RunnerConfig {
     /// `timeout_secs`, build by `compile_timeout_secs`, each tool by its own
     /// timeout) and ends an overlong job `timed_out`; when this is reached the
     /// Reporter cancels the job on the Runner instead of walking away. Set it
-    /// generously above the sum of those bounds; at least 1, default 14400
-    /// (4 h).
+    /// generously above the sum of those bounds; `1..=31_536_000`, default
+    /// 14400 (4 h).
     #[serde(default = "default_job_safety_timeout_secs")]
-    #[schemars(range(min = 1), extend("x-unit" = "s"))]
+    #[schemars(range(min = 1, max = LONG_DURATION_LIMIT_SECS), extend("x-unit" = "s"))]
     pub job_safety_timeout_secs: u64,
     /// PEM file with the CA certificate(s) to trust, in addition to the
     /// public roots, when verifying an `https://` Runner's certificate: for a
@@ -160,6 +160,14 @@ const RETRY_MAX_LIMIT: u32 = 10;
 const RETRY_BACKOFF_INITIAL_LIMIT_SECS: u64 = 60;
 /// Upper bound on `runner.request_timeout_secs`.
 const REQUEST_TIMEOUT_LIMIT_SECS: u64 = 600;
+/// Upper bound on the poll interval settings (`poll_interval_initial_secs`,
+/// `poll_interval_max_secs`): one hour between polls.
+const POLL_INTERVAL_LIMIT_SECS: u64 = 3600;
+/// Upper bound on the long duration settings (`job_timeout_secs`,
+/// `queue_timeout_secs`, `job_safety_timeout_secs`): one year. Absurd values
+/// are refused at validation (SRS-FUNC-002); the client also guards its
+/// deadlines with `checked_add` (#154).
+const LONG_DURATION_LIMIT_SECS: u64 = 365 * 24 * 3600;
 
 impl RunnerConfig {
     /// The PEM bytes of `ca_cert`, if one is configured.
@@ -182,17 +190,35 @@ impl RunnerConfig {
         if self.max_concurrent_jobs == 0 {
             bail!("runner.max_concurrent_jobs must be at least 1");
         }
-        if self.job_timeout_secs == 0 {
-            bail!("runner.job_timeout_secs must be at least 1");
+        if !(1..=LONG_DURATION_LIMIT_SECS).contains(&self.job_timeout_secs) {
+            bail!(
+                "runner.job_timeout_secs must be between 1 and {LONG_DURATION_LIMIT_SECS}, got {}",
+                self.job_timeout_secs
+            );
         }
-        if self.poll_interval_initial_secs == 0 {
-            bail!("runner.poll_interval_initial_secs must be at least 1");
+        if !(1..=POLL_INTERVAL_LIMIT_SECS).contains(&self.poll_interval_initial_secs) {
+            bail!(
+                "runner.poll_interval_initial_secs must be between 1 and {POLL_INTERVAL_LIMIT_SECS}, got {}",
+                self.poll_interval_initial_secs
+            );
         }
-        if self.queue_timeout_secs == 0 {
-            bail!("runner.queue_timeout_secs must be at least 1");
+        if !(1..=POLL_INTERVAL_LIMIT_SECS).contains(&self.poll_interval_max_secs) {
+            bail!(
+                "runner.poll_interval_max_secs must be between 1 and {POLL_INTERVAL_LIMIT_SECS}, got {}",
+                self.poll_interval_max_secs
+            );
         }
-        if self.job_safety_timeout_secs == 0 {
-            bail!("runner.job_safety_timeout_secs must be at least 1");
+        if !(1..=LONG_DURATION_LIMIT_SECS).contains(&self.queue_timeout_secs) {
+            bail!(
+                "runner.queue_timeout_secs must be between 1 and {LONG_DURATION_LIMIT_SECS}, got {}",
+                self.queue_timeout_secs
+            );
+        }
+        if !(1..=LONG_DURATION_LIMIT_SECS).contains(&self.job_safety_timeout_secs) {
+            bail!(
+                "runner.job_safety_timeout_secs must be between 1 and {LONG_DURATION_LIMIT_SECS}, got {}",
+                self.job_safety_timeout_secs
+            );
         }
         if self.poll_interval_max_secs < self.poll_interval_initial_secs {
             bail!(
@@ -727,8 +753,17 @@ report:
         let cases = [
             ("  max_concurrent_jobs: 0", "runner.max_concurrent_jobs"),
             ("  job_timeout_secs: 0", "runner.job_timeout_secs"),
+            ("  job_timeout_secs: 31536001", "runner.job_timeout_secs"),
             ("  job_safety_timeout_secs: 0", "runner.job_safety_timeout_secs"),
+            ("  job_safety_timeout_secs: 31536001", "runner.job_safety_timeout_secs"),
+            ("  queue_timeout_secs: 0", "runner.queue_timeout_secs"),
+            ("  queue_timeout_secs: 31536001", "runner.queue_timeout_secs"),
             ("  poll_interval_initial_secs: 0", "runner.poll_interval_initial_secs"),
+            (
+                "  poll_interval_initial_secs: 3601\n  poll_interval_max_secs: 3601",
+                "runner.poll_interval_initial_secs",
+            ),
+            ("  poll_interval_max_secs: 3601", "runner.poll_interval_max_secs"),
             (
                 "  poll_interval_initial_secs: 10\n  poll_interval_max_secs: 5",
                 "runner.poll_interval_max_secs",

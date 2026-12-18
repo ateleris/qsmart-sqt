@@ -49,16 +49,18 @@
         },
         "job_safety_timeout_secs": {
           "default": 14400,
-          "description": "Upper bound in seconds on the Reporter's own wait for a job that has\nstarted (#115): a safety net for a Runner that stops progressing, not a\nrun bound. The Runner bounds every phase itself (the binary's runs by\n`timeout_secs`, build by `compile_timeout_secs`, each tool by its own\ntimeout) and ends an overlong job `timed_out`; when this is reached the\nReporter cancels the job on the Runner instead of walking away. Set it\ngenerously above the sum of those bounds; at least 1, default 14400\n(4 h).",
+          "description": "Upper bound in seconds on the Reporter's own wait for a job that has\nstarted (#115): a safety net for a Runner that stops progressing, not a\nrun bound. The Runner bounds every phase itself (the binary's runs by\n`timeout_secs`, build by `compile_timeout_secs`, each tool by its own\ntimeout) and ends an overlong job `timed_out`; when this is reached the\nReporter cancels the job on the Runner instead of walking away. Set it\ngenerously above the sum of those bounds; `1..=31_536_000`, default\n14400 (4 h).",
           "format": "uint64",
+          "maximum": 31536000,
           "minimum": 1,
           "type": "integer",
           "x-unit": "s"
         },
         "job_timeout_secs": {
           "default": 300,
-          "description": "Default per-job timeout in seconds, for specifications that set none\n(SRS-PERF-004); at least 1, default 300.",
+          "description": "Default per-job timeout in seconds, for specifications that set none\n(SRS-PERF-004); `1..=31_536_000`, default 300.",
           "format": "uint64",
+          "maximum": 31536000,
           "minimum": 1,
           "type": "integer",
           "x-unit": "s"
@@ -73,24 +75,27 @@
         },
         "poll_interval_initial_secs": {
           "default": 1,
-          "description": "Delay in seconds before the first job-status poll, doubling each poll\n(SRS-PERF-003); at least 1, default 1.",
+          "description": "Delay in seconds before the first job-status poll, doubling each poll\n(SRS-PERF-003); 1..=3600, default 1.",
           "format": "uint64",
+          "maximum": 3600,
           "minimum": 1,
           "type": "integer",
           "x-unit": "s"
         },
         "poll_interval_max_secs": {
           "default": 30,
-          "description": "Upper bound in seconds for the delay between polls; default 30. Must be\nat least `poll_interval_initial_secs`.",
+          "description": "Upper bound in seconds for the delay between polls; at most 3600,\ndefault 30. Must be at least `poll_interval_initial_secs`.",
           "format": "uint64",
+          "maximum": 3600,
           "minimum": 1,
           "type": "integer",
           "x-unit": "s"
         },
         "queue_timeout_secs": {
           "default": 3600,
-          "description": "Upper bound in seconds on the time a job may wait in the Runner's\nqueue before it starts; counted apart from its execution, which the\njob's timeout bounds (#68). At least 1, default 3600.",
+          "description": "Upper bound in seconds on the time a job may wait in the Runner's\nqueue before it starts; counted apart from its execution, which the\njob's timeout bounds (#68). `1..=31_536_000`, default 3600.",
           "format": "uint64",
+          "maximum": 31536000,
           "minimum": 1,
           "type": "integer",
           "x-unit": "s"

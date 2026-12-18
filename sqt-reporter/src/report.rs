@@ -91,8 +91,10 @@ pub struct RunProvenance {
 ///   needs, so it cannot be verified on this Runner (#103).
 /// * `InfraError` — the Runner could not execute the job (network failure, internal
 ///   server error). Distinct from a constraint `Fail`.
-/// * `Cancelled` — the job was cancelled on the Runner after a second
-///   termination signal (#63, #119). Distinct from `InfraError`: nothing broke.
+/// * `Cancelled` — the job was cancelled on the Runner: on a second
+///   termination signal (#63, #119), or by the Runner's operator, another
+///   client or the Runner's own bounds (#154). Distinct from `InfraError`:
+///   nothing broke. Without a signal it still fails the gate (SRS-OPS-001).
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum OutcomeKind {
@@ -104,7 +106,8 @@ pub enum OutcomeKind {
     NotSupported,
     /// The Runner could not execute the job.
     InfraError,
-    /// The job was cancelled on the Runner after a second termination signal.
+    /// The job was cancelled on the Runner (second termination signal, or a
+    /// Runner-side cancellation; #63, #119, #154).
     Cancelled,
 }
 
@@ -156,8 +159,9 @@ pub struct Summary {
     pub not_supported: usize,
     /// Specifications whose job hit an infrastructure error.
     pub infra_errors: usize,
-    /// Specifications whose job was cancelled on the Runner after a second
-    /// termination signal (#119); only in an interrupted run.
+    /// Specifications whose job was cancelled on the Runner — on a second
+    /// termination signal, or by the Runner operator, another client or the
+    /// Runner's own bounds (#119, #154).
     pub cancelled: usize,
     /// Distinct ML-L requirements run.
     pub requirements_total: usize,
@@ -177,17 +181,35 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Whether the run should fail the CI gate (non-zero exit).
+    /// Whether the run should fail the CI gate (exit 1).
     ///
-    /// A spec that failed a constraint, infra-errored *or* could not be
-    /// measured on this Runner is a gate failure (SRS-OPS-001, SRS-OPS-006):
-    /// only verified requirements let the run pass. Checking only `failed`
-    /// would let a run where every spec is an `INFRA_ERROR` — `failed == 0` —
-    /// exit 0 (F-C4). A cancelled spec is deliberately not counted: it only
-    /// occurs in an interrupted run, which exits 2 (SRS-OPS-008).
-    pub fn is_gate_failure(&self) -> bool {
-        self.failed > 0 || self.infra_errors > 0 || self.not_supported > 0
+    /// A spec that failed a constraint, infra-errored, could not be measured
+    /// on this Runner *or* was cancelled is a gate failure (SRS-OPS-001,
+    /// SRS-OPS-006): only verified requirements let the run pass. Checking
+    /// only `failed` would let a run where every spec is an `INFRA_ERROR` —
+    /// `failed == 0` — exit 0 (F-C4).
+    ///
+    /// A cancelled spec in a run a termination signal interrupted is the
+    /// operator stopping the run: the run exits 2 (SRS-OPS-008), so it is not
+    /// a gate failure there. Without a signal the same `CANCELLED` comes from
+    /// a Runner-side cancellation (operator, another client, the Runner's
+    /// queue timeout) and leaves requirements unverified, so it must fail the
+    /// gate (#154).
+    pub fn is_gate_failure(&self, interrupted: bool) -> bool {
+        self.failed > 0
+            || self.infra_errors > 0
+            || self.not_supported > 0
+            || (self.cancelled > 0 && !interrupted)
     }
+}
+
+/// The process exit code of a finished run (SRS-OPS-001, SRS-OPS-008, #154):
+/// `2` when a termination signal interrupted the run, else `1` when the gate
+/// failed, else `0`.
+///
+/// The single 0/1/2 mapping `main.rs` exits with.
+pub fn exit_code(interrupted: bool, summary: &Summary) -> i32 {
+    if interrupted { 2 } else { i32::from(summary.is_gate_failure(interrupted)) }
 }
 
 /// Result of one specification.
@@ -1069,7 +1091,7 @@ mod tests {
     #[test]
     fn gate_failure_when_a_spec_failed() {
         let s = Summary { total: 2, passed: 1, failed: 1, infra_errors: 0, ..Summary::default() };
-        assert!(s.is_gate_failure());
+        assert!(s.is_gate_failure(false));
     }
 
     /// Verifies: SRS-OPS-001, SRS-OPS-006
@@ -1078,7 +1100,7 @@ mod tests {
         // The regression this guards (F-C4): a run where every spec is an
         // INFRA_ERROR has failed == 0, but it must still fail the CI gate.
         let s = Summary { total: 3, passed: 0, failed: 0, infra_errors: 3, ..Summary::default() };
-        assert!(s.is_gate_failure());
+        assert!(s.is_gate_failure(false));
     }
 
     /// Verifies: SRS-OPS-001, SRS-OPS-006
@@ -1088,21 +1110,36 @@ mod tests {
         // nothing was verified, so it must still fail the CI gate — the same
         // trap the all-INFRA_ERROR case guards against.
         let s = Summary { total: 2, passed: 0, failed: 0, not_supported: 2, ..Summary::default() };
-        assert!(s.is_gate_failure());
+        assert!(s.is_gate_failure(false));
+    }
+
+    /// Verifies: SRS-OPS-001, SRS-OPS-008
+    #[test]
+    fn a_cancelled_spec_fails_the_gate_without_a_signal_but_exits_2_with_one() {
+        // #154: a Runner-side cancellation without a signal leaves the
+        // requirement unverified; it must exit 1, not 0, while an interrupted
+        // run still exits 2.
+        let s = Summary { total: 1, passed: 0, cancelled: 1, ..Summary::default() };
+        assert!(s.is_gate_failure(false), "un-signalled cancellation fails the gate");
+        assert!(!s.is_gate_failure(true), "an interrupted run exits 2, not 1");
+        assert_eq!(exit_code(false, &s), 1);
+        assert_eq!(exit_code(true, &s), 2);
+        let passing = Summary { total: 1, passed: 1, ..Summary::default() };
+        assert_eq!(exit_code(false, &passing), 0);
     }
 
     /// Verifies: SRS-OPS-001
     #[test]
     fn no_gate_failure_when_all_pass() {
         let s = Summary { total: 2, passed: 2, failed: 0, infra_errors: 0, ..Summary::default() };
-        assert!(!s.is_gate_failure());
+        assert!(!s.is_gate_failure(false));
     }
 
     /// Verifies: SRS-OPS-001
     #[test]
     fn no_gate_failure_for_empty_run() {
         let s = Summary { total: 0, passed: 0, failed: 0, infra_errors: 0, ..Summary::default() };
-        assert!(!s.is_gate_failure());
+        assert!(!s.is_gate_failure(false));
     }
 
     /// Verifies: SRS-FUNC-009
@@ -1251,7 +1288,7 @@ mod tests {
         let s = &report.summary;
         assert_eq!((s.total, s.cancelled, s.infra_errors, s.failed), (1, 1, 0, 0));
         assert_eq!(s.requirements_cancelled, 1, "the requirement is counted cancelled");
-        assert!(!s.is_gate_failure(), "a cancelled spec is not a gate failure; the run exits 2");
+        assert!(!s.is_gate_failure(true), "an interrupted run exits 2 (SRS-OPS-008), not 1");
 
         let json = serde_json::to_value(&report).expect("serialize");
         assert_eq!(json["schema_version"], "2.0");

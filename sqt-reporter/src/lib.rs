@@ -25,5 +25,6 @@ pub mod outputs;
 pub mod preflight;
 pub mod report;
 pub mod schema;
+pub mod signals;
 pub mod specs;
 pub mod traceability;

@@ -1945,7 +1945,7 @@ The SQT Reporter is what the SRS calls the **Orchestrator**.
    - Remaining specs continue to be evaluated
    - `INFRA_ERROR` outcome is distinct from `PASS` / `FAIL` in reports and exit code
    - `NOT_SUPPORTED` (an instrumentation the Runner refuses) is distinct from `FAIL` and `INFRA_ERROR` in reports; it exits 1
-   - `CANCELLED` (a job cancelled on a second signal) is distinct from `INFRA_ERROR` and is counted in `summary.cancelled` separately; it only occurs in an interrupted run, which exits 2 (#119)
+   - `CANCELLED` (a job cancelled on the Runner: on a second signal, or by the Runner operator, another client or the Runner's bounds) is distinct from `INFRA_ERROR` and is counted in `summary.cancelled` separately; in a run a termination signal interrupted the run exits 2, otherwise an un-signalled `CANCELLED` fails the gate (exit 1) because the requirement was not verified (#119, #154, SRS-OPS-001)
 
 9. **Graceful Shutdown (SRS-OPS-008)**
    - On SIGTERM: stop submitting new jobs, await in-flight polls, persist partial run result;
@@ -1953,9 +1953,17 @@ The SQT Reporter is what the SRS calls the **Orchestrator**.
      an infrastructure error (#118)
    - On a second signal: cancel every job still in flight on the Runner and wait up to 30 s for
      each to be acknowledged (`cancelled`, or its final status if it finished first), so no job
-     is left running there; a cancelled spec is shown as CANCELLED (its own outcome kind, counted
-     in `summary.cancelled`), not as FAIL or INFRA_ERROR (#119)
+     is left running there; the HTTP calls of the cancel and its polls are bounded by that
+     window too; a cancelled spec is shown as CANCELLED (its own outcome kind, counted in
+     `summary.cancelled`), not as FAIL or INFRA_ERROR, and a failed cancel stays CANCELLED with
+     the cancel error in the evidence (#119, #154)
+   - A third signal — or the settle window passing without the run ending — ends the process at
+     once with exit code 2; both signal handlers are installed once for the run, so the second
+     signal is never lost (#154)
+   - A submission in flight when the first signal arrives is cancelled on the Runner as soon as
+     the Runner accepts it, and never left running (#154)
    - Exit code 2 (interrupted) — distinct from 0 (all-pass) and 1 (any-fail/infra-error)
+   - A Runner-side cancellation without a signal is a gate failure (exit 1) (#154)
 
 10. **Evidence Collection**
     - Aggregate all job results and static documents
@@ -1980,7 +1988,7 @@ The SQT Reporter is what the SRS calls the **Orchestrator**.
 
 13. **CI/CD Integration**
     - Single CLI entry point; self-discoverable options without external documentation (SRS-HF-001)
-    - Exit 0 = all pass; exit 1 = any fail or infra-error; exit 2 = interrupted (SRS-OPS-001)
+    - Exit 0 = all pass; exit 1 = any fail, infra-error, not-supported or un-signalled cancelled spec; exit 2 = interrupted (SRS-OPS-001)
     - End-of-run terminal summary: per-spec and per-requirement pass/fail/blocked counts, evidence location (SRS-OPS-003)
     - Operator-configurable diagnostic verbosity; full request/response trace at max verbosity (SRS-OPS-002)
     - No implicit network access beyond the configured Runner endpoint (SRS-RES-002)
@@ -2255,7 +2263,7 @@ is derived at a single point, in `main.rs` (C-ORC-09, LLR-029):
 | AuthRejected | `runner.token_env` set but the variable is absent or empty (SRS-IF-006) | 1 |
 | PreflightComplete | Pre-flight finished, no job submitted (SRS-OPS-007) | 0, or 1 if a check failed |
 | RunPassed | Every specification passed (SRS-OPS-001) | 0 |
-| RunFailed | Any constraint failed or was not supported by the Runner, or any job infrastructure-failed (SRS-OPS-001, SRS-OPS-006) | 1 |
+| RunFailed | Any constraint failed or was not supported by the Runner, any job infrastructure-failed, or a spec was cancelled without a termination signal (SRS-OPS-001, SRS-OPS-006, #154) | 1 |
 | RunInterrupted | Run drained on SIGTERM / Ctrl-C (SRS-OPS-008) | 2 |
 
 ConfigRejected, VersionRejected and AuthRejected end before any job is submitted
@@ -2557,8 +2565,10 @@ Runner (#119), else NOT_SUPPORTED if any was not supported, else
 PASS; a requirement ranks FAIL > INFRA_ERROR > NOT_SUPPORTED > CANCELLED > PASS, so a gate failure found before the run was stopped stays visible. A
 NOT_SUPPORTED spec fails the gate (exit 1) — qualification evidence is missing —
 but is reported apart from a failure, so the operator knows to configure the
-Runner rather than fix the library. A CANCELLED spec is counted apart too and
-does not fail the gate: it only occurs in an interrupted run, which exits 2.
+Runner rather than fix the library. A CANCELLED spec is counted apart too: on
+an interrupted run the gate is not consulted (the run exits 2), while an
+un-signalled cancellation (Runner operator, another client, the Runner's queue
+timeout) fails the gate with exit 1 (SRS-OPS-001, #154).
 
 The report table shows one row per requirement, citing its evidence source:
 

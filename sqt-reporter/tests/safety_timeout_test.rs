@@ -114,12 +114,12 @@ async fn spawn_runner(hang: Instrumentation, cancel_requested: Arc<AtomicBool>) 
             "/api/v1/jobs/{job_id}/cancel",
             post(move |Path(job_id): Path<String>| {
                 cancel_requested.store(true, Ordering::SeqCst);
-                // A running job is stopped: the acknowledgement is 202 with it
-                // still `running`, as the contract says (2.1, SRS-OPS-008).
+                // The job acknowledges its cancellation at once as `cancelled`,
+                // so the settle path does not depend on the poll interval.
                 async move {
                     (
                         axum::http::StatusCode::ACCEPTED,
-                        Json(job_status(&job_id, &cancel_hang, false)),
+                        Json(job_status(&job_id, &cancel_hang, true)),
                     )
                 }
             }),

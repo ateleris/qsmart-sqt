@@ -96,7 +96,8 @@ warning — and `SIGHUP` reloads the certificate and key without a restart. See
 `ARCHITECTURE.md` §3.1 and `sqt-runner/METRICS.md`.
 
 The reporter's exit code gates CI: `0` all-pass, `1` any failed,
-infrastructure-errored or not-supported spec, `2` interrupted.
+infrastructure-errored, not-supported or un-signalled cancelled spec, `2`
+interrupted.
 
 The configuration (`sqt-reporter.yaml`) and test specification (`*.sqt.yaml`)
 formats have JSON Schemas (draft 2020-12) with descriptions, units, defaults,

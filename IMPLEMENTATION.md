@@ -135,14 +135,28 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   on a first SIGTERM/Ctrl-C it stops
   submitting and awaits the jobs already running, which are evaluated, and a job it
   skipped (primary or tooling) is reported BLOCKED, not as an infrastructure error (#118);
-  a second signal stops waiting and cancels the jobs still in flight on the Runner,
-  which are reported as CANCELLED, counted apart from infrastructure errors (#119);
+  a submission in flight during that signal is cancelled on the Runner as soon as the
+  Runner accepts it and reported CANCELLED (#154);
+  a second signal stops waiting and cancels the jobs still in flight on the Runner
+  (the cancel and its polls bounded by the 30 s settle window), which are reported as
+  CANCELLED, counted apart from infrastructure errors — and a failed cancel is still
+  CANCELLED with the cancel error in the evidence (#119, #154);
   the partial run is persisted and the exit status is 2
-  (SRS-OPS-008). Pre-flight also validates spec files, reports
+  (SRS-OPS-008). The signal handlers are installed once for the whole run, so the
+  second signal is not lost, and a third signal (or the settle window passing)
+  exits at once with code 2 (#154). A Runner-side cancellation in a run that was
+  not signalled fails the gate (exit 1): `Summary::is_gate_failure` knows whether
+  the run was interrupted and `report::exit_code` is the single 0/1/2 mapping
+  (SRS-OPS-001, #154).
+  Polling replies are validated against the requested job id (SRS-IF-007, #154); a poll
+  failure that is not a bound expiry preserves the Runner's error code and attempts a
+  bounded cancel on the Runner before returning it; the reporter config bounds every
+  duration setting and deadlines use `checked_add` (#154).
+  Pre-flight also validates spec files, reports
   unit-reconciliation warnings and runs the same requirement-coverage gate
   against the discovered requirement set, so it fails exactly when a run would
-  be blocked before submitting a job (SRS-OPS-007). A run that stops before
-  evaluation (incompatible contract
+  be blocked before submitting a job (SRS-OPS-007).
+  A run that stops before evaluation (incompatible contract
   version, failed discovery) still writes its report and prints the summary
   with every specification BLOCKED (SRS-OPS-003); its provenance names the
   Runner when `/version` answered, and if a termination signal had arrived it
@@ -176,9 +190,11 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   otherwise null), so a tooling or unavailable-metric outcome cannot hide it
   (SRS-REL-004);
   dual-audience traceability matrix; `qdp.zip` of the run directory.
-- **CLI** (`cli.rs`, `main.rs`): `sqt run` and `sqt preflight` (also
-  `run --preflight`); exit codes 0/1/2, stated in `sqt run --help` (SRS-HF-001).
-  `-v` and `-vv` raise the log level on top of `RUST_LOG`, `-q` logs only
+- **CLI** (`cli.rs`, `main.rs`, `signals.rs`): `sqt run` and `sqt preflight` (also
+  `run --preflight`); exit codes 0/1/2 via `report::exit_code`, stated in
+  `sqt run --help` (SRS-HF-001). The signal handler lives in `signals.rs`, takes
+  its termination signals from one channel for the whole run, and its exit
+  action is injectable so the handlers are tested without real signals. `-v` and `-vv` raise the log level on top of `RUST_LOG`, `-q` logs only
   warnings (SRS-OPS-002). The end-of-run summary lists every specification,
   the specification, requirement and constraint counts and the run directory
   (SRS-OPS-003).
@@ -471,6 +487,11 @@ defining one would be a contract change. `sqt-runner` tests cite SRS-RES-003.
   serve plain HTTP on a non-loopback bind. SQT-TN-AP assigns IF-010 to
   SQT-SW-1.
 - Robustness item F-M8 (traceability provenance).
+- Reporter exit codes, job polling and signal handling (#154, end-to-end review
+  2026-12-17): fixed — an un-signalled `CANCELLED` fails the gate, a poll
+  failure keeps the Runner's error code and cancels the job, replies are
+  checked against the requested job id, duration settings are bounded, and the
+  signal handler is lossless and bounded. No known deviation remains there.
 
 **Dependencies:** cargo-audit reports no vulnerability and no warning (R-7
 fixed: `chrono` replaced by `jiff`, the YAML parser by the pure-Rust
