@@ -2088,10 +2088,14 @@ mod tests {
         (status, body_json(resp.into_body()).await)
     }
 
-    /// Wait until every job in the store has finished.
+    /// Wait until every job in the store has finished and released its
+    /// execution slot. The status turns terminal before the workspace is
+    /// removed, and the slot is released only after that (#148).
     async fn until_all_finished(state: &AppState) {
+        let slots = usize::try_from(state.max_concurrent_jobs).unwrap();
         for _ in 0..200 {
-            let done = state.store.read().await.values().all(|j| j.status.is_terminal());
+            let done = state.store.read().await.values().all(|j| j.status.is_terminal())
+                && state.job_semaphore.available_permits() >= slots;
             if done {
                 return;
             }
