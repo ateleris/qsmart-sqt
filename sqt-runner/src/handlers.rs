@@ -13,11 +13,12 @@ use std::{
 
 use anyhow::Context as _;
 use axum::{
-    Json,
+    Json, Router,
     body::Bytes,
     extract::{Path, State, rejection::JsonRejection},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
+    routing::{get, post},
 };
 use sqt_types::{
     AcceptedStatus, ApiError as ApiErrorBody, Attachment, DocsResponse, ErrorCode, ErrorResponse,
@@ -72,6 +73,30 @@ pub struct AppState {
     /// `target_id` and `toolchain_versions` are sourced from the backend via
     /// [`ExecutionBackend::describe`], not stored here.
     pub os: String,
+}
+
+/// The `Runner`'s HTTP router: every operation of the contract, with the
+/// bearer-token middleware (SRS-IF-006) in front of all of them except the
+/// `GET /api/v1/health` liveness probe, which stays unauthenticated.
+///
+/// `auth_token` is the expected bearer token; `None` when no `auth:` section was
+/// configured (a warning was already logged), in which case the routes are
+/// served without authentication. The server in `main.rs` and the tests both
+/// serve this router (#147).
+pub fn router(state: AppState, auth_token: Option<String>) -> Router {
+    let mut protected = Router::new()
+        .route("/api/v1/jobs", post(create_job))
+        .route("/api/v1/jobs/{job_id}", get(get_job))
+        .route("/api/v1/jobs/{job_id}/cancel", post(cancel_job))
+        .route("/api/v1/docs", get(get_docs))
+        .route("/api/v1/version", get(get_version));
+    if let Some(token) = auth_token {
+        protected = protected.route_layer(axum::middleware::from_fn_with_state(
+            Arc::new(token),
+            crate::auth::require_bearer,
+        ));
+    }
+    Router::new().route("/api/v1/health", get(get_health)).merge(protected).with_state(state)
 }
 
 /// An accepted job on its way to the dispatcher.
@@ -696,7 +721,8 @@ pub async fn get_health(State(state): State<AppState>) -> (StatusCode, Json<Heal
 
 /// `GET /api/v1/docs`: the `.sdoc` files of the docs directory as documents
 /// and every other file as a base64 attachment; an empty set when no
-/// directory is configured (SRS-FUNC-018).
+/// directory is configured (SRS-FUNC-018). The extension `.sdoc` is matched in
+/// any letter case, and symbolic links to files are followed (#147).
 ///
 /// The scanned and encoded response is cached and rebuilt only when a file's
 /// size or mtime or the directory listing changes (#146).
@@ -775,20 +801,52 @@ struct DocFile {
     modified: Option<std::time::SystemTime>,
 }
 
+/// The regular files directly in `dir`, sorted by name. Symbolic links are
+/// followed, so a link to a document is served like the document itself; a
+/// link that cannot be resolved (broken, or a loop) is logged and skipped
+/// (#147). Subdirectories are not descended into.
+fn docs_files(dir: &std::path::Path) -> anyhow::Result<Vec<DocFile>> {
+    let mut files: Vec<DocFile> = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("cannot read docs directory: {}", dir.display()))?
+    {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                tracing::warn!(error = %e, "skipping an unreadable entry of the docs directory");
+                continue;
+            }
+        };
+        let path = entry.path();
+        // `metadata` follows a symlink; a broken one is an error here.
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "skipping a docs entry that cannot be read"
+                );
+                continue;
+            }
+        };
+        if !meta.is_file() {
+            continue; // a directory, or a device or socket
+        }
+        files.push(DocFile {
+            name: entry.file_name(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        });
+    }
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(files)
+}
+
 /// The fingerprint of `dir`: the sorted docs files with their size and mtime.
 /// Any added, removed, renamed, resized or modified file changes it.
 fn docs_fingerprint(dir: &std::path::Path) -> anyhow::Result<Vec<DocFile>> {
-    let mut files: Vec<DocFile> = std::fs::read_dir(dir)
-        .with_context(|| format!("cannot read docs directory: {}", dir.display()))?
-        .filter_map(std::result::Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .filter_map(|e| {
-            let meta = e.metadata().ok()?;
-            Some(DocFile { name: e.file_name(), len: meta.len(), modified: meta.modified().ok() })
-        })
-        .collect();
-    files.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(files)
+    docs_files(dir)
 }
 
 /// The encoded response of `GET /api/v1/docs`, from `cache` when the directory
@@ -820,28 +878,26 @@ fn cached_docs(dir: &std::path::Path, cache: &Mutex<DocsCache>) -> anyhow::Resul
 
 /// Scan `dir` for docs files (non-recursive).
 ///
-/// `.sdoc` files are read as UTF-8 text and placed in `documents`.
-/// All other files are base64-encoded and placed in `attachments`.
-/// Entries are sorted by filename for deterministic responses.
+/// `.sdoc` files (in any letter case) are read as UTF-8 text and placed in
+/// `documents`. All other files are base64-encoded and placed in
+/// `attachments`. Symbolic links to files are followed; a link that cannot be
+/// resolved is skipped with a warning (#147). Entries are sorted by filename
+/// for deterministic responses.
 fn scan_docs_dir(dir: &std::path::Path) -> anyhow::Result<DocsResponse> {
     use base64::Engine as _;
 
     let mut documents: Vec<StrictdocDocument> = Vec::new();
     let mut attachments: Vec<Attachment> = Vec::new();
 
-    let mut entries: Vec<_> = std::fs::read_dir(dir)
-        .with_context(|| format!("cannot read docs directory: {}", dir.display()))?
-        .filter_map(std::result::Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .collect();
+    for file in docs_files(dir)? {
+        let path = dir.join(&file.name);
+        let filename = file.name.to_string_lossy().into_owned();
 
-    entries.sort_by_key(std::fs::DirEntry::file_name);
-
-    for entry in entries {
-        let path = entry.path();
-        let filename = entry.file_name().to_string_lossy().into_owned();
-
-        if path.extension().and_then(|e| e.to_str()) == Some("sdoc") {
+        let is_sdoc = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("sdoc"));
+        if is_sdoc {
             let content = std::fs::read_to_string(&path)
                 .with_context(|| format!("cannot read {filename}"))?;
             let title = extract_sdoc_title(&content);
@@ -1164,13 +1220,7 @@ mod tests {
             runner_version: "0.0.0-test".to_string(),
             os: "linux".to_string(),
         };
-        Router::new()
-            .route("/api/v1/jobs", post(create_job))
-            .route("/api/v1/jobs/{job_id}", get(get_job))
-            .route("/api/v1/docs", get(get_docs))
-            .route("/api/v1/version", get(get_version))
-            .route("/api/v1/health", get(get_health))
-            .with_state(state)
+        router(state, None)
     }
 
     async fn post_jobs(
@@ -2262,5 +2312,154 @@ mod tests {
             "valgrind: failed to read XML output <runner-path>/valgrind.xml"
         );
         assert_eq!(job.status, JobStatus::Failed);
+    }
+
+    // --- The real router's auth, and the docs scan (#147) -------------------
+
+    /// Send one request to `app`, with an `Authorization` header and a JSON
+    /// body when given.
+    async fn send(
+        app: Router,
+        method: &str,
+        uri: &str,
+        body: Option<&str>,
+        auth: Option<&str>,
+    ) -> axum::http::Response<axum::body::Body> {
+        let mut b = axum::http::Request::builder().method(method).uri(uri);
+        if let Some(a) = auth {
+            b = b.header("authorization", a);
+        }
+        if body.is_some() {
+            b = b.header("content-type", "application/json");
+        }
+        let body =
+            body.map_or_else(axum::body::Body::empty, |b| axum::body::Body::from(b.to_owned()));
+        app.oneshot(b.body(body).unwrap()).await.unwrap()
+    }
+
+    /// Every route of the real router — the one `main.rs` serves — with the
+    /// request that reaches its handler and the status that handler answers.
+    const ROUTES: [(&str, &str, Option<&str>, StatusCode); 5] = [
+        ("GET", "/api/v1/version", None, StatusCode::OK),
+        ("GET", "/api/v1/docs", None, StatusCode::OK),
+        ("POST", "/api/v1/jobs", Some(r#"{"use_case":"regression"}"#), StatusCode::ACCEPTED),
+        ("GET", "/api/v1/jobs/no-such-job", None, StatusCode::NOT_FOUND),
+        ("POST", "/api/v1/jobs/no-such-job/cancel", None, StatusCode::NOT_FOUND),
+    ];
+
+    /// On the router `main.rs` actually serves, every route but `/health`
+    /// demands the bearer token: without a header and with a wrong token the
+    /// answer is `401`, never the handler's own status; with the right token
+    /// the handler answers (#147, SRS-IF-006).
+    /// Verifies: SRS-IF-006
+    #[tokio::test]
+    async fn every_route_but_health_requires_the_bearer_token() {
+        for (method, uri, body, expected) in ROUTES {
+            let state = queue_state(std::path::PathBuf::from("/tmp"), true, 1000, 1);
+            let app = router(state, Some("s3cr3t-token".to_string()));
+
+            let resp = send(app.clone(), method, uri, body, None).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {uri} without a token must answer 401"
+            );
+            let resp = send(app.clone(), method, uri, body, Some("Bearer wrong-token")).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {uri} with a wrong token must answer 401"
+            );
+            let resp = send(app, method, uri, body, Some("Bearer s3cr3t-token")).await;
+            assert_eq!(
+                resp.status(),
+                expected,
+                "{method} {uri} with the right token must reach its handler"
+            );
+        }
+    }
+
+    /// `/api/v1/health` is the one unauthenticated route of the real router:
+    /// it answers `200` with no token and with a wrong one (#147).
+    /// Verifies: SRS-IF-006, SRS-INST-001
+    #[tokio::test]
+    async fn health_is_served_without_a_token() {
+        let state = queue_state(std::path::PathBuf::from("/tmp"), true, 1000, 1);
+        let app = router(state, Some("s3cr3t-token".to_string()));
+        for auth in [None, Some("Bearer wrong-token")] {
+            let resp = send(app.clone(), "GET", "/api/v1/health", None, auth).await;
+            assert_eq!(resp.status(), StatusCode::OK, "auth: {auth:?}");
+        }
+    }
+
+    /// With no `auth:` section the router is built without the middleware and
+    /// serves its routes unauthenticated (a startup warning says so) (#147).
+    /// Verifies: SRS-IF-006
+    #[tokio::test]
+    async fn a_runner_without_auth_serves_its_routes_unauthenticated() {
+        for (method, uri, body, expected) in ROUTES {
+            let state = queue_state(std::path::PathBuf::from("/tmp"), true, 1000, 1);
+            let app = router(state, None);
+            let resp = send(app, method, uri, body, None).await;
+            assert_eq!(resp.status(), expected, "{method} {uri} without auth configured");
+        }
+    }
+
+    /// A `.SDOC` file in upper case is a document like a lower-case `.sdoc`,
+    /// and a symbolic link to a file is served like the file itself; a broken
+    /// link and a link to a directory are skipped (#147).
+    /// Verifies: SRS-FUNC-018
+    #[cfg(unix)]
+    #[test]
+    fn docs_scan_accepts_upper_case_sdoc_and_follows_symlinks_to_files() {
+        use base64::Engine as _;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("REQS.SDOC"), "[DOCUMENT]\nTITLE: Reqs\n").unwrap();
+        std::fs::write(elsewhere.path().join("evidence.txt"), "signed off\n").unwrap();
+        symlink(elsewhere.path().join("evidence.txt"), dir.path().join("evidence.txt")).unwrap();
+        symlink(dir.path().join("missing.sdoc"), dir.path().join("broken.sdoc")).unwrap();
+        symlink(elsewhere.path(), dir.path().join("subdir")).unwrap();
+
+        let result = scan_docs_dir(dir.path()).unwrap();
+
+        assert_eq!(result.documents.len(), 1, "the upper-case .SDOC is a document");
+        assert_eq!(result.documents[0].filename, "REQS.SDOC");
+        assert_eq!(result.documents[0].title.as_deref(), Some("Reqs"));
+        assert_eq!(result.attachments.len(), 1, "only the resolvable link to a file is served");
+        assert_eq!(result.attachments[0].filename, "evidence.txt");
+        assert_eq!(result.attachments[0].content_type, "text/plain");
+        let data =
+            base64::engine::general_purpose::STANDARD.decode(&result.attachments[0].data).unwrap();
+        assert_eq!(data, b"signed off\n", "the link serves the file's content");
+    }
+
+    /// `GET /api/v1/docs` serves an upper-case `.SDOC` document through the
+    /// real router too, and its cache rebuilds when the link appears (#147).
+    /// Verifies: SRS-FUNC-018
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn get_docs_serves_a_symlinked_upper_case_sdoc() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("reqs.SDOC"), "[DOCUMENT]\nTITLE: Linked\n").unwrap();
+        let state = queue_state(std::path::PathBuf::from("/tmp"), true, 1000, 1);
+        let app = router(AppState { docs_dir: Some(dir.path().to_path_buf()), ..state }, None);
+
+        // First request: the directory is empty and the empty answer is cached.
+        let resp = send(app.clone(), "GET", "/api/v1/docs", None, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json = body_json(resp.into_body()).await;
+        assert!(json["documents"].as_array().unwrap().is_empty(), "{json}");
+
+        symlink(elsewhere.path().join("reqs.SDOC"), dir.path().join("reqs.SDOC")).unwrap();
+        let resp = send(app, "GET", "/api/v1/docs", None, None).await;
+        let json = body_json(resp.into_body()).await;
+        assert_eq!(json["documents"][0]["filename"], "reqs.SDOC");
+        assert_eq!(json["documents"][0]["title"], "Linked");
     }
 }

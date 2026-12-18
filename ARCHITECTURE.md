@@ -414,16 +414,21 @@ backend: docker                       # execution backend (default: docker)
 
 # Bearer-token authentication (SRS-IF-006). Optional: when present, every route
 # except GET /api/v1/health requires `Authorization: Bearer <token>` (401
-# UNAUTHORIZED otherwise); startup aborts if the variable is unset or empty.
-# When absent, auth is disabled and the runner logs a warning.
+# UNAUTHORIZED otherwise); the scheme name is matched case-insensitively and the
+# tokens are compared in constant time (#147). Startup aborts if the variable is
+# unset or holds only whitespace; surrounding whitespace (a trailing newline) is
+# trimmed off the token. When absent, auth is disabled and the runner logs a
+# warning.
 auth:
   token_env: SQT_RUNNER_TOKEN         # env var holding the expected token
 
 # TLS (SRS-IF-010). Optional: when present the Runner serves HTTPS only, with
 # this certificate chain and private key (PEM; relative paths resolved against
-# the working directory), both checked at startup. When absent it serves plain
-# HTTP, which is allowed only on a loopback bind; a non-loopback plain bind is
-# refused at startup.
+# the working directory), both checked at startup: an expired certificate stops
+# the Runner from starting and one that expires within 30 days is warned about.
+# SIGHUP reloads the files, so a renewed certificate needs no restart (#147).
+# When absent it serves plain HTTP, which is allowed only on a loopback bind; a
+# non-loopback plain bind is refused at startup.
 # tls:
 #   cert: /etc/sqt-runner/cert.pem
 #   key: /etc/sqt-runner/key.pem
@@ -494,7 +499,9 @@ docker:
     compile_timeout_secs: 300
 
 # Target hardware descriptor (returned verbatim in JobStatusResponse.hardware).
-# All sub-fields optional; omit the section to report type: other.
+# The sub-fields are optional; omit the section to report type: other. `cores`,
+# when set, must be at least 1: it is reported verbatim and is the divisor of
+# `cpu.avg_normalized_pct` (#147).
 hardware:
   type: cpu   # cpu, gpu, fpga, npu or other
   model: Intel Core i7-12700
@@ -504,6 +511,8 @@ hardware:
   os: Ubuntu 24.04 LTS
 
 # Runner identity + toolchain reported via GET /api/v1/version (SRS-DATA-003).
+# `target_id` is required: it is the target hardware identifier the report
+# records, so a blank one is refused at load (#147).
 runner_hardware:
   target_id: x86_64-linux
   toolchain_versions:
@@ -514,9 +523,11 @@ runner_hardware:
 # When absent the endpoint serves an empty set (200, empty arrays): the
 # Runner declares no requirements. The runner scans this directory
 # (non-recursively) and caches the encoded response until a file's size or
-# mtime or the directory listing changes (#146):
-#   *.sdoc -> documents[]   (raw UTF-8 text, parsed client-side by the Reporter)
-#   *.*    -> attachments[] (base64 blobs)
+# mtime or the directory listing changes (#146). Symbolic links to files are
+# followed (a broken link is logged and skipped) and the extension is matched
+# in any letter case (#147):
+#   *.sdoc (any case) -> documents[]   (raw UTF-8 text, parsed client-side by the Reporter)
+#   *.*               -> attachments[] (base64 blobs)
 docs:
   directory: ./docs
 ```
@@ -584,7 +595,8 @@ runaway binary or a flood of requests:
 - **`/docs` cache.** The scanned, base64-encoded and serialized `DocsResponse`
   is cached by the file listing with each file's size and mtime; unchanged
   directories are served from memory, and any added/removed/resized/modified
-  file rebuilds it.
+  file rebuilds it. Symbolic links to files are followed and `.sdoc` is matched
+  in any letter case (#147).
 
 ### 3.2 Configuration Validation
 
@@ -608,10 +620,18 @@ reachability, auth, docs) are performed by pre-flight mode (§6.2, SRS-OPS-007),
 not by config validation.
 
 **Runner** (`ServerConfig::load` + `run_preflight_checks`, `sqt-runner/src/`):
-`load` parses the YAML and resolves `binary.path`, `workspace`, `docs.directory`,
-`job_input.allowed_dirs`, and any `docker.build.*` paths to absolute (Docker
-bind mounts require absolute paths); it refuses a configuration whose allowed
-input directories contain `/`. Startup readiness is then delegated to the
+`load` parses the YAML with `deny_unknown_fields` on every config struct — a
+misspelt key, a typo in `auth:` above all, is a startup error instead of a
+silently ignored line (#147) — and resolves `binary.path`, `workspace`,
+`docs.directory`, `job_input.allowed_dirs`, and any `docker.build.*` paths to
+absolute (Docker bind mounts require absolute paths); it refuses a configuration
+whose allowed input directories contain `/`, whose `runner_hardware.target_id`
+is blank (the report's target hardware identifier, SRS-DATA-003), or whose
+`hardware.cores` is 0 (reported verbatim in `hardware.cores`, and the divisor of
+`cpu.avg_normalized_pct`). The bearer token from `auth.token_env` has its
+surrounding whitespace trimmed and an unset or blank variable stops startup; the
+token is compared in constant time and the `Bearer` scheme is matched
+case-insensitively (#147). Startup readiness is then delegated to the
 execution backend's own
 `preflight()` (for the Docker backend: daemon up, configured images present, the
 binary executable inside the run image) plus a backend-independent check that the
@@ -1087,13 +1107,18 @@ Content-Type: application/json
 Bearer-token authentication on every contract operation (SRS-IF-006; decided,
 §13.2 item 6). The Reporter reads the token from the environment variable named
 by `runner.token_env` and never from the config file itself (ADD EI-5, LLR-003);
-the Runner enforces it when `auth.token_env` is configured (§3.1). Only
-`GET /api/v1/health` is unauthenticated.
+the Runner enforces it when `auth.token_env` is configured (§3.1), on the router
+`main.rs` serves (one `handlers::router` function, which the tests exercise
+route by route). Only `GET /api/v1/health` is unauthenticated. The Runner
+compares the token in constant time and accepts the `Bearer` scheme in any
+letter case with one or more spaces after it, as RFC 9110 defines the
+credentials syntax (#147).
 
 #### Design Principles
 
-The Runner is configured at startup (via `sqt-runner.yaml` or CLI flags) with the
-hardware target, inference engine, trained model, and main program. These are
+The Runner is configured at startup (via `sqt-runner.yaml`; `--host` and
+`--port` only choose the bind address) with the hardware target, inference
+engine, trained model, and main program. These are
 **not** transmitted per job. The client (SQT Reporter) specifies only the workload type
 (§5.2) and measurement parameters; the Runner returns everything it can measure.
 

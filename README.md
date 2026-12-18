@@ -78,8 +78,17 @@ container output is capped (`output_limits`, default 64 MiB stdout / 16 MiB
 stderr, excess drained and discarded; stdout over its cap fails the job),
 `max_queued_jobs` (default 64) bounds the waiting queue, `max_timeout_secs`
 (default 24 h) bounds a job's `timeout_secs`, and HTTP connections have header,
-handshake and idle timeouts. See `ARCHITECTURE.md` §3.1 and
-`sqt-runner/METRICS.md`.
+handshake and idle timeouts.
+
+The configuration is checked strictly: an unknown key stops the Runner from
+starting (a typo in the `auth:` section cannot silently turn authentication
+off), and so does the same check on `runner_hardware.target_id` (blank) and
+`hardware.cores` (0). The bearer token from `auth.token_env` is trimmed of
+surrounding whitespace, a variable with no token in it stops the Runner, and the
+token is compared in constant time. With a `tls:` section the certificate is
+checked at startup — expired refuses to start, expiring within 30 days logs a
+warning — and `SIGHUP` reloads the certificate and key without a restart. See
+`ARCHITECTURE.md` §3.1 and `sqt-runner/METRICS.md`.
 
 The reporter's exit code gates CI: `0` all-pass, `1` any failed,
 infrastructure-errored or not-supported spec, `2` interrupted.

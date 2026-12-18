@@ -5,18 +5,23 @@ backend: docker                      # execution backend (default: docker)
 
 # Bearer-token authentication (SRS-IF-006). When present, every endpoint
 # except GET /api/v1/health requires `Authorization: Bearer <token>`, where
-# <token> is read from the named environment variable at startup. Omit this
-# section to disable auth (the runner logs a prominent warning).
+# <token> is read from the named environment variable at startup. Surrounding
+# whitespace (a trailing newline) is trimmed off the token; an unset or blank
+# variable stops the Runner from starting. Omit this section to disable auth
+# (the runner logs a prominent warning).
 # auth:
 #   token_env: SQT_RUNNER_TOKEN
 
 # TLS (SRS-IF-010). The Runner API contract is carried over TLS. When present,
 # the runner serves HTTPS only, with this certificate chain and private key
 # (PEM; relative paths resolved against the working directory); both are
-# checked at startup. When absent it serves plain HTTP, which is allowed only
-# on a loopback bind; a plain-HTTP bind to any other address is refused at
-# startup, so a remote deployment needs this section or a TLS-terminating
-# proxy in front of the Runner.
+# checked at startup, and so is the certificate's expiry: an expired
+# certificate refuses to start, one expiring within 30 days logs a warning.
+# `kill -HUP <pid>` reloads the files, so a renewed certificate needs no
+# restart. When absent it serves plain HTTP, which is allowed only on a
+# loopback bind; a plain-HTTP bind to any other address is refused at startup,
+# so a remote deployment needs this section or a TLS-terminating proxy in
+# front of the Runner.
 # tls:
 #   cert: /etc/sqt-runner/cert.pem   # certificate chain, leaf first
 #   key: /etc/sqt-runner/key.pem     # private key of the leaf certificate
@@ -89,7 +94,9 @@ docker:
   #   compile_timeout_secs: 300
 
 # Hardware description returned verbatim in job status responses.
-# All sub-fields are optional; omit the entire section to report type: other.
+# The sub-fields are optional; omit the entire section to report type: other.
+# `cores`, when set, must be at least 1: it is reported in every job response
+# and is the count cpu.avg_normalized_pct is normalised by.
 hardware:
   type: cpu   # cpu, gpu, fpga, npu or other
   model: Intel Core i7-12700
@@ -97,7 +104,8 @@ hardware:
   memory_total_kb: 32768000
   os: Ubuntu 24.04 LTS
 
-# Runner identity reported via GET /api/v1/version.
+# Runner identity reported via GET /api/v1/version. `target_id` is required:
+# it is the target hardware identifier the report records.
 runner_hardware:
   target_id: dev-x86_64
   toolchain_versions:
@@ -105,4 +113,8 @@ runner_hardware:
     gcc: "13.2"
 
 # docs:                              # optional; enables GET /api/v1/docs
-#   directory: ./qualification-docs  # *.sdoc → documents[], other files → attachments[]
+#   directory: ./qualification-docs  # *.sdoc (any case) → documents[], other files → attachments[]
+#                                    # symbolic links to files are followed
+#
+# Unknown keys anywhere in this file are a startup error, so a misspelt key
+# (e.g. `aut:` instead of `auth:`) cannot silently leave a setting unapplied.

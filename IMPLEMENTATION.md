@@ -142,9 +142,15 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
 
 - **Server** (`main.rs`, `handlers.rs`): axum routes `POST /api/v1/jobs`,
   `POST /api/v1/jobs/{id}/cancel`, `GET /api/v1/jobs/{id}`, `GET /api/v1/docs`,
-  `GET /api/v1/version`, `GET /api/v1/health`. Bearer-token middleware on every route except `/health`
+  `GET /api/v1/version`, `GET /api/v1/health`, built by one `handlers::router`
+  that `main.rs` serves and the tests exercise route by route (#147).
+  Bearer-token middleware on every route except `/health`
   when `auth.token_env` is configured, 401 otherwise (SRS-IF-006); without a
-  token, auth is off with a startup warning. In-memory job store; accepted jobs
+  token, auth is off with a startup warning. The token has its surrounding
+  whitespace trimmed (a trailing newline), an unset or blank variable stops
+  startup, both tokens are compared in constant time (`subtle`) and the
+  `Bearer` scheme is matched case-insensitively with one or more spaces after
+  it (#147). In-memory job store; accepted jobs
   enter one FIFO queue under the store lock and a single dispatcher starts them
   in submission order (SRS-PERF-005), taking an execution slot before each
   start, so a job's reported `queue_position` is its real place in the line;
@@ -158,7 +164,9 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   (default 86400, 24 h) at submission; job deadlines use checked arithmetic, so
   a huge value cannot panic. `GET /api/v1/docs` caches the scanned, encoded
   response and rebuilds it when a file's size or mtime or the directory listing
-  changes (#146). A refused submission answers an `ErrorResponse`: an unreadable
+  changes (#146); `.sdoc` is matched in any letter case and symbolic links to
+  files are followed, a link that cannot be resolved being logged and skipped
+  (#147). A refused submission answers an `ErrorResponse`: an unreadable
   or oversized body is 400 `VALIDATION_ERROR` or 413 `PAYLOAD_TOO_LARGE`,
   `timeout_secs: 0` or above the maximum and an out-of-range `repetitions` are
   400, and an instrumentation the backend cannot provide is 400 (SRS-FUNC-005,
@@ -166,10 +174,16 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
 - **Config** (`config.rs`): `backend:` discriminant + `docker:` section (tools +
   optional build step + `container` limits), `binary`, `workspace`,
   `max_finished_jobs`, `max_queued_jobs`, `max_timeout_secs`, `output_limits`,
-  `job_input.allowed_dirs`, `hardware`, `runner_hardware`, optional `docs`. All
+  `job_input.allowed_dirs`, `hardware`, `runner_hardware`, optional `docs`,
+  optional `auth` and `tls`. Every config struct carries
+  `deny_unknown_fields`, so a misspelt key — a typo in `auth:` above all — is a
+  startup error rather than a silently ignored line (#147). All
   paths resolved to absolute at load. `job_input.allowed_dirs` defaults to the
   directory of `binary.path` (of `build.source` in build mode); `"/"` is
-  refused at load; the numeric bounds must be at least 1.
+  refused at load; the numeric bounds must be at least 1;
+  `runner_hardware.target_id` must not be blank (the report's target hardware
+  identifier, SRS-DATA-003) and `hardware.cores` must be at least 1 when set
+  (it is reported verbatim and divides `cpu.avg_normalized_pct`, #147).
 - **Execution backend** (`executor/`): object-safe `ExecutionBackend` +
   ergonomic `LifecycleBackend` (prepare/run/collect/teardown) with a blanket impl;
   `DockerExecutor` is the shipped backend; `build_executor` factory keyed on
@@ -224,7 +238,12 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   image.
 - **TLS and connection limits** (`tls.rs`): with a `tls:` section the Runner
   serves HTTPS only (rustls, ring provider, no OpenSSL), with the configured
-  certificate chain and key, checked at start-up (SRS-IF-010). Without it,
+  certificate chain and key, checked at start-up (SRS-IF-010). The leaf
+  certificate's validity window is read from the DER: an expired certificate
+  refuses to start, one expiring within 30 days logs a warning, and `SIGHUP`
+  reloads the certificate and key for the connections accepted after it
+  (`ServerCerts`; a failed or expired reload is logged and the certificate in
+  use stays in use) (#147). Without it,
   plain HTTP, which is allowed only on a loopback bind; a plain-HTTP bind to
   any other address is refused at startup before the socket is opened. Both
   paths share the connection limits (#146): at most 256 connections, a 10 s
@@ -283,6 +302,18 @@ uid:gid, so a Runner started as root starts root containers — the configuratio
 is the operator's; and Valgrind needs a sane file-descriptor limit inside the
 container, which is the Docker host's (`--ulimit nofile`) and is not set by the
 Runner.
+
+**Runner auth and configuration hardening (#147).** Unknown keys are refused,
+the token is trimmed and compared in constant time, the real router is tested
+route by route, `--host` takes an IPv6 address, a blank `target_id` and
+`hardware.cores: 0` are refused, the docs scan follows symlinks and matches
+`.SDOC`, and the TLS certificate is checked for expiry and reloaded on `SIGHUP`.
+Open: the Runner reads the bearer token from an environment variable only (there
+is no token-file config key); `--host`/`--port` are bind-address flags, not
+config fields; only the certificate's expiry (`notAfter`) is checked — a
+`notBefore` in the future is left to the TLS client; and a certificate that
+expires while the Runner runs is not re-checked until the next reload or
+restart.
 
 **Runner resource bounds (#146).** Captured output, the waiting queue, the
 largest job timeout and the HTTP connection limits are bounded; logs carry

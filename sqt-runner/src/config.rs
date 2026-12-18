@@ -50,6 +50,7 @@ impl<'de> Deserialize<'de> for InputMode {
 
 /// Configuration for the binary under test.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BinaryConfig {
     /// Path to the binary.
     pub path: String,
@@ -80,6 +81,7 @@ impl BinaryConfig {
 
 /// Top-level tool configuration section.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolsConfig {
     /// Docker image for running the binary (required for run jobs).
     pub run: Option<RunToolConfig>,
@@ -102,6 +104,7 @@ pub struct ToolsConfig {
 
 /// Container image for running the binary under test.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunToolConfig {
     /// Image name, with tag or digest.
     pub image: String,
@@ -109,6 +112,7 @@ pub struct RunToolConfig {
 
 /// Container image for Valgrind memcheck (`memory.leaks_bytes`).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ValgrindToolConfig {
     /// Image name, with tag or digest.
     pub image: String,
@@ -116,6 +120,7 @@ pub struct ValgrindToolConfig {
 
 /// Container image for coverage collection (`coverage.*`, build mode only).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CoverageToolConfig {
     /// Image name, with tag or digest.
     pub image: String,
@@ -124,6 +129,7 @@ pub struct CoverageToolConfig {
 /// Connection to a `SonarQube` server (`static.critical_issues`,
 /// `static.major_issues`).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SonarQubeToolConfig {
     /// `SonarQube` server URL.
     pub url: String,
@@ -139,6 +145,7 @@ fn default_sonar_token_env() -> String {
 
 /// Container image for static analysis (`static.warnings`).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StaticAnalysisToolConfig {
     /// Image name, with tag or digest.
     pub image: String,
@@ -151,6 +158,7 @@ pub struct StaticAnalysisToolConfig {
 /// Omit entirely when using a pre-built binary (the common case during
 /// development).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BuildConfig {
     /// Docker image that provides the compiler and toolchain (e.g.
     /// `gcc:14-bookworm`).
@@ -187,12 +195,16 @@ fn default_compiler() -> String {
 
 /// Configuration for the `GET /api/v1/docs` endpoint.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DocsConfig {
     /// Directory containing qualification documents pre-placed by the ML-L Provider.
     ///
     /// The runner scans this directory (non-recursively) at request time:
-    /// - `*.sdoc` files → `documents[]` (served as raw UTF-8 text)
+    /// - `*.sdoc` files, in any letter case → `documents[]` (served as raw UTF-8 text)
     /// - all other files → `attachments[]` (served as base64-encoded blobs)
+    ///
+    /// Symbolic links to files are followed (#147); a link that cannot be
+    /// resolved is logged and skipped.
     pub directory: PathBuf,
 }
 
@@ -202,9 +214,14 @@ pub struct DocsConfig {
 /// `JobStatusResponse`). This section carries identity and toolchain metadata
 /// that the runner reports via the version endpoint.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HardwareConfig {
     /// Short identifier for the target hardware, e.g. `"gr740-leon4"`.
     /// Used in `VersionResponse.target_id`.
+    ///
+    /// The configuration must name one: it is the target hardware identifier
+    /// the report records (SRS-DATA-003), so a blank value is refused at load
+    /// (#147).
     #[serde(default)]
     pub target_id: String,
 
@@ -220,7 +237,12 @@ pub struct HardwareConfig {
 /// route except `GET /api/v1/health`. The expected token is read from the
 /// environment variable named here at startup. When absent, authentication is
 /// disabled (the runner logs a prominent warning).
+///
+/// Surrounding whitespace is trimmed off the token (a trailing newline, say),
+/// and a variable that is unset or blank after trimming stops the Runner from
+/// starting (#147).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     /// Name of the environment variable holding the expected bearer token.
     pub token_env: String,
@@ -246,6 +268,7 @@ pub enum Backend {
 /// network, fork-bomb the host or exhaust its memory. The defaults bound it
 /// without distorting the measurements; see `sqt-runner/METRICS.md`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContainerConfig {
     /// Docker `--network` of every tool container. Default: `none` — the
     /// container has no network interface at all (SRS-RES-002). Set e.g.
@@ -313,6 +336,7 @@ fn default_pids_limit() -> u64 {
 /// the binary per job, as `binary.path` is unused then. `"/"` is never
 /// allowed.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobInputConfig {
     /// Directories whose files a job may name as its `input`. Relative paths
     /// are resolved to absolute against the working directory at load time.
@@ -322,6 +346,7 @@ pub struct JobInputConfig {
 
 /// Settings specific to the Docker execution backend (the `docker:` section).
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DockerBackendConfig {
     /// Per-tool Docker image configuration.
     #[serde(default)]
@@ -348,6 +373,7 @@ pub struct DockerBackendConfig {
 /// `EXECUTION_ERROR` and a message naming the cap; stderr over its cap is
 /// truncated to its first and last half with a `[truncated N bytes]` marker.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutputLimitsConfig {
     /// Most bytes of a container run's stdout kept. Default: 64 MiB
     /// (67108864). A run that writes more fails the job with
@@ -379,6 +405,7 @@ fn default_max_stderr_bytes() -> u64 {
 
 /// Top-level server configuration loaded from a YAML file.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     /// Which execution backend to use.
     #[serde(default)]
@@ -465,6 +492,7 @@ pub struct ServerConfig {
 /// The `tls:` section: PEM files of the Runner's certificate chain and private
 /// key (SRS-IF-010). Relative paths are resolved against the working directory.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     /// Certificate chain, PEM, leaf certificate first.
     pub cert: PathBuf,
@@ -549,6 +577,20 @@ impl ServerConfig {
             anyhow::bail!(
                 "output_limits.max_stdout_bytes and output_limits.max_stderr_bytes must be at \
                  least 1"
+            );
+        }
+        if config.runner_hardware.target_id.trim().is_empty() {
+            anyhow::bail!(
+                "runner_hardware.target_id must not be empty: it is the target hardware \
+                 identifier that GET /api/v1/version reports and the report records \
+                 (SRS-DATA-003)"
+            );
+        }
+        if config.hardware.cores == Some(0) {
+            anyhow::bail!(
+                "hardware.cores must be at least 1 when set: it is reported as hardware.cores \
+                 and divides cpu.avg_normalized_pct, so 0 would report a core count the CPU \
+                 figure was not normalised by — omit cores to use the Docker host's count"
             );
         }
 
@@ -922,6 +964,8 @@ docker:
   tools:
     run:
       image: sqt-run:latest
+runner_hardware:
+  target_id: test-target
 "
         )
         .unwrap();
@@ -955,6 +999,8 @@ docker:
     engine_lib: lib/libengine.so
     include_dirs:
       - include/
+runner_hardware:
+  target_id: test-target
 "
         )
         .unwrap();
@@ -992,6 +1038,8 @@ docker:
       image: sqt-run:latest
 docs:
   directory: docs/
+runner_hardware:
+  target_id: test-target
 "
         )
         .unwrap();
@@ -1020,6 +1068,8 @@ docker:
   tools:
     run:
       image: sqt-run:latest
+runner_hardware:
+  target_id: test-target
 "
         )
         .unwrap();
@@ -1030,7 +1080,14 @@ docker:
         assert_eq!(config.workspace, PathBuf::from("/absolute/workspace"));
     }
 
+    /// Load `yaml`, adding the `runner_hardware.target_id` every configuration
+    /// must name (SRS-DATA-003); `yaml` supplies everything else.
     fn load_yaml(yaml: &str) -> Result<ServerConfig> {
+        load_yaml_verbatim(&format!("{yaml}runner_hardware:\n  target_id: test-target\n"))
+    }
+
+    /// Load exactly the YAML given, with nothing added.
+    fn load_yaml_verbatim(yaml: &str) -> Result<ServerConfig> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("runner.yaml");
         std::fs::write(&path, yaml).unwrap();
@@ -1195,5 +1252,95 @@ docker:
             let err = load_yaml(yaml).expect_err("zero must be refused");
             assert!(format!("{err:#}").contains("must be at least 1"), "{yaml}: {err:#}");
         }
+    }
+
+    // --- Configuration hardening (#147) -------------------------------------
+
+    /// A misspelt key is a startup error, in every section: silently ignoring
+    /// it would leave the Runner less protected than the operator thinks — a
+    /// typo in `auth:` would turn authentication off (#147).
+    /// Verifies: SRS-OPS-005
+    #[test]
+    fn unknown_configuration_keys_are_refused() {
+        let head = "binary:\n  path: /bin/app\nrunner_hardware:\n  target_id: t\n";
+        for extra in [
+            // The section itself misspelt: auth would silently be off.
+            "aut:\n  token_env: SQT_RUNNER_TOKEN\n",
+            // A key inside a section misspelt.
+            "auth:\n  token_envs: SQT_RUNNER_TOKEN\n",
+            "hardware:\n  type: cpu\n  core_count: 4\n",
+            "docker:\n  container:\n    memory: 1024\n",
+            "output_limits:\n  max_stdout: 1024\n",
+            "job_input:\n  allowed_dirs: []\n  allow: []\n",
+            "tls:\n  cert: a.pem\n  key: b.pem\n  ca: c.pem\n",
+            "docs:\n  dir: ./docs\n",
+            "nonsense: 1\n",
+        ] {
+            let yaml = format!("{head}{extra}");
+            let err = load_yaml_verbatim(&yaml)
+                .err()
+                .unwrap_or_else(|| panic!("{extra:?} must be refused"));
+            assert!(
+                format!("{err:#}").contains("unknown field"),
+                "{extra:?}: the error must name the unknown field: {err:#}"
+            );
+        }
+        // Keys nested deeper: in a tool section, in `runner_hardware`.
+        for extra in [
+            "docker:\n  tools:\n    run:\n      image: run:1\n      tag: latest\n",
+            "runner_hardware:\n  target_id: t\n  toolchain: {}\n",
+        ] {
+            let yaml = if extra.starts_with("runner_hardware") {
+                format!("binary:\n  path: /bin/app\n{extra}")
+            } else {
+                format!("{head}{extra}")
+            };
+            let err = load_yaml_verbatim(&yaml)
+                .err()
+                .unwrap_or_else(|| panic!("{extra:?} must be refused"));
+            assert!(format!("{err:#}").contains("unknown field"), "{extra:?}: {err:#}");
+        }
+    }
+
+    /// The target hardware identifier is what the report records
+    /// (SRS-DATA-003), so a configuration that names none — or names only
+    /// whitespace — is refused instead of reporting an empty one (#147).
+    /// Verifies: SRS-OPS-005
+    #[test]
+    fn a_blank_target_id_is_refused() {
+        for yaml in [
+            "runner_hardware:\n  target_id: \"\"\n",
+            "runner_hardware:\n  target_id: \"   \"\n",
+            "runner_hardware:\n  toolchain_versions:\n    gcc: \"13\"\n",
+            // No `runner_hardware:` section at all.
+            "",
+        ] {
+            let err = load_yaml_verbatim(&format!("binary:\n  path: /bin/app\n{yaml}"))
+                .err()
+                .unwrap_or_else(|| panic!("{yaml:?} must be refused"));
+            assert!(format!("{err:#}").contains("target_id"), "{yaml:?}: {err:#}");
+        }
+        let ok = load_yaml_verbatim(
+            "binary:\n  path: /bin/app\nrunner_hardware:\n  target_id: gr740-leon4\n",
+        )
+        .unwrap();
+        assert_eq!(ok.runner_hardware.target_id, "gr740-leon4");
+    }
+
+    /// `hardware.cores: 0` is refused: the Runner reports `hardware.cores`
+    /// verbatim in every job response, so it must be the count
+    /// `cpu.avg_normalized_pct` was divided by (#147).
+    /// Verifies: SRS-OPS-005
+    #[test]
+    fn zero_hardware_cores_is_refused() {
+        let err = load_yaml("binary:\n  path: /bin/app\nhardware:\n  type: cpu\n  cores: 0\n")
+            .expect_err("hardware.cores: 0 must be refused");
+        assert!(format!("{err:#}").contains("hardware.cores"), "{err:#}");
+        let config =
+            load_yaml("binary:\n  path: /bin/app\nhardware:\n  type: cpu\n  cores: 4\n").unwrap();
+        assert_eq!(config.hardware.cores, Some(4));
+        // Absent means "the CPU count of the host that measured".
+        let config = load_yaml("binary:\n  path: /bin/app\n").unwrap();
+        assert_eq!(config.hardware.cores, None);
     }
 }

@@ -1948,6 +1948,7 @@ dependencies = [
  "sha2",
  "sqt-reporter",
  "sqt-types",
+ "subtle",
  "tempfile",
  "tokio",
  "tokio-rustls",

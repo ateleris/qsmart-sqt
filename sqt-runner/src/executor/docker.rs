@@ -765,7 +765,9 @@ fn run_repeated(
 /// order:
 ///
 /// 1. the configured `hardware.cores`, which the Runner also reports to the
-///    client in `hardware.cores`, so the divisor and the reported count agree;
+///    client in `hardware.cores`, so the divisor and the reported count agree
+///    (`hardware.cores: 0` is refused when the configuration is loaded, #147;
+///    the `> 0` filter here is a guard for a directly built configuration);
 /// 2. else the CPU count of the Docker daemon's host, where the tool
 ///    container that measured ran (`docker info`);
 /// 3. else the CPUs available to the Runner process.
@@ -1261,6 +1263,8 @@ mod tests {
     fn cpu_count_prefers_configured_then_docker_host_then_local() {
         assert_eq!(cpu_count(Some(4), Some(16), 2), 4, "the configured count is reported too");
         assert_eq!(cpu_count(None, Some(16), 2), 16, "the Docker host measured");
+        // A configured 0 never reaches here (it is refused at load, #147); the
+        // guard still treats it as "no configured count".
         assert_eq!(cpu_count(Some(0), Some(16), 2), 16, "a zero configuration is ignored");
         assert_eq!(cpu_count(None, None, 2), 2);
         assert_eq!(cpu_count(None, Some(0), 0), 1);
