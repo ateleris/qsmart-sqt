@@ -26,6 +26,12 @@ fn example_configuration_and_every_example_spec_load() {
     .expect("every spec listed in the example configuration loads");
     assert_eq!(loaded.len(), cfg.test_specs.files.len(), "one specification per file");
 
+    // The example configuration selects every built-in workload.
+    assert_eq!(cfg.workloads_loaded.len(), 6, "the example config sets builtin: all");
+    for workload in &cfg.workloads_loaded {
+        assert!(workload.workload_id.starts_with("sqt.builtin."), "{}", workload.workload_id);
+    }
+
     // Spec files in examples/specs that the configuration does not list load too.
     for entry in std::fs::read_dir(examples().join("specs")).unwrap() {
         let path = entry.unwrap().path();

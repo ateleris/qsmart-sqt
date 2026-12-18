@@ -59,6 +59,11 @@ fn committed_schemas_match_the_generated_output() {
             schema::api_profile_schema_json(),
             "cargo run -p sqt-reporter -- schema api-profile > schemas/sqt-api-profile.schema.json",
         ),
+        (
+            "sqt-workload.schema.json",
+            schema::workload_schema_json(),
+            "cargo run -p sqt-reporter -- schema workload > schemas/sqt-workload.schema.json",
+        ),
     ] {
         let committed = read_committed(name);
         assert_eq!(
@@ -74,9 +79,11 @@ fn every_example_validates_against_its_schema() {
     let config_schema = schema::config_schema();
     let spec_schema = schema::spec_schema();
     let profile_schema = schema::api_profile_schema();
+    let workload_schema = schema::workload_schema();
     let config_validator = validator(&config_schema);
     let spec_validator = validator(&spec_schema);
     let profile_validator = validator(&profile_schema);
+    let workload_validator = validator(&workload_schema);
 
     // The reporter configuration example(s).
     let mut configs = 0;
@@ -124,6 +131,21 @@ fn every_example_validates_against_its_schema() {
         }
     }
     assert!(profiles >= 1, "no example API profile found");
+
+    // Every built-in workload file validates against the workload schema.
+    let mut workloads = 0;
+    for entry in std::fs::read_dir(repo_root().join("workloads")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "yaml") {
+            workloads += 1;
+            assert_valid(
+                &workload_validator,
+                &yaml_to_json(&path),
+                &format!("{} (workload schema)", path.display()),
+            );
+        }
+    }
+    assert_eq!(workloads, 6, "one built-in workload per workload type");
 }
 
 /// Verifies: SRS-FUNC-013
@@ -188,11 +210,13 @@ fn schemas_document_descriptions_defaults_units_enums_and_bounds() {
     let config = schema::config_schema();
     let spec = schema::spec_schema();
     let profile = schema::api_profile_schema();
+    let workload = schema::workload_schema();
 
-    // Every property of every object in all three schemas carries a description.
+    // Every property of every object in all four schemas carries a description.
     assert_described(&config, "config");
     assert_described(&spec, "spec");
     assert_described(&profile, "api-profile");
+    assert_described(&workload, "workload");
 
     assert_eq!(config["properties"]["api_profile"]["type"], serde_json::json!(["string", "null"]));
     assert_eq!(profile["properties"]["elements"]["minItems"], 1);
@@ -242,6 +266,47 @@ fn schemas_document_descriptions_defaults_units_enums_and_bounds() {
         serde_json::json!(["lte", "gte", "lt", "gt", "eq", "ne"])
     );
     assert_eq!(spec_props["constraints"]["minItems"], 1);
+
+    // The workload schema carries `workload_id`, requires a use_case and the
+    // reference outputs, and has no `requirement_uid`.
+    let workload_props = &workload["properties"];
+    assert!(workload_props.get("requirement_uid").is_none());
+    assert_eq!(workload_props["workload_id"]["minLength"], 1);
+    assert_eq!(
+        workload_props["use_case"]["enum"],
+        serde_json::json!([
+            "object_detection",
+            "image_classification",
+            "pixel_segmentation",
+            "classification",
+            "regression",
+            "time_series_forecasting"
+        ])
+    );
+    assert_eq!(
+        workload["required"],
+        serde_json::json!(["workload_id", "use_case", "constraints", "reference_outputs"])
+    );
+
+    // The config schema describes the workloads block: `builtin` is `all`,
+    // `none` or a list of the six workload types, and `extra` a file list.
+    let workloads_def = &config["$defs"]["WorkloadsConfig"]["properties"];
+    assert!(workloads_def["builtin"]["$ref"].as_str().is_some());
+    assert_eq!(workloads_def["extra"]["type"], "array");
+    let types: Vec<String> = config["$defs"]["WorkloadTypeSchema"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["const"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(types.len(), 6);
+    let modes: Vec<String> = config["$defs"]["BuiltinModeSchema"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["const"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(modes, ["all", "none"]);
 }
 
 /// Verifies: SRS-FUNC-013
@@ -278,6 +343,10 @@ fn schema_accepts_inline_input_and_rejects_the_old_forms() {
 
 /// Verifies: SRS-FUNC-013
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of every invalid input the loaders refuse, kept together"
+)]
 fn schema_rejects_inputs_the_loader_rejects() {
     let spec_validator = validator(&schema::spec_schema());
     let config_validator = validator(&schema::config_schema());
@@ -375,6 +444,56 @@ fn schema_rejects_inputs_the_loader_rejects() {
     let mut with_profile = base_config.clone();
     with_profile["api_profile"] = serde_json::json!("./api-profile.yaml");
     assert_valid(&config_validator, &with_profile, "config with api_profile");
+
+    // `workloads`: absent is valid, `all`, `none` and a type list are valid,
+    // an unknown mode or workload type is rejected.
+    for workloads in [
+        serde_json::json!({"builtin": "all"}),
+        serde_json::json!({"builtin": "none", "extra": ["./w.yaml"]}),
+        serde_json::json!({"builtin": ["regression", "classification"]}),
+        serde_json::json!({}),
+    ] {
+        let mut with_workloads = base_config.clone();
+        with_workloads["workloads"] = workloads.clone();
+        assert_valid(&config_validator, &with_workloads, &format!("workloads {workloads}"));
+    }
+    for workloads in [
+        serde_json::json!({"builtin": "everything"}),
+        serde_json::json!({"builtin": ["regression", "no_such_type"]}),
+        serde_json::json!({"builtin": "all", "unknown": true}),
+    ] {
+        let mut bad_workloads = base_config.clone();
+        bad_workloads["workloads"] = workloads.clone();
+        assert!(!config_validator.is_valid(&bad_workloads), "config accepted {workloads}");
+    }
+
+    let workload_validator = validator(&schema::workload_schema());
+    let base_workload = serde_json::json!({
+        "workload_id": "sqt.builtin.regression",
+        "use_case": "regression",
+        "constraints": [{"metric": "return_code", "operator": "eq", "value": 0}],
+        "reference_outputs": [1.0]
+    });
+    assert_valid(&workload_validator, &base_workload, "minimal workload");
+    for (what, mutate) in [
+        ("requirement_uid instead of workload_id", serde_json::json!({"workload_id": null})),
+        ("missing use_case", serde_json::json!({"use_case": null})),
+        ("unknown workload type", serde_json::json!({"use_case": "depth_estimation"})),
+        ("empty reference_outputs", serde_json::json!({"reference_outputs": []})),
+        ("unknown key", serde_json::json!({"requirement_uid": "REQ-1"})),
+    ] {
+        let mut bad_workload = base_workload.clone();
+        if let Some(object) = mutate.as_object() {
+            for (key, value) in object {
+                if value.is_null() {
+                    bad_workload.as_object_mut().unwrap().remove(key);
+                } else {
+                    bad_workload[key] = value.clone();
+                }
+            }
+        }
+        assert!(!workload_validator.is_valid(&bad_workload), "workload schema accepted {what}");
+    }
 
     let base_profile = serde_json::json!({
         "name": "P",

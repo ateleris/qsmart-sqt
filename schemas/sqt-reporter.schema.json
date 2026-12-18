@@ -1,5 +1,36 @@
 {
   "$defs": {
+    "BuiltinModeSchema": {
+      "description": "JSON Schema shape of the `all` / `none` values of [`BuiltinWorkloads`].",
+      "oneOf": [
+        {
+          "const": "all",
+          "description": "Every workload type of the ML Space Profile.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "No built-in workload.",
+          "type": "string"
+        }
+      ]
+    },
+    "BuiltinWorkloadsSchema": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BuiltinModeSchema",
+          "description": "`all` or `none`."
+        },
+        {
+          "description": "A list of workload types.",
+          "items": {
+            "$ref": "#/$defs/WorkloadTypeSchema"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "JSON Schema shape of [`BuiltinWorkloads`]: the string `all` or `none`, or\nan array of workload types."
+    },
     "ProjectConfig": {
       "additionalProperties": false,
       "description": "Project identity, stamped into the report (SRS-DATA-003).",
@@ -172,6 +203,60 @@
         "files"
       ],
       "type": "object"
+    },
+    "WorkloadTypeSchema": {
+      "description": "JSON Schema shape of one workload type name.",
+      "oneOf": [
+        {
+          "const": "object_detection",
+          "description": "Object detection.",
+          "type": "string"
+        },
+        {
+          "const": "image_classification",
+          "description": "Image classification.",
+          "type": "string"
+        },
+        {
+          "const": "pixel_segmentation",
+          "description": "Pixel segmentation.",
+          "type": "string"
+        },
+        {
+          "const": "classification",
+          "description": "Classification.",
+          "type": "string"
+        },
+        {
+          "const": "regression",
+          "description": "Regression.",
+          "type": "string"
+        },
+        {
+          "const": "time_series_forecasting",
+          "description": "Time-series forecasting.",
+          "type": "string"
+        }
+      ]
+    },
+    "WorkloadsConfig": {
+      "additionalProperties": false,
+      "description": "The `workloads:` block of the Reporter configuration (SRS-FUNC-022).\n\nWhen the key is absent, no workload runs: existing configurations and runs\nstay unchanged. `builtin: all` runs the representative workload delivered\nwith the SQT for every workload type of the ML Space Profile; a list of\nworkload types narrows it; `none` turns it off. `extra` adds project\nworkload files in the same format.",
+      "properties": {
+        "builtin": {
+          "$ref": "#/$defs/BuiltinWorkloadsSchema",
+          "description": "Built-in representative workloads: `all`, `none` (default), or a list\nof workload types (a subset of the ML Space Profile); an unknown\nworkload type is refused."
+        },
+        "extra": {
+          "default": [],
+          "description": "Project workload files, same format as the built-in ones (a workload\nfile carries `workload_id`, not `requirement_uid`). Relative paths\nresolve against the configuration file's directory.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -200,6 +285,10 @@
     "test_specs": {
       "$ref": "#/$defs/TestSpecsConfig",
       "description": "The test specification files to load."
+    },
+    "workloads": {
+      "$ref": "#/$defs/WorkloadsConfig",
+      "description": "Representative workloads of the ML Space Profile the run executes\n(SRS-FUNC-022): the built-in set, narrowed or turned off, plus the\nproject's own workload files. Absent means no workloads."
     }
   },
   "required": [

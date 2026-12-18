@@ -1,0 +1,464 @@
+{
+  "$defs": {
+    "Constraint": {
+      "allOf": [
+        {
+          "else": {
+            "properties": {
+              "value": {
+                "not": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "if": {
+            "properties": {
+              "metric": {
+                "const": "output.result_consistent"
+              }
+            },
+            "required": [
+              "metric"
+            ]
+          },
+          "then": {
+            "properties": {
+              "operator": {
+                "enum": [
+                  "eq",
+                  "ne"
+                ]
+              },
+              "value": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      ],
+      "description": "One constraint as written in the spec file: a metric, a comparison\noperator and a threshold.",
+      "properties": {
+        "metric": {
+          "description": "Metric to constrain, by wire name from the closed metric vocabulary. The threshold value must suit the metric's kind (integer, real or boolean); the canonical unit and meaning of each metric are listed under oneOf.",
+          "enum": [
+            "return_code",
+            "time.avg_ms",
+            "time.latency_p50_ms",
+            "time.latency_p95_ms",
+            "time.latency_p99_ms",
+            "time.throughput_fps",
+            "memory.peak_rss_kb",
+            "memory.avg_rss_kb",
+            "memory.leaks_bytes",
+            "memory.stack_kb",
+            "memory.heap_allocations",
+            "memory.asan_errors",
+            "cpu.avg_normalized_pct",
+            "coverage.line_pct",
+            "coverage.branch_pct",
+            "coverage.function_pct",
+            "static.warnings",
+            "static.critical_issues",
+            "static.major_issues",
+            "binary.size_kb",
+            "harness.docker_overhead_ms",
+            "ml.accuracy",
+            "ml.f1_score",
+            "ml.recall",
+            "ml.precision",
+            "ml.mse",
+            "ml.mae",
+            "ml.r2",
+            "ml.mape",
+            "ml.map",
+            "ml.iou",
+            "ml.output_within_tolerance",
+            "output.result_consistent"
+          ],
+          "oneOf": [
+            {
+              "const": "return_code",
+              "description": "Process exit code of the binary under test; 0 is success.",
+              "x-kind": "integer",
+              "x-unit": ""
+            },
+            {
+              "const": "time.avg_ms",
+              "description": "Average wall-clock execution time of the binary's measured runs, without container overhead.",
+              "x-kind": "real",
+              "x-unit": "ms"
+            },
+            {
+              "const": "time.latency_p50_ms",
+              "description": "Median (50th percentile) latency in milliseconds; needs mode: latency and at least 2 repetitions.",
+              "x-kind": "real",
+              "x-unit": "ms"
+            },
+            {
+              "const": "time.latency_p95_ms",
+              "description": "95th-percentile latency in milliseconds; needs mode: latency and at least 20 repetitions.",
+              "x-kind": "real",
+              "x-unit": "ms"
+            },
+            {
+              "const": "time.latency_p99_ms",
+              "description": "99th-percentile latency in milliseconds; needs mode: latency and at least 100 repetitions.",
+              "x-kind": "real",
+              "x-unit": "ms"
+            },
+            {
+              "const": "time.throughput_fps",
+              "description": "Inferences (frames) per second; needs mode: throughput.",
+              "x-kind": "real",
+              "x-unit": "fps"
+            },
+            {
+              "const": "memory.peak_rss_kb",
+              "description": "Peak resident set size across the measured runs, in kilobytes.",
+              "x-kind": "real",
+              "x-unit": "KB"
+            },
+            {
+              "const": "memory.avg_rss_kb",
+              "description": "Average resident set size across the measured runs, in kilobytes.",
+              "x-kind": "real",
+              "x-unit": "KB"
+            },
+            {
+              "const": "memory.leaks_bytes",
+              "description": "Bytes leaked according to Valgrind memcheck; needs instrumentation: valgrind.",
+              "x-kind": "real",
+              "x-unit": "bytes"
+            },
+            {
+              "const": "memory.stack_kb",
+              "description": "Peak stack usage in kilobytes.",
+              "x-kind": "real",
+              "x-unit": "KB"
+            },
+            {
+              "const": "memory.heap_allocations",
+              "description": "Number of heap allocation calls across all repetitions.",
+              "x-kind": "integer",
+              "x-unit": ""
+            },
+            {
+              "const": "memory.asan_errors",
+              "description": "Distinct errors AddressSanitizer found; needs instrumentation: asan.",
+              "x-kind": "integer",
+              "x-unit": ""
+            },
+            {
+              "const": "cpu.avg_normalized_pct",
+              "description": "Average CPU utilisation as a share of all cores, 0 to 100 (100 means every CPU was busy).",
+              "x-kind": "real",
+              "x-unit": "%"
+            },
+            {
+              "const": "coverage.line_pct",
+              "description": "Line coverage, 0 to 100; needs instrumentation: coverage and a Runner build step.",
+              "x-kind": "real",
+              "x-unit": "%"
+            },
+            {
+              "const": "coverage.branch_pct",
+              "description": "Branch coverage, 0 to 100; needs instrumentation: coverage and a Runner build step.",
+              "x-kind": "real",
+              "x-unit": "%"
+            },
+            {
+              "const": "coverage.function_pct",
+              "description": "Function coverage, 0 to 100; needs instrumentation: coverage and a Runner build step.",
+              "x-kind": "real",
+              "x-unit": "%"
+            },
+            {
+              "const": "static.warnings",
+              "description": "Static-analysis warnings reported by cppcheck.",
+              "x-kind": "integer",
+              "x-unit": ""
+            },
+            {
+              "const": "static.critical_issues",
+              "description": "Critical static-analysis issues reported by cppcheck.",
+              "x-kind": "integer",
+              "x-unit": ""
+            },
+            {
+              "const": "static.major_issues",
+              "description": "Major static-analysis issues reported by cppcheck.",
+              "x-kind": "integer",
+              "x-unit": ""
+            },
+            {
+              "const": "binary.size_kb",
+              "description": "Size of the binary under test in kilobytes.",
+              "x-kind": "real",
+              "x-unit": "KB"
+            },
+            {
+              "const": "harness.docker_overhead_ms",
+              "description": "Container start and teardown overhead of the measured job, in milliseconds (diagnostic).",
+              "x-kind": "real",
+              "x-unit": "ms"
+            },
+            {
+              "const": "ml.accuracy",
+              "description": "Classification accuracy as a fraction 0 to 1, computed client-side from the job output; needs reference_outputs.",
+              "x-kind": "real",
+              "x-unit": ""
+            },
+            {
+              "const": "ml.f1_score",
+              "description": "Macro-averaged F1 score as a fraction 0 to 1, computed client-side from the job output; needs reference_outputs.",
+              "x-kind": "real",
+              "x-unit": ""
+            },
+            {
+              "const": "ml.recall",
+              "description": "Macro-averaged recall as a fraction 0 to 1, computed client-side from the job output; needs reference_outputs.",
+              "x-kind": "real",
+              "x-unit": ""
+            },
+            {
+              "const": "ml.precision",
+              "description": "Macro-averaged precision as a fraction 0 to 1, computed client-side from the job output; needs reference_outputs.",
+              "x-kind": "real",
+              "x-unit": ""
+            },
+            {
+              "const": "ml.mse",
+              "description": "Mean squared error, computed client-side from the job output; needs reference_outputs (regression and time_series_forecasting).",
+              "x-kind": "real",
+              "x-unit": ""
+            },
+            {
+              "const": "ml.mae",
+              "description": "Mean absolute error, computed client-side from the job output; needs reference_outputs (regression and time_series_forecasting).",
+              "x-kind": "real",
+              "x-unit": ""
+            },
+            {
+              "const": "ml.r2",
+              "description": "Coefficient of determination R², computed client-side from the job output; needs reference_outputs (regression).",
+              "x-kind": "real",
+              "x-unit": ""
+            },
+            {
+              "const": "ml.mape",
+              "description": "Mean absolute percentage error as a fraction (0.05 = 5 %), computed client-side from the job output; needs reference_outputs (time_series_forecasting).",
+              "x-kind": "real",
+              "x-unit": ""
+            },
+            {
+              "const": "ml.map",
+              "description": "Mean average precision at IoU 0.5 with all-point precision-recall interpolation, computed client-side from the job output; needs reference_outputs (object_detection).",
+              "x-kind": "real",
+              "x-unit": ""
+            },
+            {
+              "const": "ml.iou",
+              "description": "Mean intersection-over-union, computed client-side from the job output; needs reference_outputs (object_detection boxes: mean best-IoU per reference box; pixel_segmentation masks: mean per-mask class IoU).",
+              "x-kind": "real",
+              "x-unit": ""
+            },
+            {
+              "const": "ml.output_within_tolerance",
+              "description": "1 when every output is within precision_tolerance of precision_reference, 0 otherwise; needs both fields.",
+              "x-kind": "real",
+              "x-unit": ""
+            },
+            {
+              "const": "output.result_consistent",
+              "description": "Whether every measured repetition wrote bit-identical outputs, as the Runner reports it; the threshold is true or false, and only eq and ne are accepted.",
+              "x-kind": "boolean",
+              "x-unit": ""
+            }
+          ],
+          "type": "string"
+        },
+        "operator": {
+          "description": "Comparison operator: `lte` (<=), `gte` (>=), `lt` (<), `gt` (>),\n`eq` (==) or `ne` (!=). A boolean metric (`output.result_consistent`)\naccepts only `eq` and `ne`.",
+          "enum": [
+            "lte",
+            "gte",
+            "lt",
+            "gt",
+            "eq",
+            "ne"
+          ],
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/ConstraintValue",
+          "description": "Threshold to compare the measured value against. A plain number is in\nthe metric's canonical unit; a string may carry a unit suffix\n(`\"100ms\"`, `\"2 MB\"`, `\"30fps\"`); a boolean is accepted only for\n`output.result_consistent`."
+        }
+      },
+      "required": [
+        "metric",
+        "operator",
+        "value"
+      ],
+      "type": "object"
+    },
+    "ConstraintValue": {
+      "anyOf": [
+        {
+          "description": "Threshold as a number, in the metric's canonical unit.",
+          "format": "double",
+          "type": "number"
+        },
+        {
+          "description": "Threshold as a boolean; only for the boolean metric `output.result_consistent`.",
+          "type": "boolean"
+        },
+        {
+          "description": "Threshold as a string, either a bare number or a number with a unit\nsuffix (`ms`/`s`/`min`/`h`, `B`/`KB`/`MB`/`GB`, `%`, `fps`).",
+          "type": "string"
+        }
+      ],
+      "description": "A constraint value as written in the spec file: a plain number (in the\nmetric's canonical unit), a boolean (only for `output.result_consistent`),\nor a string that may carry a unit suffix (`\"100ms\"`, `\"2MB\"`, `\"30fps\"`)."
+    },
+    "Input": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "description": "Input read from a file, relative to the specification file's directory;\nsent as `utf8` if the bytes are valid UTF-8, else as `base64`.",
+          "properties": {
+            "file": {
+              "description": "Path to the input file, relative to the specification file's\ndirectory (an absolute path is used as it is).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "file"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Literal text input, sent as `utf8`.",
+          "properties": {
+            "text": {
+              "description": "The text itself.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "The `input` of a specification as written in the file.\n\nSince contract 3.0 the job input travels inline with the request: the\nspecification names its data either as a file next to the specification\n(`input: { file: <path> }`) or as literal text (`input: { text: \"...\" }`).\nA plain string, which 2.x sent as a Runner-side input path, is refused\nwith a message explaining the change."
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A workload as written in a workload file: the specification fields, with\n`workload_id` in place of `requirement_uid` and a mandatory `use_case`\n(one workload covers one workload type; there is no fan-out).",
+  "properties": {
+    "constraints": {
+      "description": "One or more constraints the measurements and output must meet; at\nleast one is required.",
+      "items": {
+        "$ref": "#/$defs/Constraint"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "exercises": {
+      "default": [],
+      "description": "API-profile element ids the workload exercises (SRS-FUNC-021), each\nnaming an element of the configured `api_profile`. Optional; refused\nwhen no profile is configured or an id is not in the profile. The\nbuilt-in workloads declare none.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "input": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Input"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional inline input delivered to the binary with the job request:\n`{ file: <path relative to the workload file> }` or `{ text: \"...\" }`."
+    },
+    "mode": {
+      "default": "latency",
+      "description": "Measurement mode: `latency` (default) or `throughput`.",
+      "enum": [
+        "latency",
+        "throughput"
+      ],
+      "type": "string"
+    },
+    "reference_outputs": {
+      "description": "Reference outputs for client-side `ml.*` evaluation and for the\n`valid` check: one entry per input entry, with the same per-entry\nshape as `output.outputs` for the workload's output type. Required and\nnon-empty.",
+      "items": true,
+      "minItems": 1,
+      "type": "array"
+    },
+    "repetitions": {
+      "default": 1,
+      "description": "Measured runs of the binary; 1 to 10000, default 1.",
+      "format": "uint32",
+      "maximum": 10000,
+      "minimum": 1,
+      "type": [
+        "integer",
+        "null"
+      ],
+      "x-unit": "runs"
+    },
+    "timeout_secs": {
+      "description": "Upper bound in seconds for the binary's runs, warm-up included; at\nleast 1. Defaults to `runner.job_timeout_secs`.",
+      "format": "uint64",
+      "minimum": 1,
+      "type": [
+        "integer",
+        "null"
+      ],
+      "x-unit": "s"
+    },
+    "use_case": {
+      "description": "Workload type of the ML Space Profile the workload covers; required\n(a workload covers exactly one workload type).",
+      "enum": [
+        "object_detection",
+        "image_classification",
+        "pixel_segmentation",
+        "classification",
+        "regression",
+        "time_series_forecasting"
+      ],
+      "type": "string"
+    },
+    "warmup_repetitions": {
+      "default": 0,
+      "description": "Runs before measurement starts, whose results are discarded; 0 to\n10000, default 0.",
+      "format": "uint32",
+      "maximum": 10000,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ],
+      "x-unit": "runs"
+    },
+    "workload_id": {
+      "description": "Identifier of the workload, e.g. `sqt.builtin.regression`; must not be\nempty and must be unique within a run. Not a requirement UID.",
+      "minLength": 1,
+      "pattern": "\\S",
+      "type": "string"
+    }
+  },
+  "required": [
+    "workload_id",
+    "use_case",
+    "constraints",
+    "reference_outputs"
+  ],
+  "title": "SQT workload",
+  "type": "object"
+}

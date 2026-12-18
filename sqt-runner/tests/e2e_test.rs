@@ -339,6 +339,17 @@ async fn run_session(
     dir: &Path,
     specs: &[&Path],
 ) -> anyhow::Result<(Report, outputs::RunOutputs)> {
+    run_session_with_config(url, dir, specs, "").await
+}
+
+/// As [`run_session`], with `extra_config` added to the reporter config
+/// (e.g. a `workloads:` block).
+async fn run_session_with_config(
+    url: &str,
+    dir: &Path,
+    specs: &[&Path],
+    extra_config: &str,
+) -> anyhow::Result<(Report, outputs::RunOutputs)> {
     let files = specs.iter().fold(String::new(), |mut out, s| {
         use std::fmt::Write as _;
         let _ = writeln!(out, "    - {}", s.display());
@@ -349,6 +360,7 @@ async fn run_session(
         &config_path,
         &format!(
             "project:\n  name: e2e\n  version: \"1.0.0\"\ntest_specs:\n  files:\n{files}\
+             {extra_config}\
              runner:\n  url: {url}\n  retry_max: 1\n  poll_interval_max_secs: 2\n\
              report:\n  output_dir: {out}\n",
             out = dir.join("reports").display(),
@@ -901,5 +913,170 @@ async fn inline_utf8_and_base64_inputs_reach_the_binary_via_stdin_and_the_path_m
                 status.error
             );
         }
+    }
+}
+
+/// Start a Runner whose binary under test is `binary` (the `sqt-test-binary`
+/// fixture), run with `args` and `env` in `run_image`.
+fn start_runner_for_binary(
+    dir: &Path,
+    binary: &Path,
+    run_image: &str,
+    args: &[&str],
+    env: &[(String, String)],
+) -> (RunnerProcess, String) {
+    write(
+        &dir.join("docs/e2e.sdoc"),
+        "[DOCUMENT]\nTITLE: E2E workload requirements\n\n\
+         [REQUIREMENT]\nUID: REQ-E2E-WORKLOAD\nTITLE: Runs the workloads\n\
+         VERIFICATION_METHOD: Test\n",
+    );
+    let env_yaml: String = if env.is_empty() {
+        String::new()
+    } else {
+        use std::fmt::Write as _;
+        let mut out = "  env:\n".to_string();
+        for (key, value) in env {
+            let _ = writeln!(out, "    {key}: \"{value}\"");
+        }
+        out
+    };
+    let args_yaml = serde_json::to_string(args).unwrap();
+    let config = dir.join("sqt-runner.yaml");
+    write(
+        &config,
+        &format!(
+            "backend: docker\nbinary:\n  path: {}\n  args: {args_yaml}\n  input_mode: stdin\n\
+             {env_yaml}\
+             workspace: {}\n\
+             docker:\n  tools:\n    run:\n      image: {run_image}\n\
+             docs:\n  directory: {}\nhardware:\n  type: cpu\n  os: busybox\n\
+             runner_hardware:\n  target_id: e2e\n  toolchain_versions: {{e2e-workdir: \"{}\"}}\n",
+            binary.display(),
+            dir.join("runner-workspace").display(),
+            dir.join("docs").display(),
+            dir.display(),
+        ),
+    );
+    let marker = dir.display().to_string();
+    for _ in 0..5 {
+        let port = free_port();
+        let child = Command::new(env!("CARGO_BIN_EXE_sqt-runner"))
+            .arg("-c")
+            .arg(&config)
+            .args(["--port", &port.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut runner = RunnerProcess(child);
+        let deadline = Instant::now() + Duration::from_mins(1);
+        loop {
+            if version_mentions(port, &marker) {
+                return (runner, format!("http://127.0.0.1:{port}"));
+            }
+            if runner.0.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "sqt-runner did not start");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    panic!("sqt-runner did not start on any of five ports");
+}
+
+/// The built-in representative workload set (SRS-FUNC-022) runs end to end
+/// through the Docker Runner with the `sqt-test-binary` fixture: one job per
+/// workload type, and every workload reports loaded, executed and valid, plus
+/// passing constraint outcomes.
+///
+/// Verifies: SRS-FUNC-022
+#[tokio::test]
+#[ignore = "needs Docker; run with --ignored"]
+async fn builtin_workloads_run_through_the_runner() {
+    let (_tmp, dir) = workdir();
+    let status = Command::new("docker").args(["pull", "-q", RUN_IMAGE]).status().unwrap();
+    assert!(status.success(), "cannot pull {RUN_IMAGE}");
+
+    // The container sees the host paths as they are, so the fixture binary
+    // and the C runtime it needs are copied into the test's work directory.
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let binary = bin_dir.join("sqt-test-binary");
+    std::fs::copy(env!("CARGO_BIN_EXE_sqt-test-binary"), &binary).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // The Rust fixture dynamically links libgcc_s; the minimal run image has
+    // glibc but not libgcc_s, so copy it next to the binary and point
+    // LD_LIBRARY_PATH at that directory.
+    let mut env = Vec::new();
+    for compiler in ["gcc", "cc"] {
+        if let Ok(out) = Command::new(compiler).args(["-print-file-name=libgcc_s.so.1"]).output()
+            && out.status.success()
+        {
+            let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+            if path.is_file() && std::fs::copy(&path, bin_dir.join("libgcc_s.so.1")).is_ok() {
+                env.push(("LD_LIBRARY_PATH".to_string(), bin_dir.display().to_string()));
+                break;
+            }
+        }
+    }
+
+    let (_runner, url) = start_runner_for_binary(&dir, &binary, RUN_IMAGE, &["--read-input"], &env);
+    let spec = spec(&dir, "pass.sqt.yaml", "REQ-E2E-WORKLOAD", "", 0);
+    let (report, written) =
+        run_session_with_config(&url, &dir, &[&spec], "workloads:\n  builtin: all\n")
+            .await
+            .unwrap();
+
+    assert_eq!(report.workloads.len(), 6, "one built-in workload per workload type");
+    let mut ids: Vec<&str> = report.workloads.iter().map(|w| w.workload_id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        [
+            "sqt.builtin.classification",
+            "sqt.builtin.image_classification",
+            "sqt.builtin.object_detection",
+            "sqt.builtin.pixel_segmentation",
+            "sqt.builtin.regression",
+            "sqt.builtin.time_series_forecasting",
+        ]
+    );
+    for workload in &report.workloads {
+        assert!(
+            workload.loaded && workload.executed && workload.valid,
+            "{}: loaded={} executed={} valid={} message={:?}",
+            workload.workload_id,
+            workload.loaded,
+            workload.executed,
+            workload.valid,
+            workload.message
+        );
+        let failed: Vec<String> = workload
+            .outcomes
+            .iter()
+            .filter(|o| !o.passed)
+            .map(|o| format!("{}: {}", o.metric, o.message))
+            .collect();
+        assert!(workload.passed, "{}: {failed:?}", workload.workload_id);
+        assert!(failed.is_empty(), "{}: {failed:?}", workload.workload_id);
+    }
+    assert_eq!(report.summary.workloads_total, 6);
+    assert_eq!(report.summary.workloads_passed, 6);
+    assert_eq!(report.summary.workloads_failed, 0);
+    assert!(!report.summary.is_gate_failure(false), "the run must pass the gate");
+    assert_eq!(report.results.len(), 1, "workloads are not specification results");
+
+    // Workloads never appear as requirement rows in the traceability matrix.
+    let trace: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(written.run_dir.join("traceability.json")).unwrap())
+            .unwrap();
+    for entry in trace["entries"].as_array().unwrap() {
+        let uid = entry["uid"].as_str().unwrap_or_default();
+        assert!(!uid.starts_with("sqt.builtin."), "workload row in matrix: {uid}");
     }
 }

@@ -1,0 +1,16 @@
+# Representative built-in workload (SRS-FUNC-022): synthetic image
+# classification. Replaced or extended by the project's own workloads.
+workload_id: sqt.builtin.image_classification
+use_case: image_classification
+input:
+  text: '{"workload_type":"image_classification","items":[{"image":"img0.png"},{"image":"img1.png"}]}'
+constraints:
+  - metric: ml.accuracy
+    operator: gte
+    value: 0.5
+  - metric: time.avg_ms
+    operator: lte
+    value: "60s"
+reference_outputs:
+  - {label: cat, confidence: 0.9}
+  - {label: dog, confidence: 0.8}

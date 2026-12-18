@@ -33,3 +33,4 @@ pub mod schema;
 pub mod signals;
 pub mod specs;
 pub mod traceability;
+pub mod workloads;

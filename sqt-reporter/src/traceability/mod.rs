@@ -644,6 +644,7 @@ mod tests {
             interrupted: false,
             requirement_set: None,
             discovery: None,
+            workloads: Vec::new(),
         }
     }
 

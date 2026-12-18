@@ -31,8 +31,140 @@ pub struct SqtConfig {
     pub api_profile_loaded: Option<crate::api_profile::LoadedApiProfile>,
     /// Runner endpoint, authentication, concurrency, timeouts and retry.
     pub runner: RunnerConfig,
+    /// Representative workloads of the ML Space Profile the run executes
+    /// (SRS-FUNC-022): the built-in set, narrowed or turned off, plus the
+    /// project's own workload files. Absent means no workloads.
+    #[serde(default)]
+    pub workloads: WorkloadsConfig,
+    /// The workloads selected by `workloads`, loaded and validated by
+    /// `validate`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub workloads_loaded: Vec<crate::workloads::Workload>,
     /// Where the run outputs go.
     pub report: ReportConfig,
+}
+
+/// The `workloads:` block of the Reporter configuration (SRS-FUNC-022).
+///
+/// When the key is absent, no workload runs: existing configurations and runs
+/// stay unchanged. `builtin: all` runs the representative workload delivered
+/// with the SQT for every workload type of the ML Space Profile; a list of
+/// workload types narrows it; `none` turns it off. `extra` adds project
+/// workload files in the same format.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkloadsConfig {
+    /// Built-in representative workloads: `all`, `none` (default), or a list
+    /// of workload types (a subset of the ML Space Profile); an unknown
+    /// workload type is refused.
+    #[serde(default)]
+    #[schemars(with = "BuiltinWorkloadsSchema")]
+    pub builtin: BuiltinWorkloads,
+    /// Project workload files, same format as the built-in ones (a workload
+    /// file carries `workload_id`, not `requirement_uid`). Relative paths
+    /// resolve against the configuration file's directory.
+    #[serde(default)]
+    pub extra: Vec<PathBuf>,
+}
+
+/// Which built-in representative workloads run (SRS-FUNC-022).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum BuiltinWorkloads {
+    /// No built-in workload (the default when `workloads` or `builtin` is
+    /// absent).
+    #[default]
+    None,
+    /// Every workload type of the ML Space Profile.
+    All,
+    /// Only the listed workload types.
+    Types(Vec<sqt_types::WorkloadType>),
+}
+
+impl<'de> Deserialize<'de> for BuiltinWorkloads {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value {
+            serde_json::Value::String(mode) => match mode.as_str() {
+                "all" => Ok(Self::All),
+                "none" => Ok(Self::None),
+                other => Err(serde::de::Error::custom(format!(
+                    "unknown workloads.builtin value '{other}'; write `all`, `none` or a list of \
+                     workload types (object_detection, image_classification, \
+                     pixel_segmentation, classification, regression, time_series_forecasting)"
+                ))),
+            },
+            serde_json::Value::Array(items) => {
+                let mut types = Vec::with_capacity(items.len());
+                for item in items {
+                    let name = item.as_str().ok_or_else(|| {
+                        serde::de::Error::custom(
+                            "workloads.builtin list must hold workload type names",
+                        )
+                    })?;
+                    let workload_type: sqt_types::WorkloadType =
+                        serde_json::from_value(serde_json::Value::String(name.to_owned()))
+                            .map_err(|e| {
+                                serde::de::Error::custom(format!(
+                                    "unknown workload type '{name}' in workloads.builtin: {e}"
+                                ))
+                            })?;
+                    if !types.contains(&workload_type) {
+                        types.push(workload_type);
+                    }
+                }
+                Ok(Self::Types(types))
+            }
+            other => Err(serde::de::Error::custom(format!(
+                "workloads.builtin must be `all`, `none` or a list of workload types, got {other}"
+            ))),
+        }
+    }
+}
+
+/// JSON Schema shape of [`BuiltinWorkloads`]: the string `all` or `none`, or
+/// an array of workload types.
+#[derive(JsonSchema)]
+#[serde(untagged)]
+#[expect(dead_code, reason = "schema-only shape, never constructed")]
+enum BuiltinWorkloadsSchema {
+    /// `all` or `none`.
+    Mode(BuiltinModeSchema),
+    /// A list of workload types.
+    Types(Vec<WorkloadTypeSchema>),
+}
+
+/// JSON Schema shape of one workload type name.
+#[derive(JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "schema-only shape, never constructed")]
+enum WorkloadTypeSchema {
+    /// Object detection.
+    ObjectDetection,
+    /// Image classification.
+    ImageClassification,
+    /// Pixel segmentation.
+    PixelSegmentation,
+    /// Classification.
+    Classification,
+    /// Regression.
+    Regression,
+    /// Time-series forecasting.
+    TimeSeriesForecasting,
+}
+
+/// JSON Schema shape of the `all` / `none` values of [`BuiltinWorkloads`].
+#[derive(JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[expect(dead_code, reason = "schema-only shape, never constructed")]
+enum BuiltinModeSchema {
+    /// Every workload type of the ML Space Profile.
+    All,
+    /// No built-in workload.
+    None,
 }
 
 /// Project identity, stamped into the report (SRS-DATA-003).
@@ -299,6 +431,7 @@ impl SqtConfig {
     /// missing/empty (SRS-IF-010).
     pub fn validate(&mut self, config_dir: &Path) -> Result<()> {
         self.api_profile_loaded = None;
+        self.workloads_loaded = Vec::new();
         if self.project.name.is_empty() {
             bail!("project.name must not be empty");
         }
@@ -361,6 +494,21 @@ impl SqtConfig {
                 .map_err(|e| anyhow::anyhow!("api_profile: {e:#}"))?;
             self.api_profile_loaded = Some(loaded);
         }
+        for path in &mut self.workloads.extra {
+            if path.as_os_str().is_empty() {
+                bail!("workloads.extra must not contain an empty path");
+            }
+            if path.is_relative() {
+                *path = config_dir.join(&*path);
+            }
+        }
+        self.workloads_loaded = crate::workloads::load_configured(
+            &self.workloads,
+            self.runner.job_timeout_secs,
+            self.runner.job_safety_timeout_secs,
+            self.api_profile_loaded.as_ref().map(|loaded| &loaded.profile),
+        )
+        .map_err(|e| anyhow::anyhow!("workloads: {e:#}"))?;
         if let Some(path) = &mut self.runner.ca_cert
             && path.is_relative()
         {
@@ -403,6 +551,11 @@ impl SqtConfig {
                 profile.id,
                 profile.profile.elements.len()
             );
+        }
+        if !self.workloads_loaded.is_empty() {
+            let ids: Vec<&str> =
+                self.workloads_loaded.iter().map(|w| w.workload_id.as_str()).collect();
+            tracing::info!("Workloads: {} configured ({})", ids.len(), ids.join(", "));
         }
     }
 }
@@ -1041,5 +1194,169 @@ report:
         let yaml = config_with("", "./reports")
             .replace("https://example.com", "https://svc-user@example.com");
         assert!(load(&yaml).is_err(), "a user name alone must be refused");
+    }
+
+    /// A workload file for `workloads.extra` with one constraint and one
+    /// reference entry.
+    fn write_workload(dir: &Path, name: &str, id: &str, extra: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            format!(
+                "workload_id: {id}\nuse_case: regression\ninput:\n  text: \"x\"\n{extra}\
+                 constraints:\n  - metric: return_code\n    operator: eq\n    value: 0\n\
+                 reference_outputs:\n  - 1.0\n"
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    /// Verifies: SRS-FUNC-022
+    #[test]
+    fn workloads_are_absent_by_default() {
+        let cfg = load(MINIMAL_YAML).unwrap();
+        assert_eq!(cfg.workloads.builtin, BuiltinWorkloads::None);
+        assert!(cfg.workloads.extra.is_empty());
+        assert!(cfg.workloads_loaded.is_empty());
+    }
+
+    /// Verifies: SRS-FUNC-022
+    #[test]
+    fn builtin_all_loads_one_workload_per_workload_type() {
+        let cfg = load(&format!("{MINIMAL_YAML}workloads:\n  builtin: all\n")).unwrap();
+        assert_eq!(cfg.workloads_loaded.len(), 6);
+        let ids: Vec<&str> = cfg.workloads_loaded.iter().map(|w| w.workload_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "sqt.builtin.object_detection",
+                "sqt.builtin.image_classification",
+                "sqt.builtin.pixel_segmentation",
+                "sqt.builtin.classification",
+                "sqt.builtin.regression",
+                "sqt.builtin.time_series_forecasting",
+            ]
+        );
+        for workload in &cfg.workloads_loaded {
+            assert!(!workload.constraints.is_empty(), "{}", workload.workload_id);
+            assert!(workload.unreconcilable.is_empty(), "{}", workload.workload_id);
+            assert!(!workload.reference_outputs.is_empty(), "{}", workload.workload_id);
+            assert!(workload.exercises.is_empty(), "built-in workloads declare no exercises");
+        }
+    }
+
+    /// Verifies: SRS-FUNC-022
+    #[test]
+    fn builtin_list_narrows_the_set_and_none_turns_it_off() {
+        let cfg =
+            load(&format!("{MINIMAL_YAML}workloads:\n  builtin: [regression, classification]\n"))
+                .unwrap();
+        let ids: Vec<&str> = cfg.workloads_loaded.iter().map(|w| w.workload_id.as_str()).collect();
+        assert_eq!(ids, ["sqt.builtin.classification", "sqt.builtin.regression"]);
+
+        let cfg = load(&format!("{MINIMAL_YAML}workloads:\n  builtin: none\n")).unwrap();
+        assert_eq!(cfg.workloads.builtin, BuiltinWorkloads::None);
+        assert!(cfg.workloads_loaded.is_empty());
+    }
+
+    /// Verifies: SRS-FUNC-022
+    #[test]
+    fn unknown_builtin_value_or_workload_type_is_refused() {
+        for (value, needle) in [
+            ("everything", "unknown workloads.builtin value"),
+            ("[no_such_type]", "unknown workload type"),
+            ("[regression, no_such_type]", "no_such_type"),
+            ("42", "workloads.builtin must be"),
+            ("{a: b}", "workloads.builtin must be"),
+        ] {
+            let err =
+                load(&format!("{MINIMAL_YAML}workloads:\n  builtin: {value}\n")).expect_err(value);
+            let msg = format!("{err:#}");
+            assert!(msg.contains(needle), "{value}: {msg}");
+            assert!(msg.contains("workloads.builtin"), "{value}: {msg}");
+        }
+    }
+
+    /// Verifies: SRS-FUNC-022
+    #[test]
+    fn extra_workloads_load_relative_to_the_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let workload = write_workload(dir.path(), "mine.yaml", "proj.extra.regression", "");
+        let config_path = dir.path().join("sqt-reporter.yaml");
+        std::fs::write(
+            &config_path,
+            format!("{MINIMAL_YAML}workloads:\n  builtin: none\n  extra:\n    - ./mine.yaml\n"),
+        )
+        .unwrap();
+        let cfg = super::super::load_config(&config_path).unwrap();
+        assert_eq!(cfg.workloads.extra, std::slice::from_ref(&workload));
+        assert_eq!(cfg.workloads_loaded.len(), 1);
+        assert_eq!(cfg.workloads_loaded[0].workload_id, "proj.extra.regression");
+        assert_eq!(cfg.workloads_loaded[0].workload_type, sqt_types::WorkloadType::Regression);
+
+        // A missing extra file is refused naming the file.
+        std::fs::write(
+            &config_path,
+            format!("{MINIMAL_YAML}workloads:\n  extra:\n    - ./missing.yaml\n"),
+        )
+        .unwrap();
+        let msg = format!("{:#}", super::super::load_config(&config_path).unwrap_err());
+        assert!(msg.contains("missing.yaml"), "{msg}");
+        assert!(msg.contains("workloads"), "{msg}");
+    }
+
+    /// Verifies: SRS-FUNC-022
+    #[test]
+    fn duplicate_workload_ids_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        write_workload(dir.path(), "a.yaml", "proj.dup", "");
+        write_workload(dir.path(), "b.yaml", "proj.dup", "");
+        let config_path = dir.path().join("sqt-reporter.yaml");
+        std::fs::write(
+            &config_path,
+            format!("{MINIMAL_YAML}workloads:\n  extra:\n    - ./a.yaml\n    - ./b.yaml\n"),
+        )
+        .unwrap();
+        let msg = format!("{:#}", super::super::load_config(&config_path).unwrap_err());
+        assert!(msg.contains("duplicate workload_id 'proj.dup'"), "{msg}");
+    }
+
+    /// Verifies: SRS-FUNC-022, SRS-FUNC-021
+    #[test]
+    fn extra_workload_exercises_follow_the_profile_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        write_workload(dir.path(), "ex.yaml", "proj.exercises", "exercises: [load_model]\n");
+        let config_path = dir.path().join("sqt-reporter.yaml");
+        // Without a profile, exercises are refused.
+        std::fs::write(
+            &config_path,
+            format!("{MINIMAL_YAML}workloads:\n  extra:\n    - ./ex.yaml\n"),
+        )
+        .unwrap();
+        let msg = format!("{:#}", super::super::load_config(&config_path).unwrap_err());
+        assert!(msg.contains("exercises"), "{msg}");
+        assert!(msg.contains("api_profile"), "{msg}");
+
+        // With a profile that declares the element, the workload loads.
+        std::fs::write(
+            dir.path().join("profile.yaml"),
+            "name: P\nversion: '1'\nelements:\n  - id: load_model\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &config_path,
+            format!(
+                "{MINIMAL_YAML}api_profile: ./profile.yaml\nworkloads:\n  extra:\n    - ./ex.yaml\n"
+            ),
+        )
+        .unwrap();
+        let cfg = super::super::load_config(&config_path).unwrap();
+        assert_eq!(cfg.workloads_loaded[0].exercises, ["load_model"]);
+
+        // An unknown element is refused.
+        write_workload(dir.path(), "ex.yaml", "proj.exercises", "exercises: [not_declared]\n");
+        let msg = format!("{:#}", super::super::load_config(&config_path).unwrap_err());
+        assert!(msg.contains("not_declared"), "{msg}");
     }
 }

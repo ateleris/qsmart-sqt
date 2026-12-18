@@ -8,7 +8,7 @@ use std::path::Path;
 
 use anyhow::Context;
 
-pub use schema::{RunnerConfig, SqtConfig};
+pub use schema::{BuiltinWorkloads, RunnerConfig, SqtConfig, WorkloadsConfig};
 
 mod schema;
 

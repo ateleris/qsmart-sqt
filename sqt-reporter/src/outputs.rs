@@ -111,6 +111,10 @@ pub fn validate_report_copy(path: &Path) -> Result<()> {
 /// collected in `summary.output_errors`, which fails the gate, and the
 /// `COMPLETE` marker is omitted. Evidence write failures recorded earlier in
 /// `store` (Runner responses, discovered files) are included too.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear sequence of independent writes, each attempted even after an earlier failure (#157)"
+)]
 pub fn write_run_outputs(
     result: &mut RunResult,
     provenance: RunProvenance,
@@ -145,6 +149,35 @@ pub fn write_run_outputs(
             Ok(id) => spec_result.evidence.push(id),
             Err(e) => {
                 let message = format!("cannot write outcomes evidence {name}: {e:#}");
+                tracing::error!("{message}");
+                errors.push(message);
+            }
+        }
+    }
+    // Representative workloads (SRS-FUNC-022): one outcome evidence file per
+    // workload, like the per-specification outcomes.
+    for (i, workload) in result.workloads.iter_mut().enumerate() {
+        let report = report::workload_report(workload);
+        let evidence = report::WorkloadOutcomeEvidence {
+            schema_version: report::SCHEMA_VERSION,
+            report: &report,
+        };
+        let mut details = std::collections::BTreeMap::new();
+        details.insert(
+            "workload_type".to_owned(),
+            report::workload_name(&workload.workload.workload_type).to_owned(),
+        );
+        details.insert("workload_id".to_owned(), workload.workload.workload_id.clone());
+        let name = format!("{:03}-workload-{}.json", i + 1, workload.workload.workload_id);
+        match store.store_json(
+            "outcomes",
+            &name,
+            &evidence,
+            EvidenceMeta { kind: "workload_outcome", details, ..EvidenceMeta::default() },
+        ) {
+            Ok(id) => workload.evidence.push(id),
+            Err(e) => {
+                let message = format!("cannot write workload outcomes evidence {name}: {e:#}");
                 tracing::error!("{message}");
                 errors.push(message);
             }

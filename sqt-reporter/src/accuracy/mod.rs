@@ -20,4 +20,4 @@ mod segmentation;
 pub mod compute;
 
 pub use compute::{AccuracyMetrics, MetricComputation, compute, precision_compare};
-pub use parse::validate_reference_outputs;
+pub use parse::{validate_outputs, validate_reference_outputs};

@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: ESA-PL-permissive-2.4
 
 //! Self-describing JSON Schemas (draft 2020-12) for the Reporter configuration
-//! (`sqt-reporter.yaml`), the test specification format (`*.sqt.yaml`) and the
-//! declared API profile (SRS-FUNC-021), generated from the Rust types the
-//! loaders deserialise (SRS-FUNC-013).
+//! (`sqt-reporter.yaml`), the test specification format (`*.sqt.yaml`), the
+//! declared API profile (SRS-FUNC-021) and the workload format
+//! (SRS-FUNC-022), generated from the Rust types the loaders deserialise
+//! (SRS-FUNC-013).
 //!
 //! The committed copies under `schemas/` are compared against this output by
-//! the test suite; `sqt schema <config|spec|api-profile>` prints them.
+//! the test suite; `sqt schema <config|spec|api-profile|workload>` prints them.
 
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
@@ -18,6 +19,7 @@ use crate::api_profile::ApiProfile;
 use crate::config::SqtConfig;
 use crate::constraint::{METRICS, MetricKind, OP_NAMES};
 use crate::specs::loader::{ML_SPACE_PROFILE, RawTestSpec};
+use crate::workloads::RawWorkload;
 
 /// The JSON Schema of `sqt-reporter.yaml`.
 ///
@@ -131,6 +133,76 @@ pub fn spec_schema() -> Value {
     }]);
 
     schema
+}
+
+/// The JSON Schema of a workload file (`workloads.extra`, SRS-FUNC-022).
+///
+/// # Panics
+///
+/// Panics if the generated schema does not have the expected structure, an
+/// internal consistency check.
+pub fn workload_schema() -> Value {
+    let mut schema = root_schema::<RawWorkload>();
+    schema["title"] = json!("SQT workload");
+
+    rename_definition(&mut schema, "RawConstraint", "Constraint");
+    rename_definition(&mut schema, "RawValue", "ConstraintValue");
+    rename_definition(&mut schema, "RawInput", "Input");
+    pointer(&mut schema, "/properties/constraints/items")["$ref"] = json!("#/$defs/Constraint");
+    pointer(&mut schema, "/$defs/Constraint/properties/value")["$ref"] =
+        json!("#/$defs/ConstraintValue");
+    pointer(&mut schema, "/properties/input/anyOf/0")["$ref"] = json!("#/$defs/Input");
+
+    let properties =
+        pointer(&mut schema, "/properties").as_object_mut().expect("properties object");
+    for property in properties.values_mut() {
+        remove_null_default(property);
+    }
+
+    let use_case = &mut properties["use_case"];
+    use_case["type"] = json!("string");
+    use_case["enum"] = json!(ML_SPACE_PROFILE.iter().map(enum_name).collect::<Vec<String>>());
+
+    let modes: Vec<String> =
+        [MeasurementMode::Latency, MeasurementMode::Throughput].iter().map(enum_name).collect();
+    let mode = &mut properties["mode"];
+    mode["type"] = json!("string");
+    mode["enum"] = json!(modes);
+    mode["default"] = json!("latency");
+
+    properties["repetitions"]["default"] = json!(1);
+    properties["warmup_repetitions"]["default"] = json!(0);
+
+    let constraints = pointer(&mut schema, "/$defs/Constraint/properties");
+    constraints["metric"] = metric_schema();
+    constraints["operator"]["enum"] = json!(OP_NAMES);
+    pointer(&mut schema, "/$defs/Constraint")["allOf"] = json!([{
+        "if": {
+            "properties": {"metric": {"const": "output.result_consistent"}},
+            "required": ["metric"],
+        },
+        "then": {
+            "properties": {
+                "operator": {"enum": ["eq", "ne"]},
+                "value": {"type": "boolean"},
+            },
+        },
+        "else": {
+            "properties": {"value": {"not": {"type": "boolean"}}},
+        },
+    }]);
+
+    schema
+}
+
+/// The workload schema serialised the way the committed file stores it.
+///
+/// # Panics
+///
+/// Panics if the generated schema does not have the expected structure, an
+/// internal consistency check.
+pub fn workload_schema_json() -> String {
+    pretty(&workload_schema())
 }
 
 /// The config schema serialised the way the committed file stores it.

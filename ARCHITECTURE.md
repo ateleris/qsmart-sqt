@@ -414,15 +414,16 @@ which of these to emit, alternate PDF engines, HTML) is not a config surface tod
 `*.sqt.yaml` specification format and the declared API profile (SRS-FUNC-021)
 are published as JSON Schemas (draft 2020-12) under
 `schemas/sqt-reporter.schema.json`, `schemas/sqt-spec.schema.json` and
-`schemas/sqt-api-profile.schema.json`. They are generated (`schemars`) from the
-Rust types the loaders deserialise (`sqt-reporter/src/config/schema.rs`,
-`sqt-reporter/src/specs/loader.rs`, `sqt-reporter/src/api_profile.rs`) and
+`schemas/sqt-api-profile.schema.json` and `schemas/sqt-workload.schema.json`.
+They are generated (`schemars`) from the Rust types the loaders deserialise
+(`sqt-reporter/src/config/schema.rs`, `sqt-reporter/src/specs/loader.rs`,
+`sqt-reporter/src/api_profile.rs`, `sqt-reporter/src/workloads/mod.rs`) and
 carry a description for every field, units (`x-unit`), loader defaults and
 bounds, and the allowed values of every enumeration: workload types, measurement
 modes, instrumentation, operators and the closed metric vocabulary (including
 `ml.*` and `output.result_consistent`, from the single metric list in
 `constraint/mod.rs`). `sqt schema config`, `sqt schema spec` and
-`sqt schema api-profile` print them, tests keep the committed copies equal to
+`sqt schema api-profile` and `sqt schema workload` print them, tests keep the committed copies equal to
 the generated output, and the example files point editors at them with
 `# yaml-language-server: $schema=...` comments. `sqt-reporter.yaml`, spec files
 and the API profile remain the authoring format; the schemas are the reference.
@@ -1196,8 +1197,8 @@ different verification modes.
 
 *Design for SQT-SW-1 (SRS-FUNC-021 to SRS-FUNC-023; ADD components C-ORC-02,
 C-ORC-04, C-ORC-07, C-ORC-08 and LLR-035). SRS-FUNC-021 (the declared API
-profile) is implemented (#161); the generic workload set (SRS-FUNC-022) and the
-coverage report (SRS-FUNC-023) are not implemented yet.*
+profile) is implemented (#161) and so is SRS-FUNC-022 (the generic workload
+set, #162); the coverage report (SRS-FUNC-023) is not implemented yet.*
 
 The SQT qualifies the ML-L against a **declared API profile**: the API elements
 inside the qualification boundary. The SQT does not select the API or its elements
@@ -1222,13 +1223,29 @@ APCO, WP100).
   version and id. `sqt schema api-profile` prints its JSON Schema.
 - **Workload set** (SRS-FUNC-022): the SQT is delivered with a generic,
   representative workload set covering the workload types of the ML Space Profile
-  (§5.2), as test specifications plus the data they reference, so it runs against
-  the reference Runner and any conformant Runner alike. A project narrows or
-  extends the set through its configuration; mission use cases (WP420) are added
-  the same way. Each workload is one job, and the Reporter records whether the
-  ML-L loaded it, executed it and returned a valid result.
-- **Declared elements**: each workload specification lists the profile elements it
-  exercises.
+  (§5.2): one small synthetic workload per type in the top-level `workloads/`
+  directory, embedded into the `sqt-reporter` binary (`include_str!`) because
+  the release tarballs ship only the binary. A workload file has the
+  specification format with `workload_id` (e.g. `sqt.builtin.regression`) in
+  place of `requirement_uid` and a mandatory `use_case`, plus inline `input`,
+  `reference_outputs` and `constraints`; workloads are not requirements and
+  never become traceability rows. The configuration selects the set with
+  `workloads: { builtin: all | none | [workload types], extra: [files] }`
+  (absent = `none`; `extra` paths resolve against the configuration file,
+  unknown workload types are refused, duplicate `workload_id`s are refused).
+  Each workload is one job (sharing a job with a specification of the same
+  workload type, input and measurement settings); the Reporter records per
+  workload in `report.json`'s `workloads` section (PDF, terminal summary and
+  per-workload evidence too): `loaded` (the binary started — the job did not
+  fail with the never-ran `EXECUTION_ERROR` case of #144), `executed` (job
+  complete with return code 0), `valid` (the outputs parse as the output shape
+  of the workload's type, one entry per input entry, via the #151 parser) and
+  its constraint outcomes. A workload whose triple is not all true, or whose
+  constraints fail, fails the run (exit 1) like a failing specification.
+  `sqt schema workload` / `schemas/sqt-workload.schema.json` publish the format.
+- **Declared elements**: a workload file (in `workloads.extra`) may list the
+  profile elements it exercises, validated like a specification's `exercises`;
+  the built-in workloads declare none because the profile is project-specific.
 - **Coverage report** (SRS-FUNC-023): the Reporter relates the workload outcomes to
   the profile and reports every element as *exercised* — with the outcomes of the
   workloads exercising it — or *not exercised*. A coverage gap is reported, not
@@ -2712,7 +2729,7 @@ copy never prevents the artefacts in the run directory from being written (#157)
 
 ```text
 <report.output_dir>/runs/<run_id>/       run_id = UTC timestamp, e.g. 20261022T101530123Z
-    report.json                          run report, schema 3.2 (SRS-FUNC-009)
+    report.json                          run report, schema 3.3 (SRS-FUNC-009)
     report.pdf
     traceability.json, traceability.txt  always: union of the Runner baseline and
                                          project results, or project_declared
@@ -2792,7 +2809,9 @@ responses received so far and the manifest are still written.
   the new optional fields (project identity, measurement settings, discovery
   duplicates, and `note` when no requirement baseline was available) are
   included. 3.1 adds the optional `provenance.api_profile` record
-  (SRS-FUNC-021). 3.2 adds the optional per-spec `tool_errors` list (#160). The
+  (SRS-FUNC-021). 3.2 adds the optional per-spec `tool_errors` list (#160).
+  3.3 adds the optional `workloads` section and the `summary.workloads_*`
+  counts (SRS-FUNC-022). The
   per-spec outcome evidence files carry the same
   version
 
@@ -2926,7 +2945,7 @@ it (§9.1, §9.4).
 
 ```
 Validation Report - Klepsydra AI ML-L v1.0.0
-schema_version: 3.2
+schema_version: 3.3
 ═══════════════════════════════════════════════════════════════
 
 Provenance (SRS-DATA-003):
@@ -3226,6 +3245,7 @@ qsmart-sqt/                       # Cargo workspace root (ADD ids: §2.4)
 │       ├── main.rs               # clap CLI: `run` / `preflight` / `schema`
 │       ├── config/               # SqtConfig schema + loader/validator
 │       ├── api_profile.rs        # declared API profile + canonical id (SRS-FUNC-021)
+│       ├── workloads/            # built-in workload set + loader (SRS-FUNC-022)
 │       ├── specs/                # spec model + loader.rs (explicit-file YAML spec loading)
 │       ├── constraint/           # Constraint, Op, Value, evaluator
 │       ├── orchestrator/         # session protocol → submit → poll → evaluate
@@ -3249,6 +3269,7 @@ qsmart-sqt/                       # Cargo workspace root (ADD ids: §2.4)
         ├── tools/                # run_binary, valgrind, coverage, static_analysis, sonarqube, binary_size
         ├── docker.rs             # container run/kill helpers
         └── bin/test_binary.rs    # configurable fixture binary-under-test
+                                  # (--read-input: valid outputs per workload type)
 ```
 
 ---
@@ -3383,7 +3404,7 @@ planning with ESA and the ML-L role. Each release is a tag on this repository
 | Release | Tag | Window | SRS requirement groups | Delivery focus | State in this repository |
 |---|---|---|---|---|---|
 | SQT-SW-0 | `v0.1.0` | Sprint 0 to PDR (planned 2026-11-04) | FUNC-001..004, 007..009, 018..020; IF-001..003, 006..008; QUAL-001..003; CDR-001..003; DES-001..005; GEN-001, 002; PORT-001, 002; INST-001 | MVP: Orchestrator core, reference Runner, CI gates, minimal evidence package | Implemented, with the open deltas in `REVIEW_FINDINGS.md` (e.g. default fan-out F-M7, verbatim discovery evidence F-M11; the binaries did not name their commit before #166); tagged `v0.1.0` on 2026-11-19 |
-| SQT-SW-1 | `v0.2.0` | PDR to project-level CDR | FUNC-005, 006, 010..015, 021..023; PERF-001..004; REL-001..004; OPS-001..008; HF-001, 002; DATA-001..003; RES-001..003; MAINT-001, 002 | Metric collectors, traceability matrix, verification-activity triggering, operator guidance, performance and reliability; fulfilment matrix becomes authoritative | Partly ahead of plan (concurrency and polling, per-job timeouts PERF-004, cancellation OPS-008, error codes REL-003, metric collectors FUNC-005, exit codes, pre-flight, partial-failure handling, schema version, dual-audience traceability exist). Open: API-profile qualification (§4.7), open metric namespace (§10.2, #17), verification-activity invocation (§13.2 item 8), per-run evidence location (F-M4) |
+| SQT-SW-1 | `v0.2.0` | PDR to project-level CDR | FUNC-005, 006, 010..015, 021..023; PERF-001..004; REL-001..004; OPS-001..008; HF-001, 002; DATA-001..003; RES-001..003; MAINT-001, 002 | Metric collectors, traceability matrix, verification-activity triggering, operator guidance, performance and reliability; fulfilment matrix becomes authoritative | Partly ahead of plan (concurrency and polling, per-job timeouts PERF-004, cancellation OPS-008, error codes REL-003, metric collectors FUNC-005, exit codes, pre-flight, partial-failure handling, schema version, dual-audience traceability exist). Open: API-profile coverage report (§4.7), open metric namespace (§10.2, #17), verification-activity invocation (§13.2 item 8), per-run evidence location (F-M4) |
 | SQT-SW-2 | `v1.0.0` | Project-level CDR to QR | FUNC-016, 017; CDR-004; VAL-001, 002; full non-regression; end-to-end ML-L-QDP generation on GR740 and GR765/NOEL-V emulation | Final release: complete SUM, SRF, SRelD; ISVV-ready artefacts | Accuracy and precision computation exist (`accuracy/`); emulation backend not started (§8.3) |
 | SQT-SW-3 (optional) | `v1.x` | QR to FR | Defect fixes and Task 3 (use case) feedback | Consolidation for the FR data package | — |
 

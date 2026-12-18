@@ -19,8 +19,8 @@ backend: docker
 
 binary:
   path: ./target/debug/sqt-test-binary   # built by examples/run-image/build.sh
-  args: ["--busy", "300", "--leak", "8192"]
-  input_mode: stdin                      # the test binary ignores stdin; any mode is fine
+  args: ["--read-input"]                 # emits valid outputs for the workloads' JSON input
+  input_mode: stdin                      # the built-in workloads deliver their JSON input on stdin
 
 workspace: ./sqt-workspace
 

@@ -280,6 +280,7 @@ fn passing_run(uid: &str) -> RunResult {
         interrupted: false,
         requirement_set: None,
         discovery: None,
+        workloads: Vec::new(),
     }
 }
 

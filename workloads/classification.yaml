@@ -1,0 +1,16 @@
+# Representative built-in workload (SRS-FUNC-022): synthetic feature-vector
+# classification. Replaced or extended by the project's own workloads.
+workload_id: sqt.builtin.classification
+use_case: classification
+input:
+  text: '{"workload_type":"classification","items":[{"features":[0.1,0.2]},{"features":[0.8,0.9]}]}'
+constraints:
+  - metric: ml.accuracy
+    operator: gte
+    value: 0.5
+  - metric: time.avg_ms
+    operator: lte
+    value: "60s"
+reference_outputs:
+  - {label: cat, confidence: 0.9}
+  - {label: dog, confidence: 0.8}
