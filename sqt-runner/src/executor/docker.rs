@@ -470,13 +470,11 @@ impl LifecycleBackend for DockerExecutor {
         }
         let (stdout, result_consistent) = run_output.unwrap_or_default();
 
-        // Label the output with the workload's wire name (e.g. "regression").
-        let output_type = serde_json::to_value(&ctx.request.use_case)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_else(|| "output".to_string());
+        // The output type is the workload type's mapped semantic type
+        // (contract 3.0, #53).
+        let output_type = ctx.request.use_case.output_type();
         let output =
-            Some(output_capture::build_job_output(&output_type, &stdout, result_consistent));
+            Some(output_capture::build_job_output(output_type, &stdout, result_consistent));
 
         Ok(ExecutionOutcome { metrics, output, asan_findings, profile })
     }
@@ -897,6 +895,61 @@ mod tests {
         request.input = None;
         let ctx = JobContext { request: &request, workspace, timeout: Duration::from_mins(1) };
         assert!(executor.prepare(&ctx).unwrap().input.is_none());
+    }
+
+    /// The Runner labels a finished job's output with the output type the
+    /// workload type maps to (#53).
+    /// Verifies: SRS-FUNC-019, SRS-IF-001
+    #[test]
+    fn collect_sets_the_output_type_mapped_from_the_workload_type() {
+        let executor = DockerExecutor::new(
+            make_config("/opt/bin/app", &[], crate::config::InputMode::Stdin),
+            None,
+            ToolConfig {
+                run_image: Some("sqt-run:latest".into()),
+                valgrind_image: None,
+                valgrind_nofile_limit: None,
+                coverage_image: None,
+                sonar_url: None,
+                sonar_token: None,
+                sonar_connect_timeout: Duration::from_secs(5),
+                sonar_request_timeout: Duration::from_secs(10),
+                sonar_project_key: None,
+                static_image: None,
+            },
+            sqt_types::HardwareInfo::default(),
+            "test".into(),
+            std::collections::HashMap::new(),
+        );
+        let workspace = std::env::temp_dir();
+        for use_case in [
+            sqt_types::WorkloadType::ObjectDetection,
+            sqt_types::WorkloadType::ImageClassification,
+            sqt_types::WorkloadType::PixelSegmentation,
+            sqt_types::WorkloadType::Classification,
+            sqt_types::WorkloadType::Regression,
+            sqt_types::WorkloadType::TimeSeriesForecasting,
+        ] {
+            let mut req = request(1, None, MeasurementMode::Latency);
+            req.use_case = use_case.clone();
+            let ctx = JobContext {
+                request: &req,
+                workspace: &workspace,
+                timeout: Duration::from_mins(1),
+            };
+            let raw = RawRun {
+                collected: vec![crate::collectors::Collected {
+                    metrics: std::collections::BTreeMap::new(),
+                    evidence: Some(Evidence::RunOutput {
+                        stdout: b"[1]".to_vec(),
+                        result_consistent: true,
+                    }),
+                }],
+            };
+            let outcome = executor.collect(&ctx, raw).unwrap();
+            let output = outcome.output.expect("a finished job has an output block");
+            assert_eq!(output.output_type, use_case.output_type(), "{use_case:?}");
+        }
     }
 
     fn make_config(

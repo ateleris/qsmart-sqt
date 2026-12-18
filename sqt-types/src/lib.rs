@@ -39,6 +39,41 @@ pub enum WorkloadType {
     TimeSeriesForecasting,
 }
 
+impl WorkloadType {
+    /// The `output.type` of a job of this workload type: the contract's fixed
+    /// mapping, which the Runner applies so the field is derived, not free
+    /// (contract 3.0, #53, SRS-FUNC-019).
+    pub fn output_type(&self) -> OutputType {
+        match self {
+            Self::ImageClassification | Self::Classification => OutputType::ClassificationLabels,
+            Self::ObjectDetection => OutputType::BoundingBoxes,
+            Self::PixelSegmentation => OutputType::SegmentationMasks,
+            Self::Regression => OutputType::RegressionValues,
+            Self::TimeSeriesForecasting => OutputType::TimeseriesPredictions,
+        }
+    }
+}
+
+/// Semantic type of a job's model outputs, derived from its
+/// [`WorkloadType`] by the contract's fixed mapping (#53). A closed enum: a
+/// value outside it fails to deserialise (SRS-IF-007).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputType {
+    /// One `{label, confidence}` per input item (`image_classification`,
+    /// `classification`).
+    ClassificationLabels,
+    /// One array of `{label, confidence, x, y, w, h}` per input item
+    /// (`object_detection`).
+    BoundingBoxes,
+    /// One base64-encoded PNG mask per input item (`pixel_segmentation`).
+    SegmentationMasks,
+    /// One number per input item (`regression`).
+    RegressionValues,
+    /// One array of numbers per input item (`time_series_forecasting`).
+    TimeseriesPredictions,
+}
+
 /// Instrumentation the Runner attaches to the binary under test; one per job.
 /// Instrumented runs are slower, so their timing is not comparable with
 /// uninstrumented runs.
@@ -571,9 +606,9 @@ pub struct Profile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobOutput {
-    /// Semantic type of the outputs, e.g. `classification_labels`.
+    /// Semantic type of the outputs, derived from the job's `use_case`.
     #[serde(rename = "type")]
-    pub output_type: String,
+    pub output_type: OutputType,
     /// Whether all repetitions produced bit-identical outputs (SRS-REL-004).
     pub result_consistent: bool,
     /// One output per input item, not per repetition.
@@ -1282,7 +1317,37 @@ mod tests {
         let out = resp.output.as_ref().expect("output block must be present");
         assert!(out.result_consistent, "result_consistent must be true");
         assert_eq!(out.outputs_checksum.as_deref(), Some("a3f1c2d4"));
-        assert_eq!(out.output_type, "classification_labels");
+        assert_eq!(out.output_type, OutputType::ClassificationLabels);
+    }
+
+    /// Every workload type maps to its contract output type (#53).
+    /// Verifies: SRS-FUNC-019
+    #[test]
+    fn every_workload_type_maps_to_its_output_type() {
+        let mapping = [
+            (WorkloadType::ImageClassification, OutputType::ClassificationLabels),
+            (WorkloadType::Classification, OutputType::ClassificationLabels),
+            (WorkloadType::ObjectDetection, OutputType::BoundingBoxes),
+            (WorkloadType::PixelSegmentation, OutputType::SegmentationMasks),
+            (WorkloadType::Regression, OutputType::RegressionValues),
+            (WorkloadType::TimeSeriesForecasting, OutputType::TimeseriesPredictions),
+        ];
+        for (workload, expected) in mapping {
+            assert_eq!(workload.output_type(), expected, "{workload:?}");
+        }
+    }
+
+    /// `output.type` is a closed enum: an undeclared value is rejected.
+    /// Verifies: SRS-IF-007
+    #[test]
+    fn job_output_rejects_an_unknown_output_type() {
+        let json = serde_json::json!({
+            "type": "text",
+            "result_consistent": true,
+            "outputs_checksum": "a3f1c2d4"
+        });
+        let err = serde_json::from_value::<JobOutput>(json).unwrap_err();
+        assert!(err.to_string().contains("unknown variant"), "{err}");
     }
 
     /// Verifies: SRS-REL-003

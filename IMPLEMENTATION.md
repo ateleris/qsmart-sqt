@@ -158,8 +158,10 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   the contract's closed objects and enums (deserialisation), `JobMetrics`
   requires every contract key (a missing key is an error, `null` is "not
   measured"), and `validate_job_status` rejects out-of-range metric counts and
-  percentages, a `hardware.clock_mhz` below 0, malformed RFC 3339 timestamps and
-  a wrong `job_id` as a schema violation (SRS-IF-007); the affected job is an
+  percentages, a `hardware.clock_mhz` below 0, malformed RFC 3339 timestamps,
+  a wrong `job_id` and an `output.type` that differs from the mapping for
+  `use_case` (unknown enum values fail deserialisation) as a schema violation
+  (SRS-IF-007, #53); the affected job is an
   `INFRA_ERROR` with the discrepancy in its message. At the most verbose log level
   every request and response payload is logged, with the token redacted
   (SRS-OPS-002). Only the submit and cancel responses, every non-2xx/error
@@ -471,8 +473,9 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   `build_cache` (reuses a successful build per content hash of the sources,
   include directories, engine library, build configuration and instrumentation
   flags, under `<workspace>/.build-cache`; any change recompiles, #149),
-  `output_capture` (stdout of the first measured run as the job output, with
-  checksum and `result_consistent` = every run wrote the same output),
+  `output_capture` (stdout of the first measured run as the job output, labelled
+  with the `output.type` mapped from the workload type (#53), with checksum and
+  `result_consistent` = every run wrote the same output),
   `valgrind` (runs only for `instrumentation: valgrind`, invoking the binary
   with the same arguments, input, environment and read-only mounts as a normal
   run; the container gets `--ulimit nofile=N:N`, default 1024; a non-zero exit
@@ -534,7 +537,9 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
 ## sqt-types — Implemented
 
 Single `lib.rs` with all shared DTOs and their tests pinning wire names (e.g. the
-six `WorkloadType` values, sent in the `use_case` field). The DTOs are the single
+six `WorkloadType` values, sent in the `use_case` field, and the five closed
+`OutputType` values, which `WorkloadType::output_type()` maps each workload type
+to, #53). The DTOs are the single
 source of truth shared by both sides; there is intentionally no per-crate
 duplication. Every response/request DTO is closed (`deny_unknown_fields`), and
 `JobMetrics` requires all contract keys on the wire (an explicit `null` is
@@ -543,8 +548,9 @@ contract's numeric bounds (SRS-IF-007). `tests/openapi_contract.rs` is the
 drift guard: it checks every DTO in `job-api.openapi.yaml` (including
 `HealthResponse`, `DocsResponse`, `StrictdocDocument`, `Attachment` and
 `JobMetrics`) on property names, `required` lists, JSON types and nullability,
-and closed objects (`additionalProperties: false`), and fails on any OpenAPI 3.0
-`nullable` keyword. `build_info.rs` holds what both build
+and closed objects (`additionalProperties: false`), checks every closed enum's
+wire values against the contract (including `OutputType`), and fails on any
+OpenAPI 3.0 `nullable` keyword. `build_info.rs` holds what both build
 scripts share for the build stamp (SRS-CDR-001): `resolve` (the override /
 git / `unknown` decision, tested without git), `emit_build_stamp` (the git
 lookups and the `cargo:rerun-if-*` directives, `watched_refs` handling a
@@ -738,6 +744,15 @@ defining one would be a contract change. `sqt-runner` tests cite SRS-RES-003.
   idle timeout with a derived overall deadline instead of a whole-request
   timeout; retry back-off is capped at 60 s. No known deviation remains there.
 
+**Output type (#53, contract 3.0):** fixed — `output.type` is a closed
+`OutputType` enum without `text`, derived from the job's workload type by the
+mapping documented next to `WorkloadType`; the Runner sets it with
+`WorkloadType::output_type()`, the Reporter rejects an unknown value or one
+that contradicts the mapping as a schema violation (`INFRA_ERROR`), the drift
+guard checks the enum's wire values, and the contract documents the real stdout
+capture rule (the whole stdout is one JSON document; a JSON array is one entry
+per item).
+
 **Contract schema hardening (#159, end-to-end review 2026-12-17):** fixed — the
 contract moved to 3.0 (`info.version` `3.0.0`, Runner `api_version` `3.0`,
 Reporter `SUPPORTED_API` `(3, 0)`, exact-match gate): every `nullable: true` is
@@ -751,7 +766,7 @@ bounds and formats with a schema violation (`INFRA_ERROR`); and the drift guard
 checks property names, `required`, types, nullability and closed objects for
 every DTO. Inline job input (#58) has since replaced the orphan `JobInput`
 union with the inline `encoding` + `data` form, dropped path inputs and added
-`max_input_bytes` to `VersionResponse`; the `output.type` enum (#53) and
+`max_input_bytes` to `VersionResponse`; the
 429/`DOCS_UNAVAILABLE`/tool-null encoding (#160) remain later contract tasks.
 
 **Dependencies:** cargo-audit reports no vulnerability and no warning (R-7

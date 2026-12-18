@@ -25,7 +25,7 @@ use sqt_types::{
     AcceptedStatus, ApiError, AsanFinding, Attachment, DocsResponse, ErrorCode, ErrorResponse,
     HardwareInfo, HardwareType, HealthCheckValue, HealthChecks, HealthResponse, HealthStatus,
     InputEncoding, Instrumentation, JobAccepted, JobError, JobErrorCode, JobInput, JobMetrics,
-    JobOutput, JobRequest, JobStatus, JobStatusResponse, MeasurementMode, Profile,
+    JobOutput, JobRequest, JobStatus, JobStatusResponse, MeasurementMode, OutputType, Profile,
     StrictdocDocument, VersionResponse, WorkloadType,
 };
 
@@ -356,7 +356,7 @@ fn full_profile() -> Profile {
 
 fn full_job_output() -> JobOutput {
     JobOutput {
-        output_type: "regression".to_string(),
+        output_type: OutputType::RegressionValues,
         result_consistent: true,
         outputs: Some(vec![serde_json::json!(0.5)]),
         outputs_checksum: Some("ab".repeat(32)),
@@ -640,6 +640,17 @@ fn enum_values_match_the_contract() {
         &doc,
         schema_enum!("MeasurementMode"),
         &[MeasurementMode::Latency, MeasurementMode::Throughput],
+    );
+    assert_enum(
+        &doc,
+        schema_enum!("OutputType"),
+        &[
+            OutputType::ClassificationLabels,
+            OutputType::BoundingBoxes,
+            OutputType::SegmentationMasks,
+            OutputType::RegressionValues,
+            OutputType::TimeseriesPredictions,
+        ],
     );
     assert_enum(
         &doc,

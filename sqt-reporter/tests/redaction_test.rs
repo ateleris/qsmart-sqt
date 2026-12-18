@@ -119,7 +119,7 @@ async fn handle_status(AxPath(job_id): AxPath<String>) -> Json<JobStatusResponse
         hardware: None,
         metrics: JobMetrics { return_code: Some(0), time_avg_ms: Some(50.0), ..Default::default() },
         output: Some(JobOutput {
-            output_type: format!("labels-{TOKEN}"),
+            output_type: sqt_types::OutputType::RegressionValues,
             result_consistent: true,
             outputs: Some(vec![serde_json::json!({"label": TOKEN})]),
             outputs_checksum: None,
