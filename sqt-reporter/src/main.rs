@@ -21,6 +21,7 @@ fn print_schema(kind: SchemaKind) {
         SchemaKind::Config => schema::config_schema_json(),
         SchemaKind::Spec => schema::spec_schema_json(),
         SchemaKind::ApiProfile => schema::api_profile_schema_json(),
+        SchemaKind::Workload => schema::workload_schema_json(),
     };
     console::text(format_args!("{json}"));
 }

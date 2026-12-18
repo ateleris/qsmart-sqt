@@ -1,0 +1,16 @@
+# Representative built-in workload (SRS-FUNC-022): synthetic regression.
+# Replaced or extended by the project's own workloads.
+workload_id: sqt.builtin.regression
+use_case: regression
+input:
+  text: '{"workload_type":"regression","items":[{"features":[1.0,2.0]},{"features":[3.0,4.0]}]}'
+constraints:
+  - metric: ml.mse
+    operator: lte
+    value: 1.0
+  - metric: time.avg_ms
+    operator: lte
+    value: "60s"
+reference_outputs:
+  - 1.0
+  - 2.5

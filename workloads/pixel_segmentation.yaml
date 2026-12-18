@@ -1,0 +1,16 @@
+# Representative built-in workload (SRS-FUNC-022): synthetic pixel
+# segmentation. Replaced or extended by the project's own workloads.
+workload_id: sqt.builtin.pixel_segmentation
+use_case: pixel_segmentation
+input:
+  text: '{"workload_type":"pixel_segmentation","items":[{"image":"img0.png"},{"image":"img1.png"}]}'
+constraints:
+  - metric: ml.iou
+    operator: gte
+    value: 0.5
+  - metric: time.avg_ms
+    operator: lte
+    value: "60s"
+reference_outputs:
+  - "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4nGP4z8AARGAMIv7/BwAw4QX7GntZDwAAAABJRU5ErkJggg=="
+  - "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4nGP4z8AARGAMIv7/BwAw4QX7GntZDwAAAABJRU5ErkJggg=="

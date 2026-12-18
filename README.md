@@ -152,16 +152,38 @@ in the PDF and terminal summary, and bundles it in the QDP; pre-flight prints
 the profile's name, version and id. `examples/api-profile.yaml` is a generic
 example, not the APCO profile.
 
-The configuration (`sqt-reporter.yaml`), test specification (`*.sqt.yaml`) and
-API profile formats have JSON Schemas (draft 2020-12) with descriptions, units,
-defaults, allowed values and the loader's bounds (SRS-FUNC-013,
-SRS-FUNC-021). Committed copies live in
+A qualification may also run a **representative workload set** (SRS-FUNC-022):
+the SQT is delivered with one small synthetic workload per workload type of the
+ML Space Profile in the top-level [`workloads/`](workloads/) directory (embedded
+into the `sqt-reporter` binary, so every installed binary carries them; real
+APCO workloads replace or extend them later). The configuration selects them:
+`workloads: { builtin: all | none | [workload types], extra: [files] }` —
+absent means `none` (existing configurations are unchanged); `extra` files use
+the same format, which carries a `workload_id` (e.g. `sqt.builtin.regression`)
+instead of a `requirement_uid`, so workloads never appear as requirement rows
+in the traceability matrix. The run records per workload whether the ML-L
+**loaded** it (the binary started; the job did not fail with the never-ran
+`EXECUTION_ERROR` case), **executed** it (job complete with return code 0) and
+returned a **valid** result (outputs parse as the output shape of the
+workload's type, one entry per input entry), plus its constraint outcomes, in
+the `workloads` section of `report.json`, the PDF, the terminal summary and
+per-workload evidence. A workload whose triple is not all true, or whose
+constraints fail, fails the run (exit 1) like a failing specification. The
+built-in workloads declare no `exercises`; `extra` workloads may declare them
+with the same validation as specifications.
+
+The configuration (`sqt-reporter.yaml`), test specification (`*.sqt.yaml`), API
+profile and workload formats have JSON Schemas (draft 2020-12) with
+descriptions, units, defaults, allowed values and the loader's bounds
+(SRS-FUNC-013, SRS-FUNC-021, SRS-FUNC-022). Committed copies live in
 [`schemas/sqt-reporter.schema.json`](schemas/sqt-reporter.schema.json),
-[`schemas/sqt-spec.schema.json`](schemas/sqt-spec.schema.json) and
-[`schemas/sqt-api-profile.schema.json`](schemas/sqt-api-profile.schema.json);
-print them with `sqt-reporter schema config`, `sqt-reporter schema spec` or
-`sqt-reporter schema api-profile` (for example for an editor's YAML language
-server, as the `# yaml-language-server: $schema=...` hints in the examples do).
+[`schemas/sqt-spec.schema.json`](schemas/sqt-spec.schema.json),
+[`schemas/sqt-api-profile.schema.json`](schemas/sqt-api-profile.schema.json) and
+[`schemas/sqt-workload.schema.json`](schemas/sqt-workload.schema.json);
+print them with `sqt-reporter schema config`, `sqt-reporter schema spec`,
+`sqt-reporter schema api-profile` or `sqt-reporter schema workload` (for
+example for an editor's YAML language server, as the
+`# yaml-language-server: $schema=...` hints in the examples do).
 
 **Accuracy constraints (SRS-FUNC-017).** The Reporter computes `ml.*` metrics
 client-side from the job's `output.outputs` against `reference_outputs` in the
@@ -226,8 +248,8 @@ verification-activity triggering, API-profile qualification, constraint
 evaluation, and report/evidence/traceability/QDP. The two activities the SQT
 does not perform yet — triggering verification activities and API-profile
 qualification (the declared API profile itself is accepted and recorded, but
-the generic workload set and coverage report are pending) — are named as
-`NOT PERFORMED` where a run reaches them.
+the workload set runs, but the API-profile coverage report is pending) — are
+named as `NOT PERFORMED` where a run reaches them.
 
 A blocked step says why the run stopped and names the intervention: a coverage
 check lists the requirement UIDs that need a specification; a failed job points

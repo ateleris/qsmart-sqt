@@ -176,46 +176,46 @@ impl<'de> Deserialize<'de> for RawInput {
 pub(crate) struct RawTestSpec {
     /// UID of the ML-L requirement verified; must not be empty.
     #[schemars(length(min = 1), pattern(r"\S"))]
-    requirement_uid: String,
+    pub(crate) requirement_uid: String,
     /// Workload type of the ML Space Profile. Omit this key to expand the
     /// specification into one job per workload type (SRS-FUNC-019); an
     /// explicit null is refused. Specs that set `reference_outputs`,
     /// `precision_reference` or `precision_tolerance` must declare it.
     #[serde(default, deserialize_with = "use_case_key")]
     #[schemars(with = "Option<String>")]
-    use_case: UseCaseKey,
+    pub(crate) use_case: UseCaseKey,
     /// Optional inline input delivered to the binary with the job request:
     /// `{ file: <path relative to the specification file> }` (read as bytes;
     /// sent as `utf8` if valid UTF-8, else `base64`) or `{ text: "..." }`
     /// (sent as `utf8`). A plain string path is refused since contract 3.0.
     #[serde(default)]
-    input: Option<RawInput>,
+    pub(crate) input: Option<RawInput>,
     /// Measured runs of the binary; 1 to 10000, default 1. Some metrics need
     /// a minimum (`time.latency_p50_ms` 2, `p95` 20, `p99` 100).
     #[serde(default)]
     #[schemars(range(min = REPETITIONS_MIN, max = REPETITIONS_MAX), extend("x-unit" = "runs"))]
-    repetitions: Option<u32>,
+    pub(crate) repetitions: Option<u32>,
     /// Runs before measurement starts, whose results are discarded; 0 to
     /// 10000, default 0.
     #[serde(default)]
     #[schemars(range(min = 0, max = WARMUP_REPETITIONS_MAX), extend("x-unit" = "runs"))]
-    warmup_repetitions: Option<u32>,
+    pub(crate) warmup_repetitions: Option<u32>,
     /// Measurement mode: `latency` (default) or `throughput`. Some metrics
     /// require a mode (`time.latency_*` latency, `time.throughput_fps`
     /// throughput).
     #[serde(default)]
     #[schemars(with = "Option<String>")]
-    mode: Option<sqt_types::MeasurementMode>,
+    pub(crate) mode: Option<sqt_types::MeasurementMode>,
     /// Upper bound in seconds for the binary's runs, warm-up included; at
     /// least 1. Defaults to `runner.job_timeout_secs`. Its value plus a 10 %
     /// margin (at least 1 s) must stay below `runner.job_safety_timeout_secs`.
     #[serde(default)]
     #[schemars(range(min = 1), extend("x-unit" = "s"))]
-    timeout_secs: Option<u64>,
+    pub(crate) timeout_secs: Option<u64>,
     /// One or more constraints the measurements must meet; at least one is
     /// required.
     #[schemars(length(min = 1))]
-    constraints: Vec<RawConstraint>,
+    pub(crate) constraints: Vec<RawConstraint>,
     /// Reference outputs for client-side `ml.*` accuracy evaluation
     /// (SRS-FUNC-017): one entry per input item, with the same per-entry shape
     /// as `output.outputs` for the workload's output type —
@@ -228,7 +228,7 @@ pub(crate) struct RawTestSpec {
     /// shape at load time.
     #[serde(default)]
     #[schemars(length(min = 1))]
-    reference_outputs: Option<Vec<serde_json::Value>>,
+    pub(crate) reference_outputs: Option<Vec<serde_json::Value>>,
     /// Reference outputs for numerical precision comparison
     /// (`ml.output_within_tolerance`, SRS-FUNC-016): a list of JSON values
     /// compared with `output.outputs` element-wise within `precision_tolerance`
@@ -236,26 +236,26 @@ pub(crate) struct RawTestSpec {
     /// `precision_tolerance`, and requires a declared `use_case`.
     #[serde(default)]
     #[schemars(length(min = 1))]
-    precision_reference: Option<Vec<serde_json::Value>>,
+    pub(crate) precision_reference: Option<Vec<serde_json::Value>>,
     /// Absolute tolerance for `ml.output_within_tolerance` (SRS-FUNC-016);
     /// a finite number of at least 0. Requires `precision_reference`, and
     /// requires a declared `use_case`.
     #[serde(default)]
     #[schemars(range(min = 0))]
-    precision_tolerance: Option<f64>,
+    pub(crate) precision_tolerance: Option<f64>,
     /// Instrumentation tooling jobs to run for their evidence, in addition to
     /// the primary uninstrumented job (#103). Allowed values: `valgrind`,
     /// `asan`, `gprof`, `coverage` (`none` is refused: the primary job
     /// already runs uninstrumented). Default empty.
     #[serde(default)]
     #[schemars(with = "Vec<String>")]
-    instrumentation: Vec<sqt_types::Instrumentation>,
+    pub(crate) instrumentation: Vec<sqt_types::Instrumentation>,
     /// API-profile element ids this workload exercises (SRS-FUNC-021), each
     /// naming an element of the configured `api_profile`. Opaque names: the
     /// Reporter neither selects nor interprets them. Refused when no profile
     /// is configured or an id is not in the profile.
     #[serde(default)]
-    exercises: Vec<String>,
+    pub(crate) exercises: Vec<String>,
 }
 
 /// The `instrumentation` list of a specification, without duplicates. `none`
@@ -281,7 +281,7 @@ fn requested_instrumentation(
 
 /// The `use_case` key of a specification file.
 #[derive(Default)]
-enum UseCaseKey {
+pub(crate) enum UseCaseKey {
     /// Not in the file: the specification is run for every workload type.
     #[default]
     Absent,
@@ -566,7 +566,7 @@ fn mode_name(mode: &MeasurementMode) -> &'static str {
     clippy::too_many_lines,
     reason = "one linear sequence of load-time validation rules, kept together so every error is reported at once"
 )]
-fn convert_spec(
+pub(crate) fn convert_spec(
     raw: RawTestSpec,
     spec_dir: &Path,
     default_timeout_secs: u64,

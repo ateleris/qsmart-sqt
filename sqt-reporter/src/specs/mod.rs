@@ -282,6 +282,10 @@ pub struct RunResult {
     pub requirement_set: Option<crate::baseline::RequirementSet>,
     /// What the Runner's discovery operation returned (SRS-FUNC-018).
     pub discovery: Option<crate::baseline::DiscoveryRecord>,
+    /// Results of the representative workloads the run executed
+    /// (SRS-FUNC-022). Empty when no workload is configured; workloads are
+    /// not requirements and never appear in the traceability matrix.
+    pub workloads: Vec<crate::workloads::WorkloadResult>,
 }
 
 #[cfg(test)]

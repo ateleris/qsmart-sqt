@@ -50,7 +50,7 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
 ## sqt-reporter — Implemented
 
 - **Config** (`config/`): `SqtConfig` (`project`, `test_specs.files`, optional
-  `api_profile`, `runner`, `report`); validates before any network call;
+  `api_profile`, optional `workloads`, `runner`, `report`); validates before any network call;
   resolves relative paths (including the `api_profile` path, loaded and
   validated at config load, SRS-FUNC-021); rejects
   empty required fields, bad URL scheme, a `runner.url` carrying a user name or
@@ -72,7 +72,7 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   of the workload, mode, instrumentation, operator and metric enumerations
   (metrics from the single `constraint::METRICS` list). `sqt schema
   <config|spec|api-profile>` prints them, committed copies under `schemas/`
-  (`sqt-reporter`, `sqt-spec`, `sqt-api-profile`) are checked against the
+  (`sqt-reporter`, `sqt-spec`, `sqt-api-profile`, `sqt-workload`) are checked against the
   generated output, and every example validates against its schema
   (SRS-FUNC-013, SRS-FUNC-021).
 - **Spec loading** (`specs/loader.rs`): refuses unknown keys, so a misspelt
@@ -116,6 +116,25 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   (partial SRS-FUNC-004 — see gaps). A spec without `use_case` is expanded into
   one spec per workload type of the ML Space Profile, so one job runs per type
   (SRS-FUNC-019).
+- **Representative workloads** (`workloads/`): the built-in workload set
+  (SRS-FUNC-022): one small synthetic workload per workload type in the
+  top-level `workloads/` directory, embedded into the binary with
+  `include_str!`. A workload file has the spec format with `workload_id` and a
+  mandatory `use_case` instead of `requirement_uid`, and requires
+  `reference_outputs`; validation is the specification validation (constraints,
+  units, reference shapes, `exercises` against the API profile). Config:
+  `workloads: { builtin: all | none | [workload types], extra: [files] }`
+  (absent = `none`, extra paths relative to the config, unknown types and
+  duplicate `workload_id`s refused). Workload jobs share the session job
+  pipeline (a workload and a spec with the same type/input/measurement share a
+  job); each is evaluated into `RunResult.workloads` with the triple `loaded`
+  (job completed or timed out — not the never-ran `EXECUTION_ERROR` case),
+  `executed` (complete with return code 0), `valid` (outputs parse as the
+  output type's shape, one entry per input entry) and its constraint outcomes.
+  They are reported in `report.json`'s `workloads` section (schema 3.3), the
+  PDF, the terminal summary and per-workload outcome evidence, never in the
+  results/requirements or the traceability matrix; a failing workload fails the
+  gate (exit 1).
 - **Declared API profile** (`api_profile.rs`): optional `api_profile: <path>`
   in `sqt-reporter.yaml` pointing at a version-controllable YAML file
   `{name, version, elements: [{id, description}]}` (unknown keys refused,
@@ -319,7 +338,7 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   sanitised evidence names get a numeric suffix so the manifest has no
   duplicate ids, and a run directory ends with a `COMPLETE` marker (run id +
   manifest SHA-256) written last and only when every output was written;
-  `Report` (schema 3.2, #158/#160/#161) with run id, manifest, per-spec evidence ids and
+  `Report` (schema 3.3, #158/#160/#161/#162) with run id, manifest, per-spec evidence ids and
   workload type, specification and requirement counts (cancelled and
   not-supported counted apart), and
   provenance (SRS-DATA-001/003) carrying the SQT build stamp (`sqt_version`:
@@ -612,12 +631,13 @@ and the Runner-declared concurrency bound, SRS-FUNC-014/015 and the closed
 instrumentation set, LLR-DER-004 and instrumentation refusal).
 
 **SQT-SW-1 requirements without a test yet** (the fulfilment matrix lists them on
-in every CI run): FUNC-014, FUNC-022, FUNC-023. Among them:
+in every CI run): FUNC-014, FUNC-023. Among them:
 - API-profile qualification: SRS-FUNC-021 (declared API profile, its stable
   identifier, spec `exercises` validation, evidence/profile copy, report
-  provenance and QDP) is implemented and tested (#161); the generic workload set
-  (SRS-FUNC-022) and the coverage report section (SRS-FUNC-023) are still open
-  (target design in `ARCHITECTURE.md` §4.7).
+  provenance and QDP) is implemented and tested (#161) and so is SRS-FUNC-022
+  (the representative workload set, config selection, load/execute/valid
+  triple, report section and exit code, #162); the coverage report section
+  (SRS-FUNC-023) is still open (target design in `ARCHITECTURE.md` §4.7).
 - Triggering verification activities through the Runner API (SRS-FUNC-014/015):
   needs a contract change.
 - Closed metric/constraint vocabulary versus SRS-FUNC-006(a): decided to open the
@@ -815,7 +835,7 @@ resubmits outside `retry_max`, bounded by `job_safety_timeout_secs`; a broken or
 timed-out measurement tool leaves its metrics `null` and a `tool_errors` entry
 (the job completes, `TOOL_ERROR` is removed) and a constraint on such a metric
 fails naming the tool and reason, with `tool_errors` per spec in report.json and
-the PDF (report schema 3.2); a missing configured docs directory answers 503
+the PDF (report schema 3.3); a missing configured docs directory answers 503
 `DOCS_UNAVAILABLE` (valid 200 empty list unchanged) and stops run and preflight
 with a clear message before any job, writing the blocked-run report (exit 1);
 and the contract text now states the Reporter's default 8 jobs in flight, the

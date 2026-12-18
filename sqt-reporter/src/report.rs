@@ -46,10 +46,14 @@ use sqt_types::WorkloadType;
 /// 3.2 adds the optional per-specification `tool_errors` list (#160): the
 /// measurement tools that could not measure the spec's jobs, with the reason
 /// their metrics are null.
+/// 3.3 adds the `workloads` section and the `summary.workloads_total`,
+/// `workloads_passed` and `workloads_failed` counts (SRS-FUNC-022): the
+/// representative workloads run, with whether the binary loaded, executed and
+/// returned a valid result for each and its constraint outcomes.
 ///
 /// The per-specification evidence files (`evidence/outcomes/*.json`) carry the
 /// same version in their own `schema_version` field (#157).
-pub const SCHEMA_VERSION: &str = "3.2";
+pub const SCHEMA_VERSION: &str = "3.3";
 
 // ---------------------------------------------------------------------------
 // Provenance
@@ -204,6 +208,10 @@ pub struct Report {
     pub summary: Summary,
     /// One entry per specification.
     pub results: Vec<SpecReport>,
+    /// Representative workloads run (SRS-FUNC-022), one entry per workload.
+    /// Omitted from the JSON when no workload is configured. Schema 3.3.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub workloads: Vec<WorkloadReport>,
 }
 
 /// Counts of specifications and of requirements by outcome.
@@ -247,6 +255,14 @@ pub struct Summary {
     /// missing. Omitted from the JSON when empty. Schema 2.1.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub output_errors: Vec<String>,
+    /// Representative workloads run (SRS-FUNC-022). Schema 3.3.
+    pub workloads_total: usize,
+    /// Workloads that loaded, executed, returned a valid result and passed
+    /// every constraint.
+    pub workloads_passed: usize,
+    /// Workloads whose load/execute/valid triple was not all true or whose
+    /// constraints failed.
+    pub workloads_failed: usize,
 }
 
 impl Summary {
@@ -273,6 +289,7 @@ impl Summary {
             || self.infra_errors > 0
             || self.not_supported > 0
             || (self.cancelled > 0 && !interrupted)
+            || self.workloads_failed > 0
             || !self.output_errors.is_empty()
     }
 }
@@ -307,6 +324,39 @@ pub struct SpecReport {
     /// tool worked. Schema 3.2.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tool_errors: Vec<sqt_types::ToolError>,
+}
+
+/// Result of one representative workload (SRS-FUNC-022). Schema 3.3.
+#[derive(Debug, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the load/execute/valid triple and the overall passed are the four separate facts SRS-FUNC-022 records per workload"
+)]
+pub struct WorkloadReport {
+    /// Identifier of the workload, e.g. `sqt.builtin.regression`.
+    pub workload_id: String,
+    /// Workload type of the ML Space Profile it covers.
+    pub workload_type: WorkloadType,
+    /// The binary started: the job completed or timed out on the Runner (no
+    /// `EXECUTION_ERROR`, including the never-ran case of #144).
+    pub loaded: bool,
+    /// The job completed with return code 0.
+    pub executed: bool,
+    /// The outputs parse as the output shape of the workload's type, with
+    /// one entry per input entry.
+    pub valid: bool,
+    /// `true` only when loaded, executed and valid and every constraint
+    /// passed.
+    pub passed: bool,
+    /// One entry per constraint of the workload.
+    pub outcomes: Vec<OutcomeReport>,
+    /// Why the load/execute/valid triple or the constraints did not pass.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Ids of the evidence artefacts behind this result, listed in the
+    /// manifest.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evidence_ids: Vec<String>,
 }
 
 /// What a specification ran.
@@ -348,7 +398,7 @@ pub struct TargetReport {
 }
 
 /// Result of one constraint.
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct OutcomeReport {
     /// Wire name of the metric, e.g. `time.avg_ms`.
     pub metric: String,
@@ -396,6 +446,10 @@ impl Report {
             results.iter().filter(|r| r.outcome_kind == OutcomeKind::NotSupported).count();
         let cancelled = results.iter().filter(|r| r.outcome_kind == OutcomeKind::Cancelled).count();
         let failed = total - passed - infra_errors - not_supported - cancelled;
+        let workloads: Vec<WorkloadReport> = result.workloads.iter().map(workload_report).collect();
+        let workloads_total = workloads.len();
+        let workloads_passed = workloads.iter().filter(|w| w.passed).count();
+        let workloads_failed = workloads_total - workloads_passed;
 
         // One outcome per requirement, combined over its specifications as the
         // traceability matrix combines them
@@ -448,8 +502,12 @@ impl Report {
                 requirements_not_supported: req_unsupported,
                 requirements_cancelled: req_cancelled,
                 output_errors: Vec::new(),
+                workloads_total,
+                workloads_passed,
+                workloads_failed,
             },
             results,
+            workloads,
         }
     }
 }
@@ -463,6 +521,17 @@ pub struct OutcomeEvidence<'a> {
     /// The specification's report entry.
     #[serde(flatten)]
     pub report: &'a SpecReport,
+}
+
+/// Per-workload evidence file (`evidence/outcomes/*workload*.json`): the
+/// [`WorkloadReport`] with its own `schema_version` first (SRS-FUNC-022).
+#[derive(Serialize)]
+pub struct WorkloadOutcomeEvidence<'a> {
+    /// Report schema version, [`SCHEMA_VERSION`].
+    pub schema_version: &'static str,
+    /// The workload's report entry.
+    #[serde(flatten)]
+    pub report: &'a WorkloadReport,
 }
 
 /// The report kind of an evaluated outcome.
@@ -565,6 +634,56 @@ fn unevaluated_outcomes(sr: &SpecResult, kind: &OutcomeKind) -> Vec<OutcomeRepor
         });
     }
     outcomes
+}
+
+/// Build the report entry of one workload (SRS-FUNC-022).
+pub(crate) fn workload_report(wr: &crate::workloads::WorkloadResult) -> WorkloadReport {
+    let evaluated = &wr.outcomes;
+    let outcomes = wr
+        .workload
+        .constraints
+        .iter()
+        .zip(evaluated)
+        .map(|(constraint, outcome)| OutcomeReport {
+            metric: constraint.metric_name().to_owned(),
+            operator: constraint.op().to_string(),
+            outcome_kind: kind_of(outcome),
+            passed: outcome.passed,
+            actual: outcome.actual,
+            expected: outcome.expected,
+            unit: constraint.unit().to_owned(),
+            message: outcome.message.clone(),
+            evidence: outcome.evidence.clone(),
+        })
+        .chain(
+            wr.workload
+                .unreconcilable
+                .iter()
+                .zip(evaluated.iter().skip(wr.workload.constraints.len()))
+                .map(|(u, outcome)| OutcomeReport {
+                    metric: u.metric.clone(),
+                    operator: u.operator.clone(),
+                    outcome_kind: OutcomeKind::Fail,
+                    passed: false,
+                    actual: outcome.actual,
+                    expected: outcome.expected,
+                    unit: String::new(),
+                    message: outcome.message.clone(),
+                    evidence: outcome.evidence.clone(),
+                }),
+        )
+        .collect();
+    WorkloadReport {
+        workload_id: wr.workload.workload_id.clone(),
+        workload_type: wr.workload.workload_type.clone(),
+        loaded: wr.loaded,
+        executed: wr.executed,
+        valid: wr.valid,
+        passed: wr.passed(),
+        outcomes,
+        message: wr.message.clone(),
+        evidence_ids: wr.evidence.clone(),
+    }
 }
 
 #[expect(
@@ -736,6 +855,17 @@ pub fn workload_name(workload: &WorkloadType) -> &'static str {
     }
 }
 
+/// The wire name of an output type, as contract 3.0 spells it.
+pub fn output_type_name(output_type: sqt_types::OutputType) -> &'static str {
+    match output_type {
+        sqt_types::OutputType::ClassificationLabels => "classification_labels",
+        sqt_types::OutputType::BoundingBoxes => "bounding_boxes",
+        sqt_types::OutputType::SegmentationMasks => "segmentation_masks",
+        sqt_types::OutputType::RegressionValues => "regression_values",
+        sqt_types::OutputType::TimeseriesPredictions => "timeseries_predictions",
+    }
+}
+
 /// How a specification is named in the terminal summary and the PDF: its
 /// requirement UID, followed by the workload type when the specification was
 /// expanded from one without a declared workload type (SRS-FUNC-019).
@@ -758,6 +888,10 @@ pub fn print_terminal(report: &Report, run_dir: &Path) {
 /// The end-of-run summary (SRS-OPS-003): every specification with its state
 /// and its constraints, the counts of specifications and constraints, and
 /// where the run's report and evidence are.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the end-of-run summary is one top-to-bottom rendering of every reported fact"
+)]
 pub fn render_terminal(report: &Report, run_dir: &Path) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -815,6 +949,32 @@ pub fn render_terminal(report: &Report, run_dir: &Path) -> String {
         // Show result_consistent in the evidence section.
         if let Some(rc) = spec.target.result_consistent {
             let _ = writeln!(out, "    result_consistent: {rc}");
+        }
+    }
+    for workload in &report.workloads {
+        let status = if workload.passed { "PASS" } else { "FAIL" };
+        let _ = writeln!(out, "workload {:<51} {status}", workload.workload_id);
+        let _ = writeln!(
+            out,
+            "    loaded={} executed={} valid={} ({})",
+            workload.loaded,
+            workload.executed,
+            workload.valid,
+            workload_name(&workload.workload_type),
+        );
+        if let Some(message) = &workload.message {
+            let _ = writeln!(out, "    {message}");
+        }
+        for outcome in &workload.outcomes {
+            let outcome_label = match outcome.outcome_kind {
+                OutcomeKind::Pass => "PASS",
+                OutcomeKind::Fail => "FAIL",
+                OutcomeKind::NotSupported => "NOT SUPPORTED",
+                OutcomeKind::Cancelled => "CANCELLED",
+                OutcomeKind::InfraError => "[INFRA]",
+            };
+            let _ =
+                writeln!(out, "    {:<20} {} {}", outcome.metric, outcome_label, outcome.message);
         }
     }
     let _ = writeln!(out, "{}", "─".repeat(50));
@@ -910,6 +1070,13 @@ fn render_counts(out: &mut String, report: &Report) {
          {cancelled} cancelled, {infra} infra errors",
         passed + failed + unsupported + cancelled + infra,
     );
+    if s.workloads_total > 0 {
+        let _ = writeln!(
+            out,
+            "{}/{} workloads passed, {} failed",
+            s.workloads_passed, s.workloads_total, s.workloads_failed
+        );
+    }
 }
 
 /// Bundle a run directory into `<run_dir>/qdp.zip`: the report, PDF,
@@ -1145,6 +1312,24 @@ fn report_lines(report: &Report) -> Vec<PdfLine> {
         lines.push(PdfLine::blank());
     }
 
+    if !report.workloads.is_empty() {
+        lines.push(PdfLine::bold("Workloads", 12.0));
+        for workload in &report.workloads {
+            let status = if workload.passed { "PASS" } else { "FAIL" };
+            lines.push(PdfLine::normal(format!(
+                "{}  [{status}]  loaded={} executed={} valid={}",
+                workload.workload_id, workload.loaded, workload.executed, workload.valid
+            )));
+            if let Some(message) = &workload.message {
+                lines.push(PdfLine::normal(format!("    {message}")));
+            }
+            for outcome in &workload.outcomes {
+                lines.push(PdfLine::normal(format!("    {}  {}", outcome.metric, outcome.message)));
+            }
+        }
+        lines.push(PdfLine::blank());
+    }
+
     lines
 }
 
@@ -1301,6 +1486,7 @@ mod tests {
             interrupted: false,
             requirement_set: None,
             discovery: None,
+            workloads: Vec::new(),
         }
     }
 

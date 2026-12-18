@@ -79,12 +79,13 @@ pub enum Commands {
         config: PathBuf,
     },
     /// Print the JSON Schema (draft 2020-12) for the Reporter configuration,
-    /// the test specification format or the declared API profile, for editor
-    /// completion and validation (SRS-FUNC-013).
+    /// the test specification format, the declared API profile or a workload
+    /// file, for editor completion and validation (SRS-FUNC-013).
     Schema {
         /// Which schema to print: `config` for sqt-reporter.yaml, `spec` for
         /// a `*.sqt.yaml` test specification, `api-profile` for an API
-        /// profile file (SRS-FUNC-021).
+        /// profile file (SRS-FUNC-021), `workload` for a workload file
+        /// (SRS-FUNC-022).
         #[arg(value_enum)]
         schema: SchemaKind,
     },
@@ -99,6 +100,8 @@ pub enum SchemaKind {
     Spec,
     /// A declared API profile file (SRS-FUNC-021).
     ApiProfile,
+    /// A workload file (SRS-FUNC-022).
+    Workload,
 }
 
 impl Cli {
@@ -233,10 +236,14 @@ mod tests {
             parse(&["sqt", "schema", "api-profile"]).command,
             Commands::Schema { schema: SchemaKind::ApiProfile }
         ));
+        assert!(matches!(
+            parse(&["sqt", "schema", "workload"]).command,
+            Commands::Schema { schema: SchemaKind::Workload }
+        ));
         assert!(Cli::try_parse_from(["sqt", "schema", "runner"]).is_err());
         let mut cmd = Cli::command();
         let help = cmd.find_subcommand_mut("schema").unwrap().render_long_help().to_string();
-        for needle in ["config", "spec", "api-profile", "2020-12"] {
+        for needle in ["config", "spec", "api-profile", "workload", "2020-12"] {
             assert!(
                 help.contains(needle),
                 "`sqt schema --help` does not mention {needle}:\n{help}"

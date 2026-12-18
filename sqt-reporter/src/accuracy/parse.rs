@@ -317,6 +317,39 @@ fn decode_png(bytes: &[u8]) -> Result<Mask, String> {
     Ok(Mask { width, height, pixels })
 }
 
+/// Validate a job's `outputs` entries against the per-entry shape of the
+/// workload's output type and the expected number of entries (one per input
+/// entry, the length of the workload's `reference_outputs`). Returns the
+/// first entry that does not parse, with its index and expected shape.
+///
+/// # Errors
+///
+/// Returns a message naming the entry and the expected shape when an entry
+/// does not parse or the entry count differs.
+pub fn validate_outputs(
+    output_type: OutputType,
+    entries: &[Value],
+    expected_len: usize,
+) -> Result<(), String> {
+    if entries.len() != expected_len {
+        return Err(format!(
+            "outputs has {} entries but the workload's reference_outputs has {}; one entry per \
+             input entry is required",
+            entries.len(),
+            expected_len
+        ));
+    }
+    match output_type {
+        OutputType::ClassificationLabels => {
+            parse_classification(entries, "outputs", false).map(|_| ())
+        }
+        OutputType::BoundingBoxes => parse_boxes(entries, "outputs", false).map(|_| ()),
+        OutputType::SegmentationMasks => parse_masks(entries, "outputs").map(|_| ()),
+        OutputType::RegressionValues => parse_regression(entries, "outputs").map(|_| ()),
+        OutputType::TimeseriesPredictions => parse_timeseries(entries, "outputs").map(|_| ()),
+    }
+}
+
 /// Validate the `reference_outputs` entries of a specification against the
 /// per-entry shape of the workload's output type (#151). Returns the first
 /// entry that does not parse, with its index and expected shape.

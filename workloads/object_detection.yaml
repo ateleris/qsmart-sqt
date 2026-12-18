@@ -1,0 +1,16 @@
+# Representative built-in workload (SRS-FUNC-022): synthetic object
+# detection. Replaced or extended by the project's own workloads.
+workload_id: sqt.builtin.object_detection
+use_case: object_detection
+input:
+  text: '{"workload_type":"object_detection","items":[{"image":"img0.png"},{"image":"img1.png"}]}'
+constraints:
+  - metric: ml.map
+    operator: gte
+    value: 0.5
+  - metric: time.avg_ms
+    operator: lte
+    value: "60s"
+reference_outputs:
+  - [{label: car, x: 1.0, y: 2.0, w: 3.0, h: 4.0}]
+  - [{label: car, x: 1.0, y: 2.0, w: 3.0, h: 4.0}]

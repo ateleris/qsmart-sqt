@@ -14,6 +14,16 @@ project:
 # evidence and the report of every run.
 api_profile: ./api-profile.yaml
 
+# Representative workloads (SRS-FUNC-022). Absent = none. `builtin: all` runs
+# the six synthetic built-in workloads (one per workload type of the ML Space
+# Profile); a list narrows it (e.g. `[regression, classification]`), `none`
+# turns it off. `extra` adds the project's own workload files (same format,
+# paths relative to this file).
+workloads:
+  builtin: all
+  # extra:
+  #   - ./workloads/apco/inference.yaml
+
 test_specs:
   files:                            # one or more spec files; relative paths resolved against this file
     - ./specs/example.sqt.yaml      # REQ-ML-L-001: exit code + execution time

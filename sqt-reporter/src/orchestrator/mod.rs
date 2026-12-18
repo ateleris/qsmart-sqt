@@ -25,6 +25,7 @@ use crate::{
     report::{ConfigSummary, RunProvenance},
     signals::CANCEL_WAIT,
     specs::{Measurement, OutcomeKind, RunResult, SpecResult, TestSpec},
+    workloads::{Workload, WorkloadResult},
 };
 
 /// The API contract version (major, minor) the Reporter was compiled against.
@@ -50,6 +51,7 @@ fn group_key(spec: &TestSpec) -> GroupKey {
 /// appears in the list (#157). The map is only used for lookup, never
 /// iterated, so the job submission order, evidence numbering and report rows
 /// are deterministic for the same inputs.
+#[cfg(test)]
 fn grouped_specs(specs: &[TestSpec]) -> Vec<(GroupKey, Vec<&TestSpec>)> {
     let mut index: HashMap<GroupKey, usize> = HashMap::new();
     let mut groups: Vec<(GroupKey, Vec<&TestSpec>)> = Vec::new();
@@ -69,6 +71,7 @@ fn grouped_specs(specs: &[TestSpec]) -> Vec<(GroupKey, Vec<&TestSpec>)> {
 /// (`workload_type`, `input`, measurement). It carries every parameter the
 /// contract defines for running the job (SRS-IF-002). The input travels
 /// inline (contract 3.0).
+#[cfg(test)]
 fn build_job_request(
     workload_type: &WorkloadType,
     input: Option<&JobInput>,
@@ -76,6 +79,17 @@ fn build_job_request(
     specs: &[&TestSpec],
 ) -> JobRequest {
     let max_timeout = specs.iter().map(|s| s.target.timeout.as_secs()).max().unwrap_or(30);
+    build_job_request_with_timeout(workload_type, input, measurement, max_timeout)
+}
+
+/// Build a job request with the timeout already computed over every
+/// participant of the job (specifications and workloads).
+fn build_job_request_with_timeout(
+    workload_type: &WorkloadType,
+    input: Option<&JobInput>,
+    measurement: &Measurement,
+    max_timeout: u64,
+) -> JobRequest {
     JobRequest {
         use_case: workload_type.clone(),
         input: input.cloned(),
@@ -86,6 +100,53 @@ fn build_job_request(
         timeout_secs: Some(max_timeout),
         tags: None,
     }
+}
+
+/// Build the grouping key for a workload: the same
+/// (`workload_type`, inline `input`, measurement settings) key as a
+/// specification, so a workload and a specification of the same job share it.
+fn workload_key(workload: &Workload) -> GroupKey {
+    (
+        workload.workload_type.clone(),
+        workload.target.input.as_ref().map(|input| input.wire.clone()),
+        workload.measurement.clone(),
+    )
+}
+
+/// One job's participants: the specifications and the representative
+/// workloads sharing a (`workload_type`, `input`, measurement) key.
+struct JobGroup<'a> {
+    key: GroupKey,
+    specs: Vec<&'a TestSpec>,
+    workloads: Vec<&'a Workload>,
+}
+
+/// Group `specs` and `workloads` into jobs, in the order each group's first
+/// participant appears in the lists (specifications first). The map is only
+/// used for lookup, never iterated, so the job submission order, evidence
+/// numbering and report rows are deterministic for the same inputs.
+fn grouped_all<'a>(specs: &'a [TestSpec], workloads: &'a [Workload]) -> Vec<JobGroup<'a>> {
+    let mut index: HashMap<GroupKey, usize> = HashMap::new();
+    let mut groups: Vec<JobGroup<'a>> = Vec::new();
+    for spec in specs {
+        let key = group_key(spec);
+        if let Some(&at) = index.get(&key) {
+            groups[at].specs.push(spec);
+        } else {
+            index.insert(key.clone(), groups.len());
+            groups.push(JobGroup { key, specs: vec![spec], workloads: Vec::new() });
+        }
+    }
+    for workload in workloads {
+        let key = workload_key(workload);
+        if let Some(&at) = index.get(&key) {
+            groups[at].workloads.push(workload);
+        } else {
+            index.insert(key.clone(), groups.len());
+            groups.push(JobGroup { key, specs: Vec::new(), workloads: vec![workload] });
+        }
+    }
+    groups
 }
 
 /// Build a synthetic failing outcome for a metric that could not be evaluated.
@@ -1127,6 +1188,27 @@ impl std::fmt::Display for RunStopped {
     }
 }
 
+/// The workloads of a run that stopped before evaluation: every workload
+/// blocked (loaded, executed and valid false) with one failing outcome per
+/// constraint, so the report still lists the workload set (SRS-FUNC-022).
+pub fn blocked_workloads(workloads: &[Workload], reason: &str) -> Vec<WorkloadResult> {
+    workloads
+        .iter()
+        .map(|workload| {
+            let message = format!("blocked: the run stopped before evaluation: {reason}");
+            WorkloadResult {
+                workload: workload.clone(),
+                loaded: false,
+                executed: false,
+                valid: false,
+                outcomes: workload_unevaluated_outcomes(workload, &message),
+                evidence: Vec::new(),
+                message: Some(message),
+            }
+        })
+        .collect()
+}
+
 /// The result of a run that stopped before any specification was evaluated,
 /// for example on an incompatible contract version or a failed requirement
 /// discovery: every specification is blocked, with one outcome per declared
@@ -1165,6 +1247,7 @@ pub fn blocked_run(
     (
         RunResult {
             results,
+            workloads: blocked_workloads(&config.workloads_loaded, reason),
             timestamp: now_iso8601(),
             config_version: config.project.version.clone(),
             interrupted,
@@ -1626,6 +1709,7 @@ async fn session(
         return Ok((
             RunResult {
                 results: vec![],
+                workloads: Vec::new(),
                 timestamp: now_iso8601(),
                 config_version: config.project.version.clone(),
                 interrupted: false,
@@ -1644,7 +1728,8 @@ async fn session(
     // evidence numbering and report rows of two runs with the same inputs are
     // identical, instead of following HashMap iteration order.
     // -----------------------------------------------------------------------
-    let groups = grouped_specs(specs);
+    let workloads = &config.workloads_loaded;
+    let groups = grouped_all(specs, workloads);
 
     // -----------------------------------------------------------------------
     // Submit + poll all jobs concurrently, bounded by max_concurrent_jobs.
@@ -1661,15 +1746,27 @@ async fn session(
 
     let group_items: Vec<GroupItem> = groups
         .iter()
-        .map(|(key, group)| {
-            let (workload_type, input, measurement) = key;
-            let request = build_job_request(workload_type, input.as_ref(), measurement, group);
+        .map(|group| {
+            let (workload_type, input, measurement) = &group.key;
+            let max_timeout = group
+                .specs
+                .iter()
+                .map(|s| s.target.timeout.as_secs())
+                .chain(group.workloads.iter().map(|w| w.target.timeout.as_secs()))
+                .max()
+                .unwrap_or(30);
+            let request = build_job_request_with_timeout(
+                workload_type,
+                input.as_ref(),
+                measurement,
+                max_timeout,
+            );
             let timeout_secs = request.timeout_secs.unwrap_or(30);
-            let tooling = group_instrumentations(group)
+            let tooling = group_instrumentations(&group.specs)
                 .into_iter()
                 .map(|i| tooling_job_request(&request, i))
                 .collect();
-            (key.clone(), request, timeout_secs, tooling)
+            (group.key.clone(), request, timeout_secs, tooling)
         })
         .collect();
     tracing::debug!(groups = group_items.len(), "jobs in specification order");
@@ -2002,7 +2099,25 @@ async fn session(
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Evaluate the representative workloads (SRS-FUNC-022): the
+    // load/execute/valid triple and the declared constraints.
+    // -----------------------------------------------------------------------
+    let mut workload_results: Vec<WorkloadResult> = workloads
+        .iter()
+        .map(|workload| evaluate_workload(workload, &job_responses, &job_ids))
+        .collect();
+    for result in &mut workload_results {
+        let key = workload_key(&result.workload);
+        if let Some((job_id, _)) = job_ids.get(&key)
+            && let Some(id) = response_evidence.get(job_id)
+        {
+            result.evidence.push(id.clone());
+        }
+    }
+
     report_evaluation(&results);
+    report_workload_evaluation(&workload_results);
 
     Ok((
         RunResult {
@@ -2012,9 +2127,212 @@ async fn session(
             interrupted,
             requirement_set: baseline_req_set,
             discovery: Some(discovery),
+            workloads: workload_results,
         },
         provenance,
     ))
+}
+
+/// The operator progress line of the workload evaluation step
+/// (SRS-FUNC-012, SRS-FUNC-022): how many workloads passed and failed.
+fn report_workload_evaluation(results: &[WorkloadResult]) {
+    if results.is_empty() {
+        return;
+    }
+    let passed = results.iter().filter(|w| w.passed()).count();
+    progress::detail(
+        progress::Step::ConstraintEvaluation,
+        format!(
+            "{} workload(s) evaluated: {passed} pass, {} fail",
+            results.len(),
+            results.len() - passed
+        ),
+    );
+}
+
+/// Failure outcome for a workload without a measurable job.
+fn workload_unevaluated_outcomes(workload: &Workload, message: &str) -> Vec<ConstraintOutcome> {
+    let mut outcomes: Vec<ConstraintOutcome> = workload
+        .constraints
+        .iter()
+        .map(|constraint| failing_outcome(constraint.metric_name(), message))
+        .collect();
+    outcomes.extend(workload.unreconcilable.iter().map(|u| failing_outcome(&u.metric, &u.reason)));
+    outcomes
+}
+
+/// Validate the job's output block against the workload's output type and
+/// entry count (SRS-FUNC-022): one entry per input entry (the length of the
+/// workload's reference outputs), each in the per-entry shape of the type.
+fn workload_output_validity(
+    workload: &Workload,
+    response: &sqt_types::JobStatusResponse,
+) -> Result<(), String> {
+    let Some(output) = &response.output else {
+        return Err("the Runner returned no output block".to_string());
+    };
+    let expected = workload.workload_type.output_type();
+    if output.output_type != expected {
+        return Err(format!(
+            "output.type is {}, expected {} for workload type {}",
+            crate::report::output_type_name(output.output_type),
+            crate::report::output_type_name(expected),
+            crate::report::workload_name(&workload.workload_type)
+        ));
+    }
+    let Some(outputs) = &output.outputs else {
+        return Err("the output block carries no outputs".to_string());
+    };
+    crate::accuracy::validate_outputs(expected, outputs, workload.reference_outputs.len())
+}
+
+/// Evaluate one workload (SRS-FUNC-022): whether the binary loaded it,
+/// executed it and returned a valid result, and its constraint outcomes.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the load/execute/valid triple and the constraint outcomes of one workload are evaluated together so the report facts stay in step"
+)]
+fn evaluate_workload(
+    workload: &Workload,
+    job_responses: &HashMap<GroupKey, Result<sqt_types::JobStatusResponse>>,
+    job_ids: &HashMap<GroupKey, (String, u64)>,
+) -> WorkloadResult {
+    let key = workload_key(workload);
+    let job_id = job_ids.get(&key).map(|(id, _)| id.as_str());
+
+    let Some(response_result) = job_responses.get(&key) else {
+        let message = "the workload's job was not submitted (the run stopped before it ran)";
+        return WorkloadResult {
+            workload: workload.clone(),
+            loaded: false,
+            executed: false,
+            valid: false,
+            outcomes: workload_unevaluated_outcomes(workload, message),
+            evidence: Vec::new(),
+            message: Some(message.to_string()),
+        };
+    };
+    let response = match response_result {
+        Err(e) => {
+            let failure = Failure::of_request(e);
+            let message = format!("the workload's job failed: {failure}");
+            return WorkloadResult {
+                workload: workload.clone(),
+                loaded: false,
+                executed: false,
+                valid: false,
+                outcomes: workload_unevaluated_outcomes(workload, &message),
+                evidence: Vec::new(),
+                message: Some(message),
+            };
+        }
+        Ok(response) => response,
+    };
+
+    // loaded: the binary started. A job the Runner failed with
+    // EXECUTION_ERROR — including the binary-never-ran case of #144 — or that
+    // ended cancelled produced no measurement from the binary; a completed or
+    // timed-out job did.
+    let loaded = matches!(response.status, JobStatus::Complete | JobStatus::TimedOut);
+    let executed =
+        loaded && response.status == JobStatus::Complete && response.metrics.return_code == Some(0);
+    let validity = workload_output_validity(workload, response);
+    let valid = validity.is_ok();
+
+    let mut message = match response.status {
+        JobStatus::Complete => None,
+        JobStatus::TimedOut => {
+            Some(format!("the job timed out on the Runner ({})", job_error_text(response)))
+        }
+        JobStatus::Failed => Some(format!("the job failed: {}", job_error_text(response))),
+        JobStatus::Cancelled => {
+            Some(format!("the job was cancelled: {}", job_error_text(response)))
+        }
+        JobStatus::Accepted | JobStatus::Running => {
+            Some(format!("the job ended {:?} without reaching a terminal state", response.status))
+        }
+    };
+    if message.is_none() && response.status == JobStatus::Complete {
+        if response.metrics.return_code != Some(0) {
+            message = Some(match response.metrics.return_code {
+                Some(code) => format!("the binary exited with code {code}"),
+                None => "the job reported no return code".to_string(),
+            });
+        } else if let Err(reason) = &validity {
+            message = Some(format!("invalid result: {reason}"));
+        }
+    }
+
+    let output_type = workload.workload_type.output_type();
+    let computed =
+        response.output.as_ref().map_or_else(MetricComputation::default, |out| {
+            match out.outputs.as_ref() {
+                Some(outputs) => {
+                    accuracy_compute::compute(outputs, &workload.reference_outputs, output_type)
+                }
+                None => MetricComputation::default(),
+            }
+        });
+    let result_consistent = response.output.as_ref().map(|o| o.result_consistent);
+
+    let constraints = workload.constraints.iter().map(|constraint| {
+        let name = constraint.metric_name();
+        let mut outcome = if !constraint.is_server_side() {
+            if let Some(&value) = computed.metrics.get(name) {
+                evaluate(value, constraint)
+            } else {
+                let reason = computed.errors.get(name).cloned().unwrap_or_else(|| {
+                    client_side_metric_unavailable_reason(response.output.is_some(), true, false)
+                        .to_string()
+                });
+                failing_outcome(name, &reason)
+            }
+        } else if constraint.is_output_indicator() {
+            match result_consistent {
+                Some(consistent) => evaluate(if consistent { 1.0 } else { 0.0 }, constraint),
+                None => failing_outcome(name, "metric unavailable"),
+            }
+        } else {
+            match response.metrics.get(name) {
+                Some(value) => evaluate(value, constraint),
+                None => {
+                    if let Some(tool_error) = tool_error_for_metric(response, name) {
+                        failing_outcome(name, &format!("not measured: {tool_error}"))
+                    } else {
+                        failing_outcome(name, "metric unavailable")
+                    }
+                }
+            }
+        };
+        if let Some(id) = job_id {
+            outcome.evidence.insert("job_id".into(), id.to_owned());
+        }
+        outcome
+    });
+    let outcomes: Vec<ConstraintOutcome> = constraints
+        .chain(workload.unreconcilable.iter().map(|u| {
+            let mut outcome = failing_outcome(&u.metric, &u.reason);
+            if let Some(id) = job_id {
+                outcome.evidence.insert("job_id".into(), id.to_owned());
+            }
+            outcome
+        }))
+        .collect();
+
+    let failed_constraints = outcomes.iter().filter(|o| !o.passed).count();
+    if message.is_none() && failed_constraints > 0 {
+        message = Some(format!("{failed_constraints} constraint(s) failed"));
+    }
+
+    WorkloadResult {
+        workload: workload.clone(),
+        loaded,
+        executed,
+        valid,
+        outcomes,
+        evidence: Vec::new(),
+        message,
+    }
 }
 
 /// The operator progress line of the constraint-evaluation step (SRS-FUNC-012):
