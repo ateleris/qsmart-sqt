@@ -14,6 +14,7 @@
 //!         manifest.json      every evidence artefact: id, kind, SHA-256, size
 //!         runner/…           raw Runner responses, in arrival order
 //!         outcomes/…         per-specification constraint outcomes
+//!         api_profile/…      the declared API profile file, when configured
 //! ```
 //!
 //! An evidence artefact's stable identifier is its path relative to the run
@@ -106,7 +107,7 @@ fn run_id(ts: jiff::Timestamp) -> String {
 pub struct EvidenceEntry {
     /// Stable identifier: the path relative to the run directory.
     pub id: String,
-    /// `runner_response` or `constraint_outcomes`.
+    /// `runner_response`, `constraint_outcomes` or `api_profile`.
     pub kind: String,
     /// SHA-256 of the file content, hex.
     pub sha256: String,

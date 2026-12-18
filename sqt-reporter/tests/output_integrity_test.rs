@@ -253,6 +253,7 @@ fn provenance() -> report::RunProvenance {
             max_concurrent_jobs_configured: 1,
             runner_max_concurrent_jobs: None,
         },
+        api_profile: None,
     }
 }
 

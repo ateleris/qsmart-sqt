@@ -47,6 +47,9 @@ pub struct TestSpec {
     /// constraint on what they measure, e.g. `gprof` for its profile as
     /// evidence (#103). Each gets an outcome of its own.
     pub instrumentation: Vec<Instrumentation>,
+    /// API-profile element ids this specification exercises (SRS-FUNC-021).
+    /// Opaque names, validated against the configured API profile at load.
+    pub exercises: Vec<String>,
 }
 
 /// How the Runner is asked to run the binary for a specification: the

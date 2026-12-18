@@ -1,0 +1,59 @@
+{
+  "$defs": {
+    "ApiElement": {
+      "additionalProperties": false,
+      "description": "One API element of a declared profile. Its `id` is an opaque name the\nReporter compares with the `exercises` lists of the specifications.",
+      "properties": {
+        "description": {
+          "description": "Optional human-readable description of the element.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Opaque element identifier; must not be empty and must be unique within\nthe profile.",
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A declared API profile: its name, version and the API elements inside the\nqualification boundary.\n\nUnknown keys are refused, so a misspelt key (`element:` instead of\n`elements:`) is a load error rather than an empty profile.",
+  "properties": {
+    "elements": {
+      "description": "API elements inside the qualification boundary; at least one, with\nunique, non-empty ids.",
+      "items": {
+        "$ref": "#/$defs/ApiElement"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "name": {
+      "description": "Name of the API profile; must not be empty.",
+      "minLength": 1,
+      "pattern": "\\S",
+      "type": "string"
+    },
+    "version": {
+      "description": "Version of the API profile; must not be empty.",
+      "minLength": 1,
+      "pattern": "\\S",
+      "type": "string"
+    }
+  },
+  "required": [
+    "name",
+    "version",
+    "elements"
+  ],
+  "title": "SQT API profile",
+  "type": "object"
+}

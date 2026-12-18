@@ -1518,3 +1518,140 @@ async fn a_null_return_code_fails_a_spec_without_a_return_code_constraint() {
     assert!(message.contains("does not constrain return_code requires 0"), "{message}");
     assert!(message.contains("SRS-REL-002"), "{message}");
 }
+
+/// Verifies: SRS-FUNC-021
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end scenario checking report, evidence manifest, traceability, QDP and terminal output together"
+)]
+async fn declared_api_profile_is_recorded_in_evidence_report_traceability_and_qdp() {
+    let url = spawn_mock_runner().await;
+    let dir = tempfile::tempdir().unwrap();
+
+    let profile_text = "# A comment the id does not depend on.\nname: Example ML Inference API\n\
+                        version: \"1.0.0\"\nelements:\n  - id: load_model\n    description: Load a \
+                        model\n  - id: run_inference\n  - id: get_output\n  - id: free_model\n";
+    let profile_path = dir.path().join("api-profile.yaml");
+    std::fs::write(&profile_path, profile_text).unwrap();
+
+    let spec_path = dir.path().join("profile.spec.yaml");
+    std::fs::write(
+        &spec_path,
+        "requirement_uid: REQ-PROFILE-001\nuse_case: regression\n\
+         exercises: [load_model, get_output]\nconstraints:\n  - metric: return_code\n    \
+         operator: eq\n    value: 0\n",
+    )
+    .unwrap();
+
+    let out = dir.path().join("out");
+    let config_path = dir.path().join("sqt-reporter.yaml");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"
+project:
+  name: "Profile Test"
+  version: "1.0.0"
+api_profile: ./api-profile.yaml
+test_specs:
+  files:
+    - "{}"
+runner:
+  url: "{url}"
+  retry_max: 0
+  retry_backoff_initial_secs: 0
+report:
+  output_dir: "{}"
+"#,
+            spec_path.display(),
+            out.display()
+        ),
+    )
+    .unwrap();
+
+    let cfg = config::load_config(&config_path).unwrap();
+    let loaded = cfg.api_profile_loaded.as_ref().expect("api profile loaded from config");
+    let profile_id = loaded.id.clone();
+    assert!(profile_id.starts_with("sha256:"));
+    assert_eq!(
+        profile_id,
+        sqt_reporter::api_profile::profile_id(
+            &sqt_reporter::api_profile::load_api_profile(&profile_path).unwrap().profile
+        )
+    );
+
+    let loaded_specs = specs::loader::load_specs_with_profile(
+        &cfg.test_specs.files,
+        cfg.runner.job_timeout_secs,
+        cfg.runner.job_safety_timeout_secs,
+        cfg.api_profile_loaded.as_ref().map(|p| &p.profile),
+    )
+    .unwrap();
+    assert_eq!(loaded_specs[0].exercises, ["load_model", "get_output"]);
+
+    let client = api::ApiClient::new(&cfg.runner.url, None, (&cfg.runner).into()).unwrap();
+    let run_dir = evidence::RunDir::create(&cfg.report.output_dir).unwrap();
+    let mut ev_store = evidence::EvidenceStore::new(run_dir).unwrap();
+    let (mut result, provenance) =
+        orchestrator::run(&loaded_specs, &client, &cfg, CancellationToken::new(), &mut ev_store)
+            .await
+            .unwrap();
+    orchestrator::persist_runner_responses(&client, &mut ev_store);
+    let (report, written) =
+        outputs::write_run_outputs(&mut result, provenance, &mut ev_store, None);
+    let run = &written.run_dir;
+
+    // report.json provenance carries the profile's name, version, id and size.
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&written.report_json).unwrap()).unwrap();
+    assert_eq!(json["schema_version"], sqt_reporter::report::SCHEMA_VERSION);
+    let record = &json["provenance"]["api_profile"];
+    assert_eq!(record["name"], "Example ML Inference API");
+    assert_eq!(record["version"], "1.0.0");
+    assert_eq!(record["id"], profile_id.as_str());
+    assert_eq!(record["element_count"], 4);
+
+    // The profile file is copied byte for byte into the evidence and hashed in
+    // the manifest like every other artefact.
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(run.join("evidence/manifest.json")).unwrap())
+            .unwrap();
+    let entry = manifest["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["kind"] == "api_profile")
+        .expect("the profile is listed in the evidence manifest");
+    assert_eq!(entry["id"], "evidence/api_profile/api-profile.yaml");
+    assert_eq!(entry["sha256"], sha256_hex(profile_text.as_bytes()).as_str());
+    assert_eq!(entry["size_bytes"], profile_text.len());
+    assert_eq!(entry["details"]["profile_id"], profile_id.as_str());
+    assert_eq!(entry["details"]["element_count"], "4");
+    assert_eq!(
+        std::fs::read(run.join("evidence/api_profile/api-profile.yaml")).unwrap(),
+        profile_text.as_bytes()
+    );
+
+    // The traceability matrix carries the same provenance record.
+    let trace: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(run.join("traceability.json")).unwrap()).unwrap();
+    assert_eq!(trace["provenance"]["api_profile"]["id"], profile_id.as_str());
+
+    // The QDP bundles the report, the matrix and the copied profile.
+    let mut qdp = zip::ZipArchive::new(std::fs::File::open(&written.qdp).unwrap()).unwrap();
+    for name in [
+        "report.json",
+        "traceability.json",
+        "evidence/manifest.json",
+        "evidence/api_profile/api-profile.yaml",
+    ] {
+        assert!(qdp.by_name(name).is_ok(), "qdp.zip must contain {name}");
+    }
+
+    // The terminal summary names the profile and its identifier.
+    let terminal = sqt_reporter::report::render_terminal(&report, run);
+    let expected =
+        format!("API profile: Example ML Inference API 1.0.0 ({profile_id}, 4 element(s))");
+    assert!(terminal.contains(&expected), "{terminal}");
+}

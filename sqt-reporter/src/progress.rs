@@ -18,7 +18,8 @@
 //!
 //! The two activities of SRS-SEC-003 the SQT does not perform yet (triggering
 //! external verification activities, #62, and API-profile qualification,
-//! #161–#163) are part of the step list and get a `NOT PERFORMED` line where
+//! #162–#163; the declared profile itself is accepted and recorded since #161)
+//! are part of the step list and get a `NOT PERFORMED` line where
 //! the run reaches them: they are never silently skipped.
 //!
 //! While the jobs run, [`JobTracker`] records each job's state so the
@@ -63,7 +64,9 @@ pub enum Step {
     /// by the SQT yet (#62).
     VerificationActivities,
     /// API-profile qualification (SRS-FUNC-021 to SRS-FUNC-023;
-    /// SRS-SEC-003 activity 5) — not performed by the SQT yet (#161–#163).
+    /// SRS-SEC-003 activity 5) — the declared profile is accepted and recorded
+    /// (SRS-FUNC-021, #161), but the generic workload set and the coverage
+    /// report are not performed by the SQT yet (#162–#163).
     ApiProfileQualification,
     /// The measurements are compared against the declared constraints, and
     /// the accuracy and output-precision references are scored
@@ -144,8 +147,8 @@ impl Step {
                  coding-standard conformance, coverage) through the Runner API yet (#62)",
             ),
             Self::ApiProfileQualification => Some(
-                "the SQT does not run the generic workload set and report API-profile coverage \
-                 yet (#161-#163)",
+                "the SQT records a declared API profile but does not run the generic workload \
+                 set or report API-profile coverage yet (#162-#163)",
             ),
             _ => None,
         }
@@ -241,7 +244,7 @@ pub fn halted(step: Step, detail: impl fmt::Display, intervention: impl fmt::Dis
 }
 
 /// `step` is a step the SQT does not perform yet: named, with where it is
-/// tracked, so it is not silently skipped (#62, #161–#163).
+/// tracked, so it is not silently skipped (#62, #162–#163).
 pub fn not_performed(step: Step) {
     let detail =
         step.not_performed_detail().unwrap_or("this SQT release does not perform this step");
@@ -421,7 +424,7 @@ mod tests {
     /// Verifies: SRS-FUNC-012
     #[test]
     fn the_activities_the_sqt_does_not_perform_are_part_of_the_list() {
-        // #62 and #161-#163: named in the step list, not silently skipped.
+        // #62 and #162-#163: named in the step list, not silently skipped.
         let not_performed: Vec<&str> =
             Step::ALL.iter().filter(|s| !s.performed()).map(|s| s.name()).collect();
         assert_eq!(

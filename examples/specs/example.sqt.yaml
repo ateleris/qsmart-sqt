@@ -8,6 +8,7 @@
 # for an actual ML-L qualification.
 
 requirement_uid: REQ-ML-L-001
+exercises: [load_model, run_inference, get_output]   # API-profile elements this workload exercises (optional; SRS-FUNC-021)
 use_case: image_classification   # object_detection | image_classification | pixel_segmentation | classification | regression | time_series_forecasting
 # input:                        # optional inline input sent with the job request, either
 #   text: "sample-1\n"          #   literal text (utf8), or

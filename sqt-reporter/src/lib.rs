@@ -14,6 +14,7 @@
 
 pub mod accuracy;
 pub mod api;
+pub mod api_profile;
 pub mod atomic;
 pub mod baseline;
 pub mod build_info;

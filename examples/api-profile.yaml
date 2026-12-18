@@ -1,0 +1,15 @@
+# yaml-language-server: $schema=../schemas/sqt-api-profile.schema.json
+# EXAMPLE API profile — a small, generic ML inference API, NOT the APCO /
+# ML Space Profile API profile. Replace it with the profile selected in
+# ML-TN-T1/T2 (SRS-FUNC-021). The SQT treats the element ids as opaque names.
+name: "Example ML Inference API"
+version: "1.0.0"
+elements:
+  - id: load_model
+    description: Load a model artefact into memory and make it ready for inference.
+  - id: run_inference
+    description: Execute one inference on the loaded model.
+  - id: get_output
+    description: Read the result of the last inference.
+  - id: free_model
+    description: Release the loaded model and its resources.

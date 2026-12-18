@@ -2,17 +2,19 @@
 // SPDX-License-Identifier: ESA-PL-permissive-2.4
 
 //! Self-describing JSON Schemas (draft 2020-12) for the Reporter configuration
-//! (`sqt-reporter.yaml`) and the test specification format (`*.sqt.yaml`),
-//! generated from the Rust types the loaders deserialise (SRS-FUNC-013).
+//! (`sqt-reporter.yaml`), the test specification format (`*.sqt.yaml`) and the
+//! declared API profile (SRS-FUNC-021), generated from the Rust types the
+//! loaders deserialise (SRS-FUNC-013).
 //!
 //! The committed copies under `schemas/` are compared against this output by
-//! the test suite; `sqt schema <config|spec>` prints them.
+//! the test suite; `sqt schema <config|spec|api-profile>` prints them.
 
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
 use serde_json::{Value, json};
 use sqt_types::{Instrumentation, MeasurementMode};
 
+use crate::api_profile::ApiProfile;
 use crate::config::SqtConfig;
 use crate::constraint::{METRICS, MetricKind, OP_NAMES};
 use crate::specs::loader::{ML_SPACE_PROFILE, RawTestSpec};
@@ -33,6 +35,20 @@ pub fn config_schema() -> Value {
             &format!("/$defs/RunnerConfig/properties/{field}"),
         ));
     }
+    remove_null_default(pointer(&mut schema, "/properties/api_profile"));
+    schema
+}
+
+/// The JSON Schema of a declared API profile (SRS-FUNC-021).
+///
+/// # Panics
+///
+/// Panics if the generated schema does not have the expected structure, an
+/// internal consistency check.
+pub fn api_profile_schema() -> Value {
+    let mut schema = root_schema::<ApiProfile>();
+    schema["title"] = json!("SQT API profile");
+    remove_null_default(pointer(&mut schema, "/$defs/ApiElement/properties/description"));
     schema
 }
 
@@ -135,6 +151,16 @@ pub fn config_schema_json() -> String {
 /// internal consistency check.
 pub fn spec_schema_json() -> String {
     pretty(&spec_schema())
+}
+
+/// The API profile schema serialised the way the committed file stores it.
+///
+/// # Panics
+///
+/// Panics if the generated schema does not have the expected structure, an
+/// internal consistency check.
+pub fn api_profile_schema_json() -> String {
+    pretty(&api_profile_schema())
 }
 
 fn root_schema<T: JsonSchema>() -> Value {

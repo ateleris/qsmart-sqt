@@ -448,6 +448,7 @@ fn build_provenance(version: &VersionResponse, config: &SqtConfig) -> RunProvena
             max_concurrent_jobs_configured: config.runner.max_concurrent_jobs,
             runner_max_concurrent_jobs: version.max_concurrent_jobs,
         },
+        api_profile: config.api_profile_loaded.as_ref().map(Into::into),
     }
 }
 
@@ -1297,6 +1298,26 @@ async fn session(
     evidence_store: &mut EvidenceStore,
     state: &mut SessionState,
 ) -> Result<(RunResult, RunProvenance)> {
+    // -----------------------------------------------------------------------
+    // Declared API profile (SRS-FUNC-021): copy the profile file into the
+    // evidence of every run, before any job is submitted. A failed write is a
+    // recorded evidence failure, not a reason to skip the copy silently.
+    // -----------------------------------------------------------------------
+    if let Some(profile) = &config.api_profile_loaded {
+        tracing::info!(
+            profile = %profile.profile.name,
+            version = %profile.profile.version,
+            id = %profile.id,
+            elements = profile.profile.elements.len(),
+            "API profile declared"
+        );
+        if let Err(e) = profile.record_evidence(evidence_store) {
+            let message = format!("cannot persist API profile evidence: {e:#}");
+            tracing::error!("{message}");
+            evidence_store.record_failure(message);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Session start: version check (SRS-IF-008)
     // -----------------------------------------------------------------------

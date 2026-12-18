@@ -5,6 +5,7 @@
 
 requirement_uid: REQ-ML-L-002
 use_case: image_classification
+exercises: [run_inference]           # API-profile element this workload exercises (optional)
 
 constraints:
   - metric: memory.peak_rss_kb   # memory.* values accept B/KB/MB/GB suffixes

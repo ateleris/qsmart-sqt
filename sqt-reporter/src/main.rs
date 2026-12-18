@@ -20,6 +20,7 @@ fn print_schema(kind: SchemaKind) {
     let json = match kind {
         SchemaKind::Config => schema::config_schema_json(),
         SchemaKind::Spec => schema::spec_schema_json(),
+        SchemaKind::ApiProfile => schema::api_profile_schema_json(),
     };
     console::text(format_args!("{json}"));
 }
@@ -79,10 +80,11 @@ async fn run_command(
     }
     cfg.print_summary();
 
-    let specs = specs::loader::load_specs(
+    let specs = specs::loader::load_specs_with_profile(
         &cfg.test_specs.files,
         cfg.runner.job_timeout_secs,
         cfg.runner.job_safety_timeout_secs,
+        cfg.api_profile_loaded.as_ref().map(|loaded| &loaded.profile),
     )?;
     if specs.is_empty() {
         tracing::warn!("No specs defined - nothing to run");
