@@ -3,10 +3,12 @@
 **Status**: Working end-to-end (reporter + reference runner). First release
 `v0.1.0` (SQT-SW-0) tagged and published on 2026-11-19; SQT-SW-1 (`v0.2.0`) in
 progress on `dev`.
-**Date**: 2026-12-17 (`dev` at `f8276c3` plus the end-to-end review stack:
-issues #144–#168 that needed no decision); checked against the approved SRS
-(REVISION 3) and the ADD
-**Tests**: 725 tests plus 8 Docker end-to-end tests, every one naming the SRS
+**Date**: 2026-12-18 (`dev` at `daa868b` plus the contract 3.0 stack: the
+decided review issues #159, #58, #144, #158, #161, #53, #160, #151, #162 and
+#163); checked against the approved SRS (REVISION 3) and the ADD
+**Contract**: 3.0 (`job-api.openapi.yaml`); report schema 3.4, traceability
+schema 3.2
+**Tests**: 819 tests plus 10 Docker end-to-end tests, every one naming the SRS
 requirement it verifies (or `none` with a reason); all CI gates green
 (rustfmt, clippy, doc, supply-chain, test, e2e)
 
@@ -697,10 +699,10 @@ report's `provenance.sqt_version`), and `ci/release-build.sh` refuses a release
 binary that does not print the tag and commit the workflow passed
 (`SQT_BUILD_DESCRIBE`, `SQT_BUILD_COMMIT`); a build without git and without an
 override says `unknown`, which is what a source-archive build does
-(SRS-CDR-001, SRS-CDR-002). Not in the code, and left to the repository owner
-as GitHub settings: the `rustfmt`, `clippy`, `test`, `supply-chain` and `e2e`
-jobs are required on `dev` and `main` (SRS-CDR-003), and a tag ruleset blocks
-updating or deleting `v*` tags.
+(SRS-CDR-001, SRS-CDR-002). Outside the code, as GitHub settings applied on
+2026-12-18 (#166): the `rustfmt`, `clippy`, `test`, `supply-chain` and `e2e`
+jobs are required on `dev` and `main` (SRS-CDR-003), and the ruleset "Protect
+release tags" blocks updating or deleting `v*` tags.
 
 **Runner security (#145).** The container hardening is in place
 (`ARCHITECTURE.md` §5); the input path allow-list it introduced was replaced

@@ -322,6 +322,37 @@ test-gap and documentation tasks of their own branches).
   lowered to the Runner's declared value), with the configured and declared values
   recorded beside it, and a declared 0 is refused (SRS-PERF-002, SRS-DATA-003).
 
+## Contract 3.0 stack (2026-12-18) — FIXED
+
+The review issues that needed a decision, decided by the project on
+2026-12-18 (recorded as issue comments) and implemented in one stack:
+
+- #159: contract 3.0: OpenAPI 3.1 nullability (no `nullable`), closed objects,
+  `required` lists, bounds and formats, validated by the Reporter; deeper drift
+  guard.
+- #58: job input inline only (`{encoding, data}`), path inputs and
+  `job_input.allowed_dirs` removed, `job_input.max_bytes` declared as
+  `max_input_bytes` in `/version`.
+- #144: a non-zero or missing `return_code` fails a spec that does not
+  constrain it (own outcome row).
+- #158: traceability matrix written from the specs when the Runner declares no
+  documents.
+- #161: declared API profile (`api_profile:`, `exercises:`, `sha256:` id) in
+  evidence, report and QDP (SRS-FUNC-021).
+- #53: `output.type` a closed enum derived from the workload type.
+- #160: full queue 429 `QUEUE_FULL` + `Retry-After`; tool failures as null
+  metrics with `tool_errors` (`TOOL_ERROR` removed); missing docs 503
+  `DOCS_UNAVAILABLE`; contract text completed.
+- #151: accuracy metrics per workload type as the ADD lists them, every 3.0
+  output shape parsed (SRS-FUNC-017).
+- #162: six synthetic built-in workloads with the loaded/executed/valid record
+  (SRS-FUNC-022).
+- #163: API coverage section in report and traceability (SRS-FUNC-023).
+
+Report schema went 3.0 → 3.4 and traceability 3.0 → 3.2 in additive steps
+within this stack; the optional traceability `note` of #158 landed without its
+own bump and is covered by 3.1 (#161).
+
 ## End-to-end review stack (2026-12) — FIXED
 
 The end-to-end review of 2026-12-17 (`dev` at `f8276c3`) filed #144–#168; this
