@@ -50,10 +50,13 @@ use sqt_types::WorkloadType;
 /// `workloads_passed` and `workloads_failed` counts (SRS-FUNC-022): the
 /// representative workloads run, with whether the binary loaded, executed and
 /// returned a valid result for each and its constraint outcomes.
+/// 3.4 adds the optional `api_coverage` section (SRS-FUNC-023): per element
+/// of the declared API profile, whether it was exercised, by which
+/// specifications and workloads with which outcomes, or why not.
 ///
 /// The per-specification evidence files (`evidence/outcomes/*.json`) carry the
 /// same version in their own `schema_version` field (#157).
-pub const SCHEMA_VERSION: &str = "3.3";
+pub const SCHEMA_VERSION: &str = "3.4";
 
 // ---------------------------------------------------------------------------
 // Provenance
@@ -156,7 +159,7 @@ pub struct RunProvenance {
 ///   termination signal (#63, #119), or by the Runner's operator, another
 ///   client or the Runner's own bounds (#154). Distinct from `InfraError`:
 ///   nothing broke. Without a signal it still fails the gate (SRS-OPS-001).
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum OutcomeKind {
     /// Constraint satisfied.
@@ -212,6 +215,12 @@ pub struct Report {
     /// Omitted from the JSON when no workload is configured. Schema 3.3.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub workloads: Vec<WorkloadReport>,
+    /// API-profile coverage (SRS-FUNC-023): every element of the declared
+    /// profile in profile order, with the items that exercised it and their
+    /// outcomes, or why it was not exercised. Omitted from the JSON when no
+    /// API profile is configured. Schema 3.4.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_coverage: Option<crate::coverage::ApiCoverage>,
 }
 
 /// Counts of specifications and of requirements by outcome.
@@ -450,6 +459,10 @@ impl Report {
         let workloads_total = workloads.len();
         let workloads_passed = workloads.iter().filter(|w| w.passed).count();
         let workloads_failed = workloads_total - workloads_passed;
+        let api_coverage = result
+            .api_profile
+            .as_ref()
+            .map(|profile| crate::coverage::build(profile, &result.results, &result.workloads));
 
         // One outcome per requirement, combined over its specifications as the
         // traceability matrix combines them
@@ -508,6 +521,7 @@ impl Report {
             },
             results,
             workloads,
+            api_coverage,
         }
     }
 }
@@ -866,6 +880,17 @@ pub fn output_type_name(output_type: sqt_types::OutputType) -> &'static str {
     }
 }
 
+/// Wire-style label of an outcome kind, as the terminal summary prints it.
+fn outcome_label(kind: &OutcomeKind) -> &'static str {
+    match kind {
+        OutcomeKind::Pass => "PASS",
+        OutcomeKind::Fail => "FAIL",
+        OutcomeKind::NotSupported => "NOT SUPPORTED",
+        OutcomeKind::Cancelled => "CANCELLED",
+        OutcomeKind::InfraError => "[INFRA]",
+    }
+}
+
 /// How a specification is named in the terminal summary and the PDF: its
 /// requirement UID, followed by the workload type when the specification was
 /// expanded from one without a declared workload type (SRS-FUNC-019).
@@ -975,6 +1000,49 @@ pub fn render_terminal(report: &Report, run_dir: &Path) -> String {
             };
             let _ =
                 writeln!(out, "    {:<20} {} {}", outcome.metric, outcome_label, outcome.message);
+        }
+    }
+    if let Some(coverage) = &report.api_coverage {
+        let _ = writeln!(
+            out,
+            "API coverage: {}/{} elements exercised, {} not exercised",
+            coverage.exercised, coverage.elements_total, coverage.not_exercised
+        );
+        for element in &coverage.elements {
+            let status = match (&element.exercised, &element.outcome, &element.not_exercised_reason)
+            {
+                (true, Some(outcome), _) => {
+                    let items: Vec<String> = element
+                        .exercised_by
+                        .iter()
+                        .map(|i| {
+                            format!("{} {} ({})", i.kind.name(), i.id, outcome_label(&i.outcome))
+                        })
+                        .collect();
+                    format!("EXERCISED {} by {}", outcome_label(outcome), items.join(", "))
+                }
+                (false, _, Some(reason)) => {
+                    let mut line = format!("NOT EXERCISED — {}", reason.phrase());
+                    if !element.declared_by.is_empty() {
+                        let items: Vec<String> = element
+                            .declared_by
+                            .iter()
+                            .map(|i| {
+                                format!(
+                                    "{} {} ({})",
+                                    i.kind.name(),
+                                    i.id,
+                                    outcome_label(&i.outcome)
+                                )
+                            })
+                            .collect();
+                        let _ = write!(line, " [declared by {}]", items.join(", "));
+                    }
+                    line
+                }
+                _ => "NOT EXERCISED".to_owned(),
+            };
+            let _ = writeln!(out, "    {:<30} {status}", element.id);
         }
     }
     let _ = writeln!(out, "{}", "─".repeat(50));
@@ -1240,6 +1308,10 @@ fn wrap_text(text: &str, max: usize) -> Vec<String> {
 }
 
 /// Flatten a [`Report`] into a top-to-bottom sequence of text lines.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the PDF is one top-to-bottom rendering of every reported fact, like the terminal summary"
+)]
 fn report_lines(report: &Report) -> Vec<PdfLine> {
     let s = &report.summary;
     let p = &report.provenance;
@@ -1326,6 +1398,32 @@ fn report_lines(report: &Report) -> Vec<PdfLine> {
             for outcome in &workload.outcomes {
                 lines.push(PdfLine::normal(format!("    {}  {}", outcome.metric, outcome.message)));
             }
+        }
+        lines.push(PdfLine::blank());
+    }
+
+    if let Some(coverage) = &report.api_coverage {
+        lines.push(PdfLine::bold("API Coverage", 12.0));
+        lines.push(PdfLine::normal(format!(
+            "{}/{} elements exercised, {} not exercised",
+            coverage.exercised, coverage.elements_total, coverage.not_exercised
+        )));
+        for element in &coverage.elements {
+            let status = match (&element.outcome, &element.not_exercised_reason) {
+                (Some(outcome), _) => {
+                    let items: Vec<String> = element
+                        .exercised_by
+                        .iter()
+                        .map(|i| {
+                            format!("{} {} ({})", i.kind.name(), i.id, outcome_label(&i.outcome))
+                        })
+                        .collect();
+                    format!("EXERCISED {} by {}", outcome_label(outcome), items.join(", "))
+                }
+                (None, Some(reason)) => format!("NOT EXERCISED — {}", reason.phrase()),
+                _ => "NOT EXERCISED".to_owned(),
+            };
+            lines.push(PdfLine::normal(format!("    {}  {status}", element.id)));
         }
         lines.push(PdfLine::blank());
     }
@@ -1487,6 +1585,7 @@ mod tests {
             requirement_set: None,
             discovery: None,
             workloads: Vec::new(),
+            api_profile: None,
         }
     }
 
@@ -2430,6 +2529,42 @@ mod tests {
         );
         assert!(serde_json::to_value(&without).unwrap()["provenance"].get("api_profile").is_none());
     }
+    /// The API-coverage section is rendered in the terminal summary and the
+    /// PDF lines, and omitted without a profile.
+    /// Verifies: SRS-FUNC-023
+    #[test]
+    fn api_coverage_is_rendered_in_terminal_and_pdf_lines() {
+        let profile = crate::api_profile::parse_api_profile(
+            "name: P\nversion: '1'\nelements:\n  - id: load_model\n  - id: free_model\n",
+        )
+        .unwrap();
+        let mut sr = passing_spec_result("REQ-COV", "/bin/app");
+        sr.spec.exercises = vec!["load_model".to_string()];
+        let mut run_result = make_run_result(vec![sr]);
+        run_result.api_profile = Some(profile);
+        let report = Report::from_run_result(&run_result, make_provenance());
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["api_coverage"]["elements_total"], 2);
+        assert_eq!(json["api_coverage"]["exercised"], 1);
+
+        let terminal = render_terminal(&report, Path::new("/out"));
+        assert!(
+            terminal.contains("API coverage: 1/2 elements exercised, 1 not exercised"),
+            "{terminal}"
+        );
+        assert!(terminal.contains("EXERCISED PASS by spec REQ-COV (PASS)"), "{terminal}");
+        assert!(terminal.contains("not declared by any specification or workload"), "{terminal}");
+        let pdf_lines: String =
+            report_lines(&report).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
+        assert!(pdf_lines.contains("API Coverage"), "{pdf_lines}");
+        assert!(pdf_lines.contains("1/2 elements exercised, 1 not exercised"), "{pdf_lines}");
+        assert!(
+            pdf_lines.contains("load_model  EXERCISED PASS by spec REQ-COV (PASS)"),
+            "{pdf_lines}"
+        );
+        assert!(pdf_lines.contains("not declared by any specification or workload"), "{pdf_lines}");
+    }
+
     /// Per-spec tool errors are serialized in report.json and appear in the
     /// PDF lines (#160).
     /// Verifies: SRS-REL-002, SRS-REL-003

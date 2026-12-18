@@ -286,6 +286,10 @@ pub struct RunResult {
     /// (SRS-FUNC-022). Empty when no workload is configured; workloads are
     /// not requirements and never appear in the traceability matrix.
     pub workloads: Vec<crate::workloads::WorkloadResult>,
+    /// The declared API profile of the run, when the configuration names one
+    /// (SRS-FUNC-021). The API-coverage section is built from it
+    /// (SRS-FUNC-023).
+    pub api_profile: Option<crate::api_profile::ApiProfile>,
 }
 
 #[cfg(test)]

@@ -16,11 +16,12 @@
 //! the operator and names the step ahead (or the intervention the operator
 //! must apply, or that the run stops there).
 //!
-//! The two activities of SRS-SEC-003 the SQT does not perform yet (triggering
-//! external verification activities, #62, and API-profile qualification,
-//! #162–#163; the declared profile itself is accepted and recorded since #161)
-//! are part of the step list and get a `NOT PERFORMED` line where
-//! the run reaches them: they are never silently skipped.
+//! The two activities of SRS-SEC-003 with no separate action of their own
+//! (triggering external verification activities, #62, and API-profile
+//! qualification, whose profile, workloads and coverage are reported through
+//! their own outputs, #161–#163) are part of the step list and get a
+//! `NOT PERFORMED` line where the run reaches them: they are never silently
+//! skipped.
 //!
 //! While the jobs run, [`JobTracker`] records each job's state so the
 //! orchestrator can emit a line per job as it finishes and a periodic
@@ -64,9 +65,9 @@ pub enum Step {
     /// by the SQT yet (#62).
     VerificationActivities,
     /// API-profile qualification (SRS-FUNC-021 to SRS-FUNC-023;
-    /// SRS-SEC-003 activity 5) — the declared profile is accepted and recorded
-    /// (SRS-FUNC-021, #161), but the generic workload set and the coverage
-    /// report are not performed by the SQT yet (#162–#163).
+    /// SRS-SEC-003 activity 5) — no separate action: the declared profile
+    /// (#161), the workload set (#162) and the API-coverage section (#163) are
+    /// reported through their own outputs.
     ApiProfileQualification,
     /// The measurements are compared against the declared constraints, and
     /// the accuracy and output-precision references are scored
@@ -147,8 +148,9 @@ impl Step {
                  coding-standard conformance, coverage) through the Runner API yet (#62)",
             ),
             Self::ApiProfileQualification => Some(
-                "the SQT records a declared API profile but does not run the generic workload \
-                 set or report API-profile coverage yet (#162-#163)",
+                "API-profile qualification has no separate step: the declared profile, the \
+                 workload results and the API-coverage section are written with the report \
+                 and the traceability matrix (SRS-FUNC-021 to SRS-FUNC-023, #161-#163)",
             ),
             _ => None,
         }

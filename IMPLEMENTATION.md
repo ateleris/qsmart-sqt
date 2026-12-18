@@ -135,6 +135,24 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   PDF, the terminal summary and per-workload outcome evidence, never in the
   results/requirements or the traceability matrix; a failing workload fails the
   gate (exit 1).
+- **API-profile coverage** (`coverage.rs`, SRS-FUNC-023): when an API profile
+  is configured, the `api_coverage` section of `report.json` (schema 3.4) and
+  of `traceability.json`/`traceability.txt` (schema 3.2), the PDF and the
+  terminal summary list every profile element in profile order:
+  `exercised: true` with an aggregate `outcome` and the `exercised_by` items
+  (each specification by requirement UID — combined over its results — or
+  workload by `workload_id` that declares the element in `exercises` and was
+  executed, with its outcome `PASS`/`FAIL`/`INFRA_ERROR`/`NOT_SUPPORTED`/
+  `CANCELLED`), or `exercised: false` with `not_exercised_reason`
+  `not_declared` ("not declared by any specification or workload") or
+  `declared_not_executed` ("declared but not executed (blocked/cancelled/
+  skipped)") and the `declared_by` items. An item was executed unless it was
+  cancelled, blocked or skipped. The aggregate outcome ranks `FAIL` >
+  `INFRA_ERROR` > `NOT_SUPPORTED` > `CANCELLED` > `PASS` (the traceability
+  ranking). The section carries `elements_total`, `exercised` and
+  `not_exercised`; it is absent without a profile, present in a blocked run
+  (every element `declared_not_executed` or `not_declared`), and never changes
+  the exit code: coverage is reported, not gated (AD-028).
 - **Declared API profile** (`api_profile.rs`): optional `api_profile: <path>`
   in `sqt-reporter.yaml` pointing at a version-controllable YAML file
   `{name, version, elements: [{id, description}]}` (unknown keys refused,
@@ -276,10 +294,12 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   baseline (activity 1), specification coverage check, job execution and
   measurement (activity 3), external verification-activity triggering
   (activity 4, `NOT PERFORMED`, #62), API-profile qualification (activity 5,
-  `NOT PERFORMED`, #161-#163), constraint evaluation (activities 6 and 7) and
-  report/evidence/traceability/QDP (activity 8). The two activities the SQT
-  does not perform yet stay in the step list and get a `NOT PERFORMED` line
-  where the run reaches them, never silently skipped. Each step emits one line
+  `NOT PERFORMED`: its results are reported through the API profile, workload
+  and API-coverage sections rather than a separate step, #161-#163),
+  constraint evaluation (activities 6 and 7) and
+  report/evidence/traceability/QDP (activity 8). The activities with no
+  separate action of their own stay in the step list and get a `NOT PERFORMED`
+  line where the run reaches them, never silently skipped. Each step emits one line
   at INFO — `step 3/9 Requirements discovery and baseline (SRS-SEC-003
   activity 1): OK — …; next: step 4/9 …; no action needed` — naming the step,
   its outcome and the next step, the required intervention, or (for a step
@@ -338,7 +358,7 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   sanitised evidence names get a numeric suffix so the manifest has no
   duplicate ids, and a run directory ends with a `COMPLETE` marker (run id +
   manifest SHA-256) written last and only when every output was written;
-  `Report` (schema 3.3, #158/#160/#161/#162) with run id, manifest, per-spec evidence ids and
+  `Report` (schema 3.4, #158/#160/#161/#162/#163) with run id, manifest, per-spec evidence ids and
   workload type, specification and requirement counts (cancelled and
   not-supported counted apart), and
   provenance (SRS-DATA-001/003) carrying the SQT build stamp (`sqt_version`:
@@ -357,9 +377,11 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   why, #160) are serialized when present and printed in the PDF; a failed evidence or
   output write is an infrastructure failure collected in
   `summary.output_errors`, which fails the gate (exit 1, or 2 if interrupted)
-  while the remaining outputs are still written (#157); JSON + PDF (`printpdf`,
-  long lines word-wrapped) + terminal outputs; dual-audience traceability
-  matrix (schema 3.1) built from the report and the requirement set as the
+  while the remaining outputs are still written (#157); the optional
+  `api_coverage` section when an API profile is configured (SRS-FUNC-023,
+  #163); JSON + PDF (`printpdf`, long lines word-wrapped) + terminal outputs;
+  dual-audience traceability
+  matrix (schema 3.2) built from the report and the requirement set as the
   union of declared requirements and result UIDs — `unclassified` and
   `project_declared` rows included, a compliant-by-declaration requirement's
   spec results shown and a `FAIL` counted, per-requirement constraint values
@@ -631,13 +653,15 @@ and the Runner-declared concurrency bound, SRS-FUNC-014/015 and the closed
 instrumentation set, LLR-DER-004 and instrumentation refusal).
 
 **SQT-SW-1 requirements without a test yet** (the fulfilment matrix lists them on
-in every CI run): FUNC-014, FUNC-023. Among them:
-- API-profile qualification: SRS-FUNC-021 (declared API profile, its stable
-  identifier, spec `exercises` validation, evidence/profile copy, report
-  provenance and QDP) is implemented and tested (#161) and so is SRS-FUNC-022
-  (the representative workload set, config selection, load/execute/valid
-  triple, report section and exit code, #162); the coverage report section
-  (SRS-FUNC-023) is still open (target design in `ARCHITECTURE.md` §4.7).
+in every CI run): FUNC-014. Among them:
+- API-profile qualification is implemented and tested: SRS-FUNC-021 (declared
+  API profile, its stable identifier, spec `exercises` validation,
+  evidence/profile copy, report provenance and QDP, #161), SRS-FUNC-022 (the
+  representative workload set, config selection, load/execute/valid triple,
+  report section and exit code, #162) and SRS-FUNC-023 (the `api_coverage`
+  section in `report.json`, the traceability matrix, the PDF and the terminal
+  summary, with `not_declared`/`declared_not_executed` reasons, blocked runs
+  and no gating, #163).
 - Triggering verification activities through the Runner API (SRS-FUNC-014/015):
   needs a contract change.
 - Closed metric/constraint vocabulary versus SRS-FUNC-006(a): decided to open the
@@ -835,7 +859,7 @@ resubmits outside `retry_max`, bounded by `job_safety_timeout_secs`; a broken or
 timed-out measurement tool leaves its metrics `null` and a `tool_errors` entry
 (the job completes, `TOOL_ERROR` is removed) and a constraint on such a metric
 fails naming the tool and reason, with `tool_errors` per spec in report.json and
-the PDF (report schema 3.3); a missing configured docs directory answers 503
+the PDF (report schema 3.4); a missing configured docs directory answers 503
 `DOCS_UNAVAILABLE` (valid 200 empty list unchanged) and stops run and preflight
 with a clear message before any job, writing the blocked-run report (exit 1);
 and the contract text now states the Reporter's default 8 jobs in flight, the

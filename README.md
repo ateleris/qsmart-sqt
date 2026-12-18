@@ -172,6 +172,32 @@ constraints fail, fails the run (exit 1) like a failing specification. The
 built-in workloads declare no `exercises`; `extra` workloads may declare them
 with the same validation as specifications.
 
+When an API profile is configured, the run also reports **API-profile
+coverage** (SRS-FUNC-023): an `api_coverage` section in `report.json` (schema
+3.4) and in `traceability.json`/`traceability.txt` (schema 3.2), and a section
+in the PDF and the terminal summary. It lists every profile element in profile
+order with one of:
+
+- `exercised: true`, an aggregate `outcome` and the `exercised_by` items — each
+  specification (requirement UID) or workload (`workload_id`) that declares the
+  element in `exercises` was executed, with its outcome (`PASS`, `FAIL`,
+  `INFRA_ERROR`, `NOT_SUPPORTED` or `CANCELLED`);
+- `exercised: false`, with `not_exercised_reason`: `not_declared` ("not declared
+  by any specification or workload") or `declared_not_executed` ("declared but
+  not executed (blocked/cancelled/skipped)"), and the `declared_by` items that
+  named it without running.
+
+The element's aggregate outcome uses the traceability ranking: `FAIL` >
+`INFRA_ERROR` > `NOT_SUPPORTED` > `CANCELLED` > `PASS`. The section carries
+`elements_total`, `exercised` and `not_exercised` counts. Without a configured
+profile the section is absent; a blocked run (version gate, pre-flight, docs
+unavailable) still writes it, with every declared element `declared_not_executed`
+or `not_declared`. Coverage is reported, never gated: the exit code still
+depends only on the specification, workload and output outcomes (AD-028). With
+the example configuration (`examples/sqt-reporter.example.yaml`), the example
+specifications exercise `load_model`, `run_inference` and `get_output`, while
+`free_model` is reported as not declared.
+
 The configuration (`sqt-reporter.yaml`), test specification (`*.sqt.yaml`), API
 profile and workload formats have JSON Schemas (draft 2020-12) with
 descriptions, units, defaults, allowed values and the loader's bounds
@@ -245,11 +271,13 @@ The steps are the activities of SRS-SEC-003: configuration and specifications,
 Runner contract version check, requirements discovery and baseline,
 specification coverage check, job execution and measurement, external
 verification-activity triggering, API-profile qualification, constraint
-evaluation, and report/evidence/traceability/QDP. The two activities the SQT
-does not perform yet — triggering verification activities and API-profile
-qualification (the declared API profile itself is accepted and recorded, but
-the workload set runs, but the API-profile coverage report is pending) — are
-named as `NOT PERFORMED` where a run reaches them.
+evaluation, and report/evidence/traceability/QDP. Triggering verification
+activities through the Runner API is not performed yet and is named
+`NOT PERFORMED` where a run reaches it. The API-profile work is reported through
+its own outputs — the declared profile in the provenance, the workloads in the
+`workloads` section and the coverage in the `api_coverage` section — and the
+step itself has no separate action to perform, so it is also named
+`NOT PERFORMED`.
 
 A blocked step says why the run stopped and names the intervention: a coverage
 check lists the requirement UIDs that need a specification; a failed job points

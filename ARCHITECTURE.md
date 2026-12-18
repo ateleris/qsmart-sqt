@@ -1197,8 +1197,8 @@ different verification modes.
 
 *Design for SQT-SW-1 (SRS-FUNC-021 to SRS-FUNC-023; ADD components C-ORC-02,
 C-ORC-04, C-ORC-07, C-ORC-08 and LLR-035). SRS-FUNC-021 (the declared API
-profile) is implemented (#161) and so is SRS-FUNC-022 (the generic workload
-set, #162); the coverage report (SRS-FUNC-023) is not implemented yet.*
+profile, #161), SRS-FUNC-022 (the generic workload set, #162) and SRS-FUNC-023
+(the API-profile coverage report, #163) are implemented.*
 
 The SQT qualifies the ML-L against a **declared API profile**: the API elements
 inside the qualification boundary. The SQT does not select the API or its elements
@@ -1246,11 +1246,26 @@ APCO, WP100).
 - **Declared elements**: a workload file (in `workloads.extra`) may list the
   profile elements it exercises, validated like a specification's `exercises`;
   the built-in workloads declare none because the profile is project-specific.
-- **Coverage report** (SRS-FUNC-023): the Reporter relates the workload outcomes to
-  the profile and reports every element as *exercised* — with the outcomes of the
-  workloads exercising it — or *not exercised*. A coverage gap is reported, not
-  failed: the exit code stays governed by the specification outcomes (SRS-OPS-001,
-  AD-028).
+- **Coverage report** (SRS-FUNC-023): the Reporter relates the run's results to
+  the declared profile and reports every element, in profile order, in an
+  `api_coverage` section of `report.json` (schema 3.4) and of
+  `traceability.json`/`traceability.txt` (schema 3.2), and in the PDF and the
+  terminal summary: `elements_total`, `exercised` and `not_exercised` counts,
+  and per element `exercised: true` with an aggregate `outcome` and the
+  `exercised_by` items — each specification (requirement UID) or workload
+  (`workload_id`) that declares the element in `exercises` and was executed,
+  with its outcome (`PASS`, `FAIL`, `INFRA_ERROR`, `NOT_SUPPORTED`,
+  `CANCELLED`) — or `exercised: false` with `not_exercised_reason`
+  `not_declared` ("not declared by any specification or workload") or
+  `declared_not_executed` ("declared but not executed
+  (blocked/cancelled/skipped)") and the `declared_by` items. An item was
+  executed unless it was cancelled, blocked or skipped; a requirement UID with
+  several specification results is one item. The aggregate outcome uses the
+  traceability ranking: `FAIL` > `INFRA_ERROR` > `NOT_SUPPORTED` > `CANCELLED`
+  > `PASS`. Without a configured profile the section is absent; a blocked run
+  (version gate, pre-flight, docs unavailable) still writes it. A coverage gap
+  is reported, not failed: the exit code stays governed by the specification,
+  workload and output outcomes (SRS-OPS-001, AD-028).
 
 ---
 
@@ -2729,7 +2744,7 @@ copy never prevents the artefacts in the run directory from being written (#157)
 
 ```text
 <report.output_dir>/runs/<run_id>/       run_id = UTC timestamp, e.g. 20261022T101530123Z
-    report.json                          run report, schema 3.3 (SRS-FUNC-009)
+    report.json                          run report, schema 3.4 (SRS-FUNC-009)
     report.pdf
     traceability.json, traceability.txt  always: union of the Runner baseline and
                                          project results, or project_declared
@@ -2792,8 +2807,10 @@ responses received so far and the manifest are still written.
   profile's `name`, `version`, `id` and `element_count` when one is configured —
   SRS-DATA-003, SRS-FUNC-021), the
   `interrupted` flag (SRS-OPS-008), `summary.output_errors` when a write
-  failed (#157), and per-spec `tool_errors` when a measurement tool could not
-  measure (#160). An `INFRA_ERROR` or `CANCELLED` specification reports one
+  failed (#157), per-spec `tool_errors` when a measurement tool could not
+  measure (#160), the workload results when workloads are configured
+  (SRS-FUNC-022), and the API-profile coverage section when an API profile is
+  configured (SRS-FUNC-023). An `INFRA_ERROR` or `CANCELLED` specification reports one
   outcome per declared constraint (metric, operator, threshold, outcome kind,
   message) instead of a synthetic `infra` row (SRS-FUNC-009, #158). The
   always-empty `target.binary` field is gone: the contract carries no binary
@@ -2811,7 +2828,8 @@ responses received so far and the manifest are still written.
   included. 3.1 adds the optional `provenance.api_profile` record
   (SRS-FUNC-021). 3.2 adds the optional per-spec `tool_errors` list (#160).
   3.3 adds the optional `workloads` section and the `summary.workloads_*`
-  counts (SRS-FUNC-022). The
+  counts (SRS-FUNC-022). 3.4 adds the optional `api_coverage` section
+  (SRS-FUNC-023). The
   per-spec outcome evidence files carry the same
   version
 
@@ -2850,13 +2868,17 @@ responses received so far and the manifest are still written.
 - `traceability.json` carries its own `schema_version` (3.0, #158: the new
   `unclassified` and `project_declared` status values are not additive to a
   closed enum, so it is a major bump; 3.1 adds the optional
-  `provenance.api_profile` record, SRS-FUNC-021); the summary counts a cancelled,
-  not-supported, unclassified or project-declared requirement apart
+  `provenance.api_profile` record, SRS-FUNC-021; 3.2 adds the optional
+  `api_coverage` section, SRS-FUNC-023); the summary counts a cancelled,
+  not-supported, unclassified or project-declared requirement apart. Both
+  representations carry the coverage facts, rendered from the same fact set.
 
 #### Terminal Summary
 - Printed at the end of every run: per-spec PASS / FAIL / NOT_SUPPORTED / CANCELLED / INFRA_ERROR with counts
   and evidence location (SRS-OPS-003); the declared API profile and its id are
-  shown when one is configured (SRS-FUNC-021); failed output writes are listed
+  shown when one is configured (SRS-FUNC-021); the workload results
+  (SRS-FUNC-022) and the API-coverage section (SRS-FUNC-023) follow when
+  configured; failed output writes are listed
   below the counts, and writing to a closed stdout (`EPIPE`, e.g. `| head`) is
   ignored so the exit code stays 0/1/2 (#157)
 
@@ -2868,10 +2890,14 @@ responses received so far and the manifest are still written.
   (#157)
 
 #### API-profile coverage (SQT-SW-1)
-- Per declared profile element: exercised, with the outcomes of the workloads
-  exercising it, or not exercised (SRS-FUNC-023, ADD LLR-035, §4.7). Not
-  implemented yet (the declared profile itself is recorded since #161; the
-  coverage section is the later task).
+- Per declared profile element, in profile order: `exercised: true` with the
+  aggregate outcome and the `exercised_by` specifications and workloads with
+  their outcomes, or `exercised: false` with `not_exercised_reason`
+  (`not_declared` or `declared_not_executed`) and the `declared_by` items
+  (SRS-FUNC-023, ADD LLR-035, §4.7). Carried in `report.json`'s
+  `api_coverage` section (schema 3.4), in `traceability.json`/`traceability.txt`
+  (schema 3.2) and in the PDF and terminal summary; absent without a configured
+  profile; present in a blocked run; never changes the exit code.
 
 > **HTML report**: not implemented. It is a possible future developer-facing
 > output; it is not an SRS requirement and no code path emits it today. Earlier
@@ -2945,7 +2971,7 @@ it (§9.1, §9.4).
 
 ```
 Validation Report - Klepsydra AI ML-L v1.0.0
-schema_version: 3.3
+schema_version: 3.4
 ═══════════════════════════════════════════════════════════════
 
 Provenance (SRS-DATA-003):

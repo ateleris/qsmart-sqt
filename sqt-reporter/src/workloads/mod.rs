@@ -85,6 +85,10 @@ pub struct Workload {
 /// Result of one workload: the load/execute/valid triple, its constraint
 /// outcomes and the evidence behind it (SRS-FUNC-022).
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the load/execute/valid triple, passed and whether the run executed the workload are the separate facts SRS-FUNC-022 and SRS-FUNC-023 record"
+)]
 pub struct WorkloadResult {
     /// The workload.
     pub workload: Workload,
@@ -105,6 +109,16 @@ pub struct WorkloadResult {
     /// Why the triple is not all true, or the Runner's error, when there is
     /// one.
     pub message: Option<String>,
+    /// Outcome class of the workload (SRS-FUNC-023): `Pass`, `Fail`,
+    /// `NotSupported`, `InfraError` or `Cancelled`.
+    pub outcome_kind: crate::report::OutcomeKind,
+    /// `true` when the run executed the workload (its job was submitted and
+    /// evaluated), even if the binary, the Runner or a constraint failed.
+    /// `false` when the run stopped before evaluation (blocked), a
+    /// termination signal skipped its job, or its job was cancelled on the
+    /// Runner: such a workload declares API-profile elements without
+    /// exercising them (SRS-FUNC-023).
+    pub executed_by_run: bool,
 }
 
 impl WorkloadResult {
@@ -536,6 +550,8 @@ mod tests {
             }],
             evidence: Vec::new(),
             message: None,
+            outcome_kind: crate::report::OutcomeKind::Pass,
+            executed_by_run: true,
         };
         assert!(passing(true, true, true).passed());
         assert!(!passing(false, true, true).passed());

@@ -9,9 +9,13 @@ project:
   version: "1.0.0"
 
 # Optional declared API profile (SRS-FUNC-021). Relative to this file, like the
-# spec files. When set, specs may declare `exercises: [element ids]` naming
-# elements of this profile; the profile and its stable id are recorded in the
-# evidence and the report of every run.
+# spec files. When set, specs and extra workloads may declare `exercises:
+# [element ids]` naming elements of this profile; the profile and its stable id
+# are recorded in the evidence and the report of every run, and the report gains
+# an `api_coverage` section saying which elements the run exercised and which
+# not (SRS-FUNC-023). With this example profile and the example specs below,
+# load_model, run_inference and get_output are exercised and free_model is
+# reported as not declared.
 api_profile: ./api-profile.yaml
 
 # Representative workloads (SRS-FUNC-022). Absent = none. `builtin: all` runs
