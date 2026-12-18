@@ -171,6 +171,28 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   `timeout_secs: 0` or above the maximum and an out-of-range `repetitions` are
   400, and an instrumentation the backend cannot provide is 400 (SRS-FUNC-005,
   SRS-REL-003).
+- **Job lifecycle, shutdown and health (#148).** Every outbound call has a
+  timeout: Docker queries, kills and removes (10 s), container runs (their own
+  timeout and the job's cancel flag on a 100 ms poll), and SonarQube HTTP
+  calls (connect 5 s, request 10 s by default, configurable and capped by the
+  job's deadline; the job's cancel flag is checked while waiting). Containers
+  are named deterministically per job (`sqt-<job id>-<n>`) and carry the
+  `sqt.runner=<workspace path>` label; on cancel, timeout or failure the
+  container is killed and `docker rm -f` is retried briefly by name, so a
+  cancel during create leaves no orphan, and `docker kill`/`rm` errors are
+  logged. The execution permit is released only after workspace cleanup. Every
+  cancellation window ends `cancelled` (during workspace creation, in an
+  instrumentation tool after a failed primary run, or on a failure before the
+  result is stored); a complete result wins over a cancel that arrives after
+  completion (the cancel is too late, and a finished job is left as it is).
+  SIGTERM/SIGINT stops accepting jobs, stops the dispatcher (further
+  submissions are 500 `INTERNAL_ERROR`), marks queued jobs `cancelled`, sets
+  the running job's cancel flag, waits at most 30 s for cleanup and exits 0.
+  Startup removes this Runner's leftover `sqt-*` containers (by label) and
+  stale workspace directories. `GET /api/v1/health` re-checks the backend:
+  Docker is asked at most every 10 s (`docker info`, 3 s bound), and a missing
+  run image makes it `degraded`; a job submitted without a run image is 400
+  `VALIDATION_ERROR`.
 - **Config** (`config.rs`): `backend:` discriminant + `docker:` section (tools +
   optional build step + `container` limits), `binary`, `workspace`,
   `max_finished_jobs`, `max_queued_jobs`, `max_timeout_secs`, `output_limits`,
@@ -308,6 +330,16 @@ the token is trimmed and compared in constant time, the real router is tested
 route by route, `--host` takes an IPv6 address, a blank `target_id` and
 `hardware.cores: 0` are refused, the docs scan follows symlinks and matches
 `.SDOC`, and the TLS certificate is checked for expiry and reloaded on `SIGHUP`.
+
+**Runner job lifecycle (#148).** Timeouts on every outbound call, deterministic
+container names and a `sqt.runner` label, bounded kill/remove with logged
+errors, graceful SIGTERM/SIGINT shutdown with a 30 s grace period, startup
+sweep of this Runner's leftover containers and stale workspaces, the permit
+released after cleanup, cancellation-window state-machine tests, and `/health`
+re-checking Docker (cached 10 s) and the run image. Residual: a job that
+outlasts the shutdown grace period (or a `SIGKILL`ed Runner) leaves its
+container and workspace for the next start's sweep; the Runner does not
+supervise itself.
 Open: the Runner reads the bearer token from an environment variable only (there
 is no token-file config key); `--host`/`--port` are bind-address flags, not
 config fields; only the certificate's expiry (`notAfter`) is checked — a

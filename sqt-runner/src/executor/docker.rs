@@ -51,6 +51,8 @@ pub struct DockerExecutor {
     static_cache: AnalysisCache<i64>,
     /// `SonarQube`'s `(critical, major)` counts per binary (#105).
     sonar_cache: AnalysisCache<(i64, i64)>,
+    /// Last Docker readiness check of `/health`, with the time it ran (#148).
+    health_cache: std::sync::Mutex<Option<(Instant, std::result::Result<(), String>)>>,
 }
 
 /// Canonicalise a client-supplied job `input` path and check that it lies under
@@ -103,6 +105,14 @@ pub fn resolve_input_path(input: &str, allowed_dirs: &[PathBuf]) -> Result<PathB
 /// slow; static analysis runs once per binary anyway (#105).
 const TOOL_TIMEOUT: Duration = Duration::from_mins(10);
 
+/// How long `/health` reuses a Docker readiness check before asking the
+/// daemon again (#148).
+const HEALTH_CHECK_TTL: Duration = Duration::from_secs(10);
+
+/// How long the `/health` Docker check may take before Docker counts as
+/// unreachable (#148).
+const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Per-job state produced by `prepare` and consumed by the `run`/`teardown`
 /// phases. Exposed as `<DockerExecutor as LifecycleBackend>::Prepared`.
 pub struct Prepared {
@@ -152,6 +162,7 @@ impl DockerExecutor {
             toolchain_versions,
             static_cache: AnalysisCache::default(),
             sonar_cache: AnalysisCache::default(),
+            health_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -316,6 +327,15 @@ impl LifecycleBackend for DockerExecutor {
     }
 
     fn check_request(&self, request: &JobRequest) -> Result<()> {
+        // A Runner without a run image cannot run any job: refuse it at
+        // submission with 400 VALIDATION_ERROR instead of accepting a job
+        // that can only fail later (#148). `/health` reports such a Runner
+        // `degraded`.
+        if self.tool_config.run_image.is_none() {
+            anyhow::bail!(
+                "no run image is configured (docker.tools.run.image): this Runner cannot run jobs"
+            );
+        }
         instrumentation_plan(&request.instrumentation, self.tools())?;
         // A client-supplied input must not name a file outside the allowed
         // input directories (#145). Checked here, at submission, so a refused
@@ -324,6 +344,32 @@ impl LifecycleBackend for DockerExecutor {
             resolve_input_path(input, &self.allowed_input_dirs)?;
         }
         Ok(())
+    }
+
+    /// Backend readiness for `GET /api/v1/health` (#148): a run image must be
+    /// configured and the Docker daemon must answer. The daemon is asked again
+    /// once the cached answer is older than [`HEALTH_CHECK_TTL`], so a daemon
+    /// that goes away (or comes back) shows up without a restart.
+    fn health(&self) -> Result<()> {
+        if self.tool_config.run_image.is_none() {
+            anyhow::bail!(
+                "no run image is configured (docker.tools.run.image): this Runner cannot run jobs"
+            );
+        }
+        let now = Instant::now();
+        {
+            let cache = self.health_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((at, result)) = cache.as_ref()
+                && now.saturating_duration_since(*at) < HEALTH_CHECK_TTL
+            {
+                return result.clone().map_err(anyhow::Error::msg);
+            }
+        }
+        let result =
+            crate::docker::check_docker_timeout(HEALTH_CHECK_TIMEOUT).map_err(|e| format!("{e:#}"));
+        let mut cache = self.health_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *cache = Some((now, result.clone()));
+        result.map_err(anyhow::Error::msg)
     }
 
     /// The host paths of the Runner's configuration, which must not appear in
@@ -526,12 +572,20 @@ impl LifecycleBackend for DockerExecutor {
 
                 match self.sonar_cache.get_or_run(analysis_key.as_deref(), || {
                     tracing::info!(url = %url, project_key = %project_key, "querying sonarqube");
-                    sonarqube::collect(url, token, project_key)
+                    sonarqube::collect(
+                        url,
+                        token,
+                        project_key,
+                        config.sonar_connect_timeout,
+                        config.sonar_request_timeout,
+                        deadline,
+                    )
                 }) {
                     Ok((critical, major)) => {
                         tracing::info!(critical, major, "sonarqube complete");
                         Some((critical, major))
                     }
+                    Err(e) if crate::docker::is_cancelled_error(&e) => return Err(e),
                     Err(e) => {
                         tracing::warn!("sonarqube failed, skipping static metrics: {e:#}");
                         None
@@ -551,6 +605,7 @@ impl LifecycleBackend for DockerExecutor {
                     tracing::info!(warnings, "static_analysis complete");
                     Some(warnings)
                 }
+                Err(e) if crate::docker::is_cancelled_error(&e) => return Err(e),
                 Err(e) => {
                     tracing::warn!("static analysis failed: {e:#}");
                     None
@@ -680,6 +735,10 @@ fn instrumentation_tool<T>(
 ) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
+        // A cancel that arrived while the tool ran is never swallowed, even
+        // after a failed primary run where the tool's own error is only a
+        // warning (#148).
+        Err(e) if crate::docker::is_cancelled_error(&e) => Err(e),
         Err(e) if ran_ok => Err(ToolFailed { tool, message: format!("{e:#}") }.into()),
         Err(e) => {
             tracing::warn!("{tool} failed after a failed run, the job reports no figure: {e:#}");
@@ -1015,6 +1074,8 @@ mod tests {
                 coverage_image: None,
                 sonar_url: None,
                 sonar_token: None,
+                sonar_connect_timeout: Duration::from_secs(5),
+                sonar_request_timeout: Duration::from_secs(10),
                 static_image: None,
             },
             sqt_types::HardwareInfo::default(),
@@ -1279,5 +1340,55 @@ mod tests {
         let err = deadline_after(Duration::from_secs(u64::MAX)).expect_err("too large");
         assert!(format!("{err:#}").contains("too large"), "{err:#}");
         assert!(deadline_after(Duration::from_mins(1)).is_ok());
+    }
+
+    // --- Lifecycle: cancel propagation, health, missing run image (#148) ----
+
+    /// A cancel is never swallowed by the soft-fail path of an instrumentation
+    /// tool after a failed primary run (#148): the error stays `Cancelled` so
+    /// the job ends `cancelled`.
+    /// Verifies: SRS-OPS-008
+    #[test]
+    fn a_cancel_in_an_instrumentation_tool_after_a_failed_run_is_not_swallowed() {
+        let cancelled: Result<u64> = Err(crate::docker::Cancelled.into());
+        let err = instrumentation_tool(false, "valgrind", cancelled)
+            .expect_err("a cancelled tool must not be turned into a missing figure");
+        assert!(
+            super::super::job_error(&err).code == sqt_types::JobErrorCode::Cancelled,
+            "{err:#}"
+        );
+        // Without a cancel, a tool failing after a failed run stays a warning.
+        let broken = || -> Result<u64> { anyhow::bail!("no leak summary") };
+        assert!(instrumentation_tool(false, "valgrind", broken()).unwrap().is_none());
+    }
+
+    /// A Runner without a run image refuses jobs at submission with
+    /// `VALIDATION_ERROR` and reports itself not ready on `/health` (#148).
+    /// Verifies: SRS-REL-003, SRS-OPS-008
+    #[test]
+    fn a_missing_run_image_refuses_jobs_and_reports_not_ready() {
+        let executor = DockerExecutor::new(
+            make_config("/opt/bin/app", &[], crate::config::InputMode::Stdin),
+            None,
+            ToolConfig {
+                run_image: None,
+                valgrind_image: None,
+                coverage_image: None,
+                sonar_url: None,
+                sonar_token: None,
+                sonar_connect_timeout: Duration::from_secs(5),
+                sonar_request_timeout: Duration::from_secs(10),
+                static_image: None,
+            },
+            sqt_types::HardwareInfo::default(),
+            "test".into(),
+            std::collections::HashMap::new(),
+        );
+        let err = executor
+            .check_request(&request(1, None, MeasurementMode::Latency))
+            .expect_err("no run image: no job can run");
+        assert!(format!("{err:#}").contains("no run image"), "{err:#}");
+        let err = LifecycleBackend::health(&executor).expect_err("not ready without a run image");
+        assert!(format!("{err:#}").contains("no run image"), "{err:#}");
     }
 }

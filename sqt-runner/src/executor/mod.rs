@@ -195,6 +195,16 @@ pub trait ExecutionBackend: Send + Sync {
     /// queued, so a run never silently lacks a requested measurement (#54).
     fn check_request(&self, request: &JobRequest) -> Result<()>;
 
+    /// Operational readiness for `GET /api/v1/health` (#148): `Ok` when the
+    /// backend can run a job now, an error with the reason otherwise. A
+    /// failing backend check makes `/health` report `degraded`, never
+    /// `unhealthy`: the Runner itself is alive and answers. The Docker
+    /// backend re-checks the daemon, cached for a short while, and checks that
+    /// a run image is configured.
+    fn health(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Run a single job and return the collected metrics plus captured output.
     ///
     /// `workspace` is a per-job scratch directory owned by the caller. The
@@ -254,6 +264,45 @@ pub fn remove_workspace_with(
     }
 }
 
+/// Remove every leftover job workspace under `root` at startup (#148): a
+/// previous run that was killed before it could clean up leaves its per-job
+/// directories behind. Each entry that is a directory is removed through
+/// `remove` (the backend's own removal, which knows how to clear root-owned
+/// tool output); failures are logged, not fatal. Returns how many directories
+/// were removed. Stray files are left alone; the Runner only creates
+/// directories directly under the workspace root.
+pub fn sweep_stale_workspaces(root: &Path, mut remove: impl FnMut(&Path) -> Result<()>) -> usize {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "startup sweep: cannot read the workspace directory; stale workspaces are left"
+            );
+            return 0;
+        }
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        match remove(&path) {
+            Ok(()) => {
+                tracing::info!(workspace = %path.display(), "startup sweep: removed stale workspace");
+                removed += 1;
+            }
+            Err(e) => tracing::warn!(
+                workspace = %path.display(),
+                error = %format!("{e:#}"),
+                "startup sweep: could not remove a stale workspace"
+            ),
+        }
+    }
+    removed
+}
+
 /// Ergonomic, lifecycle-oriented backend trait — **implement this**, not
 /// [`ExecutionBackend`], when adding a backend.
 ///
@@ -288,6 +337,11 @@ pub trait LifecycleBackend: Send + Sync {
     /// See [`ExecutionBackend::check_request`]. Defaults to accepting every
     /// request; a backend that cannot provide every instrumentation overrides it.
     fn check_request(&self, _request: &JobRequest) -> Result<()> {
+        Ok(())
+    }
+
+    /// See [`ExecutionBackend::health`]. Defaults to ready.
+    fn health(&self) -> Result<()> {
         Ok(())
     }
 
@@ -330,6 +384,10 @@ impl<T: LifecycleBackend> ExecutionBackend for T {
 
     fn check_request(&self, request: &JobRequest) -> Result<()> {
         LifecycleBackend::check_request(self, request)
+    }
+
+    fn health(&self) -> Result<()> {
+        LifecycleBackend::health(self)
     }
 
     fn remove_workspace(&self, workspace: &Path) -> Result<()> {
@@ -425,5 +483,31 @@ mod tests {
             .expect_err("a workspace that stays must be reported");
         assert!(format!("{err:#}").contains("docker unavailable"), "{err:#}");
         unlock(&ws);
+    }
+
+    /// The startup sweep removes every leftover job workspace directory under
+    /// the workspace root and leaves stray files alone (#148).
+    /// Verifies: SRS-OPS-008
+    #[test]
+    fn the_startup_sweep_removes_stale_workspace_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("job-old-1")).unwrap();
+        std::fs::write(dir.path().join("job-old-1/evidence"), "x").unwrap();
+        std::fs::create_dir(dir.path().join("job-old-2")).unwrap();
+        std::fs::write(dir.path().join("not-a-workspace"), "keep me").unwrap();
+
+        let removed = sweep_stale_workspaces(dir.path(), |path| {
+            std::fs::remove_dir_all(path).map_err(Into::into)
+        });
+        assert_eq!(removed, 2);
+        assert!(!dir.path().join("job-old-1").exists());
+        assert!(!dir.path().join("job-old-2").exists());
+        assert!(dir.path().join("not-a-workspace").exists(), "a stray file is not a workspace");
+
+        // A failing removal is logged and does not stop the sweep of the rest.
+        std::fs::create_dir(dir.path().join("job-old-3")).unwrap();
+        let removed = sweep_stale_workspaces(dir.path(), |_| anyhow::bail!("docker unavailable"));
+        assert_eq!(removed, 0);
+        assert!(dir.path().join("job-old-3").exists());
     }
 }

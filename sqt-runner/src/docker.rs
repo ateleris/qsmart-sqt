@@ -11,7 +11,7 @@ use std::{
     fmt::Write as _,
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Output, Stdio},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -23,9 +23,40 @@ use std::{
 use anyhow::{Context, Result, bail};
 use uuid::Uuid;
 
+/// The Docker label that identifies the Runner a container belongs to (#148):
+/// the Runner writes its workspace path as the value, and the startup sweep
+/// removes only containers of this Runner, never another Runner's on the same
+/// host.
+pub const RUNNER_LABEL_KEY: &str = "sqt.runner";
+
+/// How long a `docker info`, `docker image inspect` or `docker ps` may take
+/// (#148).
+const DOCKER_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long `docker kill` or `docker rm -f` may take (#148).
+const DOCKER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many times `docker rm -f` is retried after a cancel or timeout, in case
+/// the daemon was still creating the container when its CLI was killed (#148).
+const REMOVE_ATTEMPTS: u32 = 3;
+
+/// Pause between the retries of `docker rm -f` (#148).
+const REMOVE_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+/// The job a blocking thread is executing: its cancellation flag and the
+/// deterministic prefix of the names of its containers (#63, #148).
+struct JobScope {
+    /// Set to cancel the job; its steps and its containers watch it.
+    cancel: Arc<AtomicBool>,
+    /// The part of a container name that identifies the job.
+    container_prefix: String,
+    /// The sequence number of the next container of this job.
+    next_container: u32,
+}
+
 thread_local! {
-    /// The cancellation flag of the job running on this thread, if any.
-    static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    /// The job running on this thread, if any.
+    static SCOPE: RefCell<Option<JobScope>> = const { RefCell::new(None) };
 }
 
 /// The job was cancelled (#63): [`run_container`] killed its container, or
@@ -42,26 +73,74 @@ impl std::fmt::Display for Cancelled {
 impl std::error::Error for Cancelled {}
 
 /// Run `f` with `flag` as the cancellation flag of every [`run_container`]
-/// call it makes on this thread. Setting the flag kills the container running
-/// and refuses to start another, so a job stops within a poll interval
-/// wherever it is, without every step taking the flag as an argument. A job
-/// runs all its steps on one blocking thread.
-pub fn with_cancel<T>(flag: Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
-    /// Clears the flag on the way out, also on a panic.
+/// call it makes on this thread, and `job_id` naming the containers this job
+/// starts, so the names are deterministic per job (#148) and a container
+/// created while a cancel arrives can be removed by name. Setting the flag
+/// kills the container running and refuses to start another, so a job stops
+/// within a poll interval wherever it is, without every step taking the flag
+/// as an argument. A job runs all its steps on one blocking thread. The scope
+/// ends when `f` returns, also on a panic.
+pub fn with_job<T>(flag: Arc<AtomicBool>, job_id: &str, f: impl FnOnce() -> T) -> T {
+    /// Clears the scope on the way out, also on a panic.
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            CANCEL.with(|c| c.borrow_mut().take());
+            SCOPE.with(|s| s.borrow_mut().take());
         }
     }
-    CANCEL.with(|c| *c.borrow_mut() = Some(flag));
+    SCOPE.with(|s| {
+        *s.borrow_mut() = Some(JobScope {
+            cancel: flag,
+            container_prefix: container_name_part(job_id),
+            next_container: 1,
+        });
+    });
     let _reset = Reset;
     f()
 }
 
 /// Whether the job running on this thread has been cancelled.
 pub(crate) fn cancelled() -> bool {
-    CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(Ordering::SeqCst)))
+    SCOPE.with(|s| s.borrow().as_ref().is_some_and(|scope| scope.cancel.load(Ordering::SeqCst)))
+}
+
+/// Whether `error` stopped a job because its cancellation flag was set (#148):
+/// [`Cancelled`] is in its error chain, or the job on this thread has been
+/// cancelled. Callers that fail softly (an optional tool, the static analyses)
+/// must not swallow such an error.
+pub(crate) fn is_cancelled_error(error: &anyhow::Error) -> bool {
+    cancelled() || error.chain().any(is_cancelled_cause)
+}
+
+/// Whether `cause` is a [`Cancelled`] error.
+fn is_cancelled_cause(cause: &(dyn std::error::Error + 'static)) -> bool {
+    cause.is::<Cancelled>()
+}
+
+/// The next container name: `sqt-<job id>-<n>` for the job on this thread,
+/// else a one-off `sqt-<uuid>` (e.g. a preflight check).
+fn next_container_name() -> String {
+    SCOPE.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some(scope) = s.as_mut() {
+            let n = scope.next_container;
+            scope.next_container = scope.next_container.saturating_add(1);
+            format!("sqt-{}-{n}", scope.container_prefix)
+        } else {
+            format!("sqt-{}", Uuid::new_v4().simple())
+        }
+    })
+}
+
+/// The part of a container name that identifies a job: its id with every
+/// character Docker does not allow in a name replaced by `_`.
+fn container_name_part(job_id: &str) -> String {
+    let sanitized: String = job_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(64)
+        .collect();
+    if sanitized.is_empty() { "job".to_string() } else { sanitized }
 }
 
 /// The isolation and resource limits of every tool container (#145).
@@ -85,11 +164,22 @@ pub struct ContainerSettings {
     pub pids_limit: u64,
     /// `--cpus` quota; `None` → no quota (the host's CPUs are the bound).
     pub cpus: Option<f64>,
+    /// The value of the `sqt.runner` label every container carries: the
+    /// Runner's workspace path, which identifies this Runner instance so the
+    /// startup sweep removes only its own leftover containers (#148).
+    pub runner_label: String,
 }
 
 impl Default for ContainerSettings {
     fn default() -> Self {
-        Self { network: "none".into(), user: None, memory_mb: 8192, pids_limit: 1024, cpus: None }
+        Self {
+            network: "none".into(),
+            user: None,
+            memory_mb: 8192,
+            pids_limit: 1024,
+            cpus: None,
+            runner_label: "default".into(),
+        }
     }
 }
 
@@ -114,6 +204,7 @@ pub fn configure_container(settings: ContainerSettings) {
         memory_mb = settings.memory_mb,
         pids_limit = settings.pids_limit,
         cpus = ?settings.cpus,
+        runner_label = %settings.runner_label,
         "container isolation and resource limits"
     );
     let _ = CONTAINER.set(settings);
@@ -132,6 +223,7 @@ impl From<&crate::config::ContainerConfig> for ContainerSettings {
             memory_mb: config.memory_mb,
             pids_limit: config.pids_limit,
             cpus: config.cpus,
+            runner_label: "default".into(),
         }
     }
 }
@@ -283,6 +375,8 @@ impl DockerRun {
     /// `--cpus` when one is configured (#145).
     pub fn docker_args(&self, name: &str, settings: &ContainerSettings) -> Vec<String> {
         let mut args: Vec<String> = vec!["run".into(), "--rm".into(), "--name".into(), name.into()];
+        args.push("--label".into());
+        args.push(format!("{RUNNER_LABEL_KEY}={}", settings.runner_label));
         args.push("--network".into());
         args.push(settings.network.clone());
         args.push("--cap-drop".into());
@@ -347,14 +441,15 @@ pub struct DockerOutput {
 ///
 /// Enforces the timeout by polling with `try_wait` and sending `docker kill`
 /// followed by `SIGKILL` to the CLI process when the deadline is exceeded.
-/// The same happens when the job is cancelled (see [`with_cancel`]); the error
+/// The same happens when the job is cancelled (see [`with_job`]); the error
 /// is then [`Cancelled`].
 pub fn run_container(spec: &DockerRun) -> Result<DockerOutput> {
     if cancelled() {
         return Err(Cancelled.into());
     }
-    // Stable name so we can kill the container by name on timeout.
-    let container_name = format!("sqt-{}", Uuid::new_v4().simple());
+    // Deterministic per job, so a container created while a cancel arrives
+    // can be removed by name (#148).
+    let container_name = next_container_name();
     let settings = container_settings();
     let args = spec.docker_args(&container_name, &settings);
 
@@ -402,7 +497,7 @@ pub fn run_container(spec: &DockerRun) -> Result<DockerOutput> {
             Ok(Some(status)) => break status.code().unwrap_or(-1),
             Ok(None) => {}
             Err(e) => {
-                kill_container(&container_name, &mut child);
+                stop_container(&container_name, &mut child);
                 let _ = out_thread.join();
                 let _ = err_thread.join();
                 return Err(e.into());
@@ -410,7 +505,7 @@ pub fn run_container(spec: &DockerRun) -> Result<DockerOutput> {
         }
         if cancelled() {
             tracing::info!(container = %container_name, "job cancelled, killing its container");
-            kill_container(&container_name, &mut child);
+            stop_container(&container_name, &mut child);
             let _ = out_thread.join();
             let _ = err_thread.join();
             return Err(Cancelled.into());
@@ -421,7 +516,7 @@ pub fn run_container(spec: &DockerRun) -> Result<DockerOutput> {
                 timeout_secs = spec.timeout.as_secs_f64(),
                 "container exceeded timeout, killing"
             );
-            kill_container(&container_name, &mut child);
+            stop_container(&container_name, &mut child);
             let _ = out_thread.join();
             let _ = err_thread.join();
             bail!(
@@ -609,14 +704,165 @@ fn preview(bytes: &[u8], max: usize) -> String {
     text
 }
 
-fn kill_container(container_name: &str, child: &mut std::process::Child) {
-    let _ = Command::new("docker")
-        .args(["kill", container_name])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
+/// Stop the container of a cancelled, timed-out or failed run and release its
+/// CLI process. `docker kill` and `docker rm -f` are each bounded by a timeout
+/// and their errors are logged, not ignored (#148).
+///
+/// A cancel that arrives while `docker run` is still creating the container
+/// may find no container yet; `docker rm -f` is retried briefly so the
+/// container the daemon goes on to create is removed once it exists, leaving
+/// no orphan behind.
+fn stop_container(container_name: &str, child: &mut Child) {
+    match docker_command(&["kill", container_name], DOCKER_STOP_TIMEOUT) {
+        Ok(out) if out.status.success() => {
+            tracing::info!(container = %container_name, "killed container");
+        }
+        Ok(out) => tracing::warn!(
+            container = %container_name,
+            error = %String::from_utf8_lossy(&out.stderr).trim(),
+            "docker kill failed"
+        ),
+        Err(e) => tracing::warn!(
+            container = %container_name,
+            error = %format!("{e:#}"),
+            "docker kill failed"
+        ),
+    }
     child.kill().ok();
-    child.wait().ok();
+    if let Err(e) = wait_child_bounded(child, DOCKER_STOP_TIMEOUT) {
+        tracing::warn!(
+            container = %container_name,
+            error = %format!("{e:#}"),
+            "the docker CLI process did not end"
+        );
+    }
+    remove_container(container_name);
+}
+
+/// `docker rm -f <name>`, bounded by a timeout, with a short retry loop for a
+/// container the daemon may still be creating (#148). Every failure is logged.
+fn remove_container(container_name: &str) {
+    for attempt in 1..=REMOVE_ATTEMPTS {
+        match docker_command(&["rm", "-f", container_name], DOCKER_STOP_TIMEOUT) {
+            Ok(out) if out.status.success() => {
+                tracing::info!(container = %container_name, attempt, "removed container");
+                return;
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if stderr.contains("No such container") {
+                    if attempt == REMOVE_ATTEMPTS {
+                        tracing::debug!(container = %container_name, "no container left to remove");
+                        return;
+                    }
+                    // The daemon may still be creating it: retry shortly.
+                    tracing::debug!(
+                        container = %container_name,
+                        attempt,
+                        "docker rm -f: no such container yet"
+                    );
+                } else {
+                    tracing::warn!(
+                        container = %container_name,
+                        attempt,
+                        error = %stderr.trim(),
+                        "docker rm -f failed"
+                    );
+                }
+            }
+            Err(e) => tracing::warn!(
+                container = %container_name,
+                attempt,
+                error = %format!("{e:#}"),
+                "docker rm -f failed"
+            ),
+        }
+        thread::sleep(REMOVE_RETRY_DELAY);
+    }
+}
+
+/// Wait for `child` to end, killing it once `timeout` elapses (#148).
+fn wait_child_bounded(child: &mut Child, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now().checked_add(timeout);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(e) => return Err(e.into()),
+        }
+        if deadline.is_none_or(|d| Instant::now() >= d) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("the process did not end within {:.1}s", timeout.as_secs_f64());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Run `docker <args>` with a time bound (#148): the output is drained on
+/// threads so the child never blocks on a full pipe; if it is still running
+/// when `timeout` elapses it is killed and an error is returned. Every Docker
+/// call the Runner makes goes through here or [`run_container`], so a hung
+/// daemon cannot hold a job slot or a startup check forever.
+fn docker_command(args: &[&str], timeout: Duration) -> Result<Output> {
+    command_with_timeout("docker", args, timeout)
+}
+
+/// Run `program <args>` with the bounds and output capture of
+/// [`docker_command`].
+fn command_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Result<Output> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to run `{program} {}`", args.join(" ")))?;
+    let out_pipe = child.stdout.take().expect("stdout was piped");
+    let err_pipe = child.stderr.take().expect("stderr was piped");
+    let out_thread = thread::spawn(move || read_all(out_pipe));
+    let err_thread = thread::spawn(move || read_all(err_pipe));
+    let deadline = Instant::now().checked_add(timeout);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // Do not wait for the reader threads: a descendant may still
+                // hold the pipe open, and this call must stay bounded (#148).
+                drop(out_thread);
+                drop(err_thread);
+                return Err(e)
+                    .with_context(|| format!("waiting for `{program} {}`", args.join(" ")));
+            }
+        }
+        if deadline.is_none_or(|d| Instant::now() >= d) {
+            let _ = child.kill();
+            let _ = child.wait();
+            // Bound the call even if a descendant keeps the pipe open: the
+            // readers end when it does and their output is not needed here.
+            drop(out_thread);
+            drop(err_thread);
+            bail!(
+                "`{program} {}` did not finish within {:.1}s",
+                args.join(" "),
+                timeout.as_secs_f64()
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(Output { status, stdout, stderr })
+}
+
+/// Read `pipe` to its end into a vector (a bounded Docker command's output).
+fn read_all(mut pipe: impl Read) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let _ = pipe.read_to_end(&mut bytes);
+    bytes
 }
 
 /// The names of the environment variables of a container, for logging. The
@@ -645,7 +891,7 @@ pub fn daemon_cpu_count() -> Option<u32> {
     static NCPU: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *NCPU.get_or_init(|| {
         let output =
-            Command::new("docker").args(["info", "--format", "{{.NCPU}}"]).output().ok()?;
+            docker_command(&["info", "--format", "{{.NCPU}}"], DOCKER_QUERY_TIMEOUT).ok()?;
         if !output.status.success() {
             return None;
         }
@@ -653,11 +899,16 @@ pub fn daemon_cpu_count() -> Option<u32> {
     })
 }
 
-/// Check that Docker is available and responding.
+/// Check that Docker is available and responding, within
+/// [`DOCKER_QUERY_TIMEOUT`].
 pub fn check_docker() -> Result<()> {
-    let output = Command::new("docker")
-        .args(["info", "--format", "{{.ServerVersion}}"])
-        .output()
+    check_docker_timeout(DOCKER_QUERY_TIMEOUT)
+}
+
+/// Check that Docker is available and responding, within `timeout` (#148).
+/// The `/health` probe uses a short bound; the preflight check a longer one.
+pub fn check_docker_timeout(timeout: Duration) -> Result<()> {
+    let output = docker_command(&["info", "--format", "{{.ServerVersion}}"], timeout)
         .context("failed to run `docker info` - is Docker installed?")?;
 
     if !output.status.success() {
@@ -672,17 +923,74 @@ pub fn check_docker() -> Result<()> {
 
 /// Check that a Docker image exists locally.
 pub fn check_image(image: &str) -> Result<()> {
-    let output = Command::new("docker")
-        .args(["image", "inspect", image])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
+    let output = docker_command(&["image", "inspect", image], DOCKER_QUERY_TIMEOUT)
         .context("failed to run `docker image inspect`")?;
 
     if !output.status.success() {
         bail!("Docker image '{image}' not found locally - build or pull it first");
     }
     Ok(())
+}
+
+/// The `docker ps` arguments selecting the leftover `sqt-*` containers of the
+/// Runner labelled `runner_label` (#148). The label keeps another Runner's
+/// containers on the same host out of the sweep.
+fn sweep_list_args(runner_label: &str) -> Vec<String> {
+    vec![
+        "ps".to_string(),
+        "-aq".to_string(),
+        "--filter".to_string(),
+        format!("label={RUNNER_LABEL_KEY}={runner_label}"),
+        "--filter".to_string(),
+        "name=^/sqt-".to_string(),
+    ]
+}
+
+/// Remove the leftover `sqt-*` containers of this Runner at startup, e.g.
+/// after a crash or a shutdown whose grace period ran out (#148). Only
+/// containers carrying this Runner's `sqt.runner` label are removed, so
+/// another Runner on the same host is not touched. Returns how many were
+/// removed; Docker errors are logged and not fatal (the Runner still starts).
+pub fn sweep_containers(runner_label: &str) -> usize {
+    let args = sweep_list_args(runner_label);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = match docker_command(&arg_refs, DOCKER_QUERY_TIMEOUT) {
+        Ok(output) if output.status.success() => output,
+        Ok(output) => {
+            tracing::warn!(
+                error = %String::from_utf8_lossy(&output.stderr).trim(),
+                "startup sweep: `docker ps` failed"
+            );
+            return 0;
+        }
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "startup sweep: `docker ps` failed");
+            return 0;
+        }
+    };
+    let mut removed = 0;
+    for id in String::from_utf8_lossy(&output.stdout).lines().map(str::trim) {
+        if id.is_empty() {
+            continue;
+        }
+        match docker_command(&["rm", "-f", id], DOCKER_STOP_TIMEOUT) {
+            Ok(out) if out.status.success() => {
+                tracing::info!(container = %id, "startup sweep: removed leftover container");
+                removed += 1;
+            }
+            Ok(out) => tracing::warn!(
+                container = %id,
+                error = %String::from_utf8_lossy(&out.stderr).trim(),
+                "startup sweep: `docker rm -f` failed"
+            ),
+            Err(e) => tracing::warn!(
+                container = %id,
+                error = %format!("{e:#}"),
+                "startup sweep: `docker rm -f` failed"
+            ),
+        }
+    }
+    removed
 }
 
 /// Check that a binary exists on the host and is executable inside the given
@@ -745,11 +1053,11 @@ mod tests {
             env: vec![],
         };
         let flag = Arc::new(AtomicBool::new(true));
-        let err = with_cancel(flag, || run_container(&spec)).err().expect("refused");
+        let err = with_job(flag, "job-test", || run_container(&spec)).err().expect("refused");
         assert!(err.is::<Cancelled>(), "{err:#}");
         assert!(!cancelled(), "the flag belongs to the scope only");
         let running = Arc::new(AtomicBool::new(false));
-        assert!(!with_cancel(running, cancelled));
+        assert!(!with_job(running, "job-test", cancelled));
     }
 
     fn spec_with(volumes: Vec<Mount>) -> DockerRun {
@@ -810,6 +1118,7 @@ mod tests {
             memory_mb: 16384,
             pids_limit: 256,
             cpus: Some(2.5),
+            runner_label: "default".into(),
         };
         let args = spec_with(vec![]).docker_args("sqt-1", &settings);
         assert_eq!(value_of(&args, "--network"), Some("bridge"));
@@ -941,5 +1250,86 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("4096"), "{message}");
         assert!(message.contains("stdout"), "{message}");
+    }
+
+    // --- Lifecycle: labels, names, bounded commands (#148) ------------------
+
+    /// Every container carries the `sqt.runner` label with this Runner's
+    /// identity, so the startup sweep can remove only its own containers and
+    /// another Runner on the same host is not touched (#148).
+    /// Verifies: SRS-OPS-008
+    #[test]
+    fn every_container_carries_the_runner_label() {
+        let settings = ContainerSettings {
+            runner_label: "/var/sqt/workspace".into(),
+            ..ContainerSettings::default()
+        };
+        let args = spec_with(vec![]).docker_args("sqt-job-1-1", &settings);
+        assert_eq!(args[0], "run");
+        assert_eq!(value_of(&args, "--label"), Some("sqt.runner=/var/sqt/workspace"), "{args:?}");
+    }
+
+    /// The startup sweep asks Docker only for `sqt-*` containers carrying this
+    /// Runner's label; the name prefix and the label are the only filters
+    /// (#148).
+    /// Verifies: SRS-OPS-008
+    #[test]
+    fn the_startup_sweep_selects_only_this_runners_sqt_containers() {
+        let args = sweep_list_args("/var/sqt/workspace");
+        assert_eq!(args[0], "ps");
+        assert!(args.contains(&"-aq".to_string()), "{args:?}");
+        let filters: Vec<&str> = args
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i > 0 && args[i - 1] == "--filter")
+            .map(|(_, a)| a.as_str())
+            .collect();
+        assert_eq!(filters, ["label=sqt.runner=/var/sqt/workspace", "name=^/sqt-"], "{args:?}");
+        // Another Runner's label is not named at all.
+        assert!(!args.iter().any(|a| a.contains("other-runner")));
+    }
+
+    /// Container names are deterministic per job (`sqt-<job id>-<n>`) and
+    /// restart with the sequence for each job, so a cancel during create can
+    /// remove the container by name (#148).
+    /// Verifies: SRS-OPS-008
+    #[test]
+    fn container_names_are_deterministic_per_job() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let names = with_job(flag.clone(), "job-abc-123", || {
+            (next_container_name(), next_container_name())
+        });
+        assert_eq!(names, ("sqt-job-abc-123-1".to_string(), "sqt-job-abc-123-2".to_string()));
+        // A new job scope starts again at 1.
+        assert_eq!(with_job(flag.clone(), "job-abc-123", next_container_name), "sqt-job-abc-123-1");
+        // Outside a job scope (a preflight check) the name is a one-off.
+        let one_off = next_container_name();
+        assert!(one_off.starts_with("sqt-") && one_off.len() > 8, "{one_off}");
+        // Characters Docker does not allow in a name are replaced.
+        assert_eq!(container_name_part("a/b c"), "a_b_c");
+        assert_eq!(container_name_part(""), "job");
+    }
+
+    /// A Docker command that does not finish is killed at its timeout and the
+    /// call returns an error instead of hanging (#148).
+    /// Verifies: SRS-RES-003
+    #[test]
+    fn a_command_that_does_not_finish_is_killed_at_its_timeout() {
+        let start = Instant::now();
+        let err = command_with_timeout("sh", &["-c", "exec sleep 5"], Duration::from_millis(100))
+            .expect_err("a hung command must time out");
+        assert!(format!("{err:#}").contains("did not finish within"), "{err:#}");
+        assert!(start.elapsed() < Duration::from_secs(2), "bounded, took {:?}", start.elapsed());
+
+        // A command that finishes is returned with its output and status.
+        let out = command_with_timeout(
+            "sh",
+            &["-c", "echo hello; echo oops >&2"],
+            Duration::from_secs(5),
+        )
+        .expect("a quick command finishes");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
+        assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "oops");
     }
 }

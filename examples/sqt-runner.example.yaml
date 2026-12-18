@@ -43,6 +43,12 @@ workspace: ./sqt-workspace           # evidence and tool output dir (default: /t
 # max_queued_jobs: 64                # accepted jobs that may wait for a slot, at least 1; a further submission is refused
 #                                    # (500 INTERNAL_ERROR — the contract defines no 429/503 for POST /api/v1/jobs)
 # max_timeout_secs: 86400            # largest timeout_secs a job may ask for (24 h); above it → 400 VALIDATION_ERROR
+# On SIGTERM/SIGINT the Runner stops accepting jobs, cancels the running job and
+# all queued jobs (they end `cancelled`), removes their containers and
+# workspaces within a grace period (30 s), and exits. On startup it sweeps its
+# own leftover `sqt-*` containers (labelled with its workspace path) and stale
+# workspace directories. `GET /api/v1/health` reports `degraded` when Docker is
+# unreachable (re-checked at most every 10 s) or no run image is configured.
 # output_limits:                     # captured container output (the pipes are always drained, excess is discarded)
 #   max_stdout_bytes: 67108864       # 64 MiB; stdout above this fails the job with EXECUTION_ERROR, message names the cap
 #   max_stderr_bytes: 16777216       # 16 MiB; stderr above this keeps first + last half with a "[truncated N bytes]" marker
@@ -68,6 +74,8 @@ docker:
     # sonarqube:                     # optional; enables static.critical_issues / static.major_issues
     #   url: http://sonarqube.local:9000
     #   token_env: SONAR_TOKEN       # default: SONAR_TOKEN
+    #   connect_timeout_secs: 5      # connect timeout of a query; default 5 s
+    #   request_timeout_secs: 10     # overall timeout of one request; default 10 s, capped by the job deadline
     # static_analysis:               # optional; enables static.warnings metric
     #   image: sqt-static:latest
 
