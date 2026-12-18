@@ -12,6 +12,8 @@
 //! entirely, so they neither need a test specification nor appear in the
 //! traceability matrix. The raw document stays preserved as evidence.
 
+use std::collections::HashSet;
+
 use anyhow::{Result, bail};
 use base64::Engine as _;
 use serde::Serialize;
@@ -62,6 +64,23 @@ pub struct RequirementSet {
     pub compliant_by_declaration: Vec<Requirement>,
     /// Requirements without a verification method.
     pub unclassified: Vec<Requirement>,
+    /// UIDs declared more than once across the documents. Each duplicate is
+    /// kept once in the classification above and recorded here, with a warning.
+    pub duplicate_uids: Vec<String>,
+}
+
+impl RequirementSet {
+    /// Number of distinct requirements in the set (duplicates counted once).
+    pub fn total(&self) -> usize {
+        self.testable.len() + self.compliant_by_declaration.len() + self.unclassified.len()
+    }
+
+    /// Whether the Runner declared no requirements at all. Empty discovery is
+    /// decided by the requirement count, not by the document count: a
+    /// document without `[REQUIREMENT]` blocks is an empty set too.
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
 }
 
 /// What a run obtained from the Runner's discovery operation (SRS-FUNC-018),
@@ -83,6 +102,10 @@ pub struct DiscoveryRecord {
     pub compliant_by_declaration: usize,
     /// Number of requirements without a verification method.
     pub unclassified: usize,
+    /// Requirement UIDs declared more than once across the documents; each
+    /// kept as one requirement in the baseline and the matrix.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub duplicate_uids: Vec<String>,
 }
 
 /// One document or attachment served by the Runner, preserved verbatim.
@@ -198,13 +221,14 @@ pub fn record_discovery(
         .collect();
 
     DiscoveryRecord {
-        status: if docs.documents.is_empty() { "empty" } else { "obtained" },
+        status: if req_set.is_empty() { "empty" } else { "obtained" },
         response_evidence_id,
         documents,
         attachments,
         testable: req_set.testable.len(),
         compliant_by_declaration: req_set.compliant_by_declaration.len(),
         unclassified: req_set.unclassified.len(),
+        duplicate_uids: req_set.duplicate_uids.clone(),
     }
 }
 
@@ -218,6 +242,8 @@ pub fn parse_requirements(docs: &DocsResponse) -> RequirementSet {
     let mut testable = Vec::new();
     let mut by_declaration = Vec::new();
     let mut unclassified = Vec::new();
+    let mut duplicate_uids = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut deleted = 0usize;
 
     for doc in &docs.documents {
@@ -227,6 +253,17 @@ pub fn parse_requirements(docs: &DocsResponse) -> RequirementSet {
             }
             if req.is_deleted() {
                 deleted += 1;
+                continue;
+            }
+            if !seen.insert(req.uid.clone()) {
+                if !duplicate_uids.contains(&req.uid) {
+                    tracing::warn!(
+                        uid = %req.uid,
+                        filename = %doc.filename,
+                        "duplicate requirement UID; keeping the first definition only"
+                    );
+                    duplicate_uids.push(req.uid.clone());
+                }
                 continue;
             }
             if req.is_testable() {
@@ -243,7 +280,12 @@ pub fn parse_requirements(docs: &DocsResponse) -> RequirementSet {
         tracing::info!(deleted, "skipped requirements with STATUS: Deleted");
     }
 
-    RequirementSet { testable, compliant_by_declaration: by_declaration, unclassified }
+    RequirementSet {
+        testable,
+        compliant_by_declaration: by_declaration,
+        unclassified,
+        duplicate_uids,
+    }
 }
 
 /// Parse `[REQUIREMENT]` blocks from a single `StrictDoc` document string.
@@ -631,6 +673,52 @@ VERIFICATION: Test
         let set = parse_requirements(&docs);
         assert_eq!(set.testable.len(), 1);
         assert_eq!(set.testable[0].uid, "CREQ-001");
+    }
+
+    /// Verifies: SRS-FUNC-018
+    #[test]
+    fn duplicate_requirement_uid_is_kept_once_and_recorded() {
+        let docs = DocsResponse {
+            documents: vec![
+                StrictdocDocument {
+                    filename: "srs-a.sdoc".into(),
+                    title: None,
+                    content: "[REQUIREMENT]\nUID: REQ-DUP\nTITLE: First\nVERIFICATION: Test\n"
+                        .into(),
+                },
+                StrictdocDocument {
+                    filename: "srs-b.sdoc".into(),
+                    title: None,
+                    content: "[REQUIREMENT]\nUID: REQ-DUP\nTITLE: Second\nVERIFICATION: Test\n"
+                        .into(),
+                },
+            ],
+            attachments: vec![],
+        };
+        let set = parse_requirements(&docs);
+        assert_eq!(set.total(), 1, "a duplicate UID is one requirement");
+        assert_eq!(set.testable.len(), 1);
+        assert_eq!(set.testable[0].title, "First", "the first definition wins");
+        assert_eq!(set.duplicate_uids, ["REQ-DUP"]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = EvidenceStore::new(crate::evidence::RunDir::create(dir.path()).unwrap())
+            .expect("evidence store");
+        let discovery = record_discovery(&docs, &set, None, &mut store);
+        assert_eq!(discovery.duplicate_uids, ["REQ-DUP"]);
+        assert_eq!(discovery.testable, 1);
+    }
+
+    /// Verifies: SRS-FUNC-018
+    #[test]
+    fn a_document_without_requirements_is_an_empty_requirement_set() {
+        let docs = make_docs("[DOCUMENT]\nTITLE: Empty\n");
+        let set = parse_requirements(&docs);
+        assert!(set.is_empty(), "empty set is decided by the requirement count");
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = EvidenceStore::new(crate::evidence::RunDir::create(dir.path()).unwrap())
+            .expect("evidence store");
+        let discovery = record_discovery(&docs, &set, None, &mut store);
+        assert_eq!(discovery.status, "empty");
     }
 
     /// Verifies: SRS-FUNC-018

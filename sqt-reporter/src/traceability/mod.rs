@@ -3,24 +3,86 @@
 
 //! Traceability matrix builder (T-053).
 //!
-//! Builds a traceability matrix from the baseline `RequirementSet` and `RunResult`,
-//! then writes it as both `traceability.json` and `traceability.txt`.
+//! Builds a traceability matrix from the run report and the declared
+//! `RequirementSet`, then writes it as both `traceability.json` and
+//! `traceability.txt` from one model (SRS-FUNC-010, SRS-DATA-002, SRS-DATA-003).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::Result;
 use serde::Serialize;
 
-/// How a Runner-declared requirement is covered in a run.
+use crate::baseline::{Requirement, RequirementSet};
+use crate::report::{OutcomeKind, Report, RunProvenance, SpecReport};
+
+/// Version of the traceability matrix format.
+///
+/// 2.0 was the previous schema. 3.0 is the major bump #158 forces: the
+/// `status` enum gains `unclassified` and `project_declared` (non-additive
+/// for a closed-enum consumer, the same rule that made the report 2.0), the
+/// matrix carries the run provenance (SRS-DATA-003), per-requirement
+/// constraint values (SRS-FUNC-010) and the per-specification measurement
+/// settings. The two representations are rendered from the same facts.
+pub const SCHEMA_VERSION: &str = "3.0";
+
+/// How a requirement is covered in a run.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TraceStatus {
     /// Covered by spec + job — outcome recorded.
     Tested,
-    /// Non-Test verification method; no job needed.
+    /// Non-Test verification method; no job needed. A specification the
+    /// project ran for the UID is shown too: `outcome`, evidence and
+    /// constraints are filled when results exist.
     CompliantByDeclaration,
     /// Testable but no spec matched.
     Uncovered,
+    /// Declared without a verification method (SRS-FUNC-018); listed, not
+    /// dropped, and filled when the project has a specification for it.
+    Unclassified,
+    /// A UID with results that the Runner did not declare: a project-declared
+    /// specification only (#158).
+    ProjectDeclared,
+}
+
+/// One evaluated constraint value of a requirement (SRS-FUNC-010).
+#[derive(Debug, Clone, Serialize)]
+pub struct TraceConstraint {
+    /// Wire name of the metric, e.g. `time.avg_ms`.
+    pub metric: String,
+    /// Comparison operator, e.g. `<=`.
+    pub operator: String,
+    /// Threshold of the constraint; `null` in JSON when nothing was measured.
+    pub expected: f64,
+    /// Measured value; `null` in JSON when nothing was measured.
+    pub actual: f64,
+    /// Unit of `actual` and `expected`, e.g. `ms`; empty for counts.
+    pub unit: String,
+    /// Outcome kind: `PASS`, `FAIL`, `INFRA_ERROR`, `NOT_SUPPORTED` or
+    /// `CANCELLED`.
+    pub outcome: String,
+    /// Human-readable result message.
+    pub message: String,
+}
+
+/// Measurement settings of one specification result of a requirement
+/// (SRS-IF-002, SRS-DATA-003).
+#[derive(Debug, Clone, Serialize)]
+pub struct TraceMeasurement {
+    /// Workload type the job ran.
+    pub workload_type: String,
+    /// Measured runs requested.
+    pub repetitions: u32,
+    /// Warm-up runs requested.
+    pub warmup_repetitions: u32,
+    /// `latency` or `throughput`.
+    pub mode: String,
+    /// Outcome kind of this specification result.
+    pub outcome: String,
+    /// Evidence ids of this specification result.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evidence_paths: Vec<String>,
 }
 
 /// One row of the traceability matrix (SRS-FUNC-010).
@@ -34,12 +96,18 @@ pub struct TraceEntry {
     pub status: TraceStatus,
     /// Verification methods from the requirement.
     pub verification_methods: Vec<String>,
-    /// `"PASS"`, `"FAIL"`, `"CANCELLED"`, `"NOT_SUPPORTED"`,
+    /// Combined outcome: `"PASS"`, `"FAIL"`, `"CANCELLED"`, `"NOT_SUPPORTED"`,
     /// `"INFRA_ERROR"`, or `None` when no result exists.
     pub outcome: Option<String>,
-    /// Evidence ids of the matching result: paths relative to the run
+    /// Evidence ids of the matching results: paths relative to the run
     /// directory, listed in `evidence/manifest.json`.
     pub evidence_paths: Vec<String>,
+    /// Values of the constraints evaluated for this requirement
+    /// (SRS-FUNC-010).
+    pub constraints: Vec<TraceConstraint>,
+    /// Measurement settings of each specification result of this requirement
+    /// (SRS-DATA-003).
+    pub measurements: Vec<TraceMeasurement>,
 }
 
 /// The traceability matrix of a run, written as JSON and text (SRS-DATA-002).
@@ -49,9 +117,11 @@ pub struct TraceabilityMatrix {
     pub schema_version: &'static str,
     /// Generation time, RFC 3339 UTC.
     pub generated_at: String,
+    /// Provenance: the same record as the report (SRS-DATA-003).
+    pub provenance: RunProvenance,
     /// Counts by coverage and outcome.
     pub summary: TraceSummary,
-    /// One row per requirement.
+    /// One row per requirement or project-declared result UID.
     pub entries: Vec<TraceEntry>,
 }
 
@@ -60,22 +130,39 @@ pub struct TraceabilityMatrix {
 pub struct TraceSummary {
     /// Requirements in the matrix.
     pub total: usize,
-    /// Requirements covered by a specification.
+    /// Requirements covered by a specification with results.
     pub tested: usize,
     /// Requirements compliant by declaration.
     pub compliant_by_declaration: usize,
     /// Testable requirements without a specification.
     pub uncovered: usize,
-    /// Tested requirements that passed.
+    /// Requirements declared without a verification method.
+    pub unclassified: usize,
+    /// Result UIDs the Runner did not declare (project-declared only).
+    pub project_declared: usize,
+    /// Rows whose combined outcome is `PASS`.
     pub pass: usize,
-    /// Tested requirements that failed.
+    /// Rows whose combined outcome is `FAIL`.
     pub fail: usize,
-    /// Tested requirements whose job hit an infrastructure error.
+    /// Rows whose combined outcome is `INFRA_ERROR`.
     pub infra_error: usize,
-    /// Tested requirements this Runner cannot measure (#103).
+    /// Rows this Runner cannot measure (#103).
     pub not_supported: usize,
-    /// Tested requirements whose job was cancelled on the Runner (#119).
+    /// Rows whose job was cancelled on the Runner (#119).
     pub cancelled: usize,
+}
+
+/// One label/value fact of the matrix (SRS-DATA-002). `path` is the dotted
+/// JSON field path, `label` the human-readable line label, and `value` the
+/// exact text both representations carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceFact {
+    /// Dotted JSON field path, e.g. `entries[0].constraints[0].metric`.
+    pub path: String,
+    /// Label in the text representation.
+    pub label: String,
+    /// Value carried by both representations.
+    pub value: String,
 }
 
 /// The outcome of a requirement from all its specification results: `FAIL`
@@ -102,81 +189,352 @@ pub fn combined_outcome(results: &[&crate::specs::SpecResult]) -> Option<&'stati
     }
 }
 
-/// Build a traceability matrix from baseline requirements and run results.
+/// Combined outcome of the report entries of one requirement, in the same
+/// ranking as [`combined_outcome`].
+fn combined_report_outcome(results: &[&SpecReport]) -> Option<String> {
+    if results.is_empty() {
+        None
+    } else if results.iter().any(|r| r.outcome_kind == OutcomeKind::Fail) {
+        Some("FAIL".to_owned())
+    } else if results.iter().any(|r| r.outcome_kind == OutcomeKind::InfraError) {
+        Some("INFRA_ERROR".to_owned())
+    } else if results.iter().any(|r| r.outcome_kind == OutcomeKind::NotSupported) {
+        Some("NOT_SUPPORTED".to_owned())
+    } else if results.iter().any(|r| r.outcome_kind == OutcomeKind::Cancelled) {
+        Some("CANCELLED".to_owned())
+    } else {
+        Some("PASS".to_owned())
+    }
+}
+
+/// Wire name of an outcome kind.
+fn outcome_name(kind: &OutcomeKind) -> String {
+    match kind {
+        OutcomeKind::Pass => "PASS",
+        OutcomeKind::Fail => "FAIL",
+        OutcomeKind::NotSupported => "NOT_SUPPORTED",
+        OutcomeKind::InfraError => "INFRA_ERROR",
+        OutcomeKind::Cancelled => "CANCELLED",
+    }
+    .to_owned()
+}
+
+/// Wire name of a measurement mode.
+fn mode_name(mode: &sqt_types::MeasurementMode) -> String {
+    match mode {
+        sqt_types::MeasurementMode::Latency => "latency",
+        sqt_types::MeasurementMode::Throughput => "throughput",
+    }
+    .to_owned()
+}
+
+/// Build one entry from its declared part and the report results for its UID.
+fn entry_for(
+    uid: String,
+    title: String,
+    status: TraceStatus,
+    verification_methods: Vec<String>,
+    results: &[&SpecReport],
+) -> TraceEntry {
+    let outcome = combined_report_outcome(results);
+    let evidence_paths = results.iter().flat_map(|r| r.evidence_ids.clone()).collect();
+    let constraints = results
+        .iter()
+        .flat_map(|r| {
+            r.outcomes.iter().map(|o| TraceConstraint {
+                metric: o.metric.clone(),
+                operator: o.operator.clone(),
+                expected: o.expected,
+                actual: o.actual,
+                unit: o.unit.clone(),
+                outcome: outcome_name(&o.outcome_kind),
+                message: o.message.clone(),
+            })
+        })
+        .collect();
+    let measurements = results
+        .iter()
+        .map(|r| TraceMeasurement {
+            workload_type: crate::report::workload_name(&r.target.workload_type).to_owned(),
+            repetitions: r.target.repetitions,
+            warmup_repetitions: r.target.warmup_repetitions,
+            mode: mode_name(&r.target.mode),
+            outcome: outcome_name(&r.outcome_kind),
+            evidence_paths: r.evidence_ids.clone(),
+        })
+        .collect();
+    TraceEntry {
+        uid,
+        title,
+        status,
+        verification_methods,
+        outcome,
+        evidence_paths,
+        constraints,
+        measurements,
+    }
+}
+
+/// Build a traceability matrix from the run report and the declared
+/// requirement set.
 ///
-/// - Testable requirements with a matching `SpecResult` → `Tested`
-/// - Compliant-by-declaration requirements → `CompliantByDeclaration`
-/// - Testable requirements with no matching spec → `Uncovered`
+/// The rows are the union of the declared requirements (`testable`,
+/// `compliant_by_declaration`, `unclassified`) and the UIDs that have results
+/// in the report (#158):
+///
+/// - a declared testable requirement with results → `Tested`, else `Uncovered`
+/// - a compliant-by-declaration requirement → `CompliantByDeclaration`, with
+///   its results, outcome and constraints shown when it has any
+/// - an unclassified requirement → `Unclassified`, with results shown when it
+///   has any (SRS-FUNC-018)
+/// - a result UID the Runner did not declare → `ProjectDeclared`
 ///
 /// A requirement with several results (a specification expanded per workload
-/// type, SRS-FUNC-019) gets the combined outcome of [`combined_outcome`] and
-/// the evidence of all of them.
-pub fn build(
-    req_set: &crate::baseline::RequirementSet,
-    run_result: &crate::specs::RunResult,
-    generated_at: &str,
-) -> TraceabilityMatrix {
+/// type, SRS-FUNC-019) gets the combined outcome of [`combined_outcome`], the
+/// evidence of all of them and all their constraint values.
+pub fn build(report: &Report, req_set: &RequirementSet) -> TraceabilityMatrix {
     let mut entries = Vec::new();
+    let mut declared: Vec<String> = Vec::new();
 
-    // Testable requirements — either Tested or Uncovered.
-    for req in &req_set.testable {
-        // A requirement can have several results: a specification expanded
-        // into one job per workload type (SRS-FUNC-019), or several files for
-        // one UID. The requirement passes only if every result passed; a
-        // failed constraint outranks an infrastructure error.
-        let results: Vec<_> =
-            run_result.results.iter().filter(|r| r.spec.requirement_uid == req.uid).collect();
-        let outcome = combined_outcome(&results).map(str::to_string);
-        let evidence: Vec<String> = results.iter().flat_map(|r| r.evidence.clone()).collect();
-        let status = if results.is_empty() { TraceStatus::Uncovered } else { TraceStatus::Tested };
-        entries.push(TraceEntry {
-            uid: req.uid.clone(),
-            title: req.title.clone(),
+    let mut push_declared = |req: &Requirement, base: TraceStatus, testable: bool| {
+        if declared.contains(&req.uid) {
+            return;
+        }
+        declared.push(req.uid.clone());
+        let results: Vec<&SpecReport> =
+            report.results.iter().filter(|r| r.requirement_uid == req.uid).collect();
+        let status = if testable && results.is_empty() { TraceStatus::Uncovered } else { base };
+        entries.push(entry_for(
+            req.uid.clone(),
+            req.title.clone(),
             status,
-            verification_methods: req.verification_methods.clone(),
-            outcome,
-            evidence_paths: evidence,
-        });
-    }
+            req.verification_methods.clone(),
+            &results,
+        ));
+    };
 
-    // Compliant-by-declaration requirements.
+    for req in &req_set.testable {
+        push_declared(req, TraceStatus::Tested, true);
+    }
     for req in &req_set.compliant_by_declaration {
-        entries.push(TraceEntry {
-            uid: req.uid.clone(),
-            title: req.title.clone(),
-            status: TraceStatus::CompliantByDeclaration,
-            verification_methods: req.verification_methods.clone(),
-            outcome: None,
-            evidence_paths: Vec::new(),
-        });
+        push_declared(req, TraceStatus::CompliantByDeclaration, false);
+    }
+    for req in &req_set.unclassified {
+        push_declared(req, TraceStatus::Unclassified, false);
     }
 
-    let total = entries.len();
-    let tested = entries.iter().filter(|e| e.status == TraceStatus::Tested).count();
-    let cbd = entries.iter().filter(|e| e.status == TraceStatus::CompliantByDeclaration).count();
-    let uncovered = entries.iter().filter(|e| e.status == TraceStatus::Uncovered).count();
-    let pass = entries.iter().filter(|e| e.outcome.as_deref() == Some("PASS")).count();
-    let fail = entries.iter().filter(|e| e.outcome.as_deref() == Some("FAIL")).count();
-    let infra = entries.iter().filter(|e| e.outcome.as_deref() == Some("INFRA_ERROR")).count();
-    let unsupported =
-        entries.iter().filter(|e| e.outcome.as_deref() == Some("NOT_SUPPORTED")).count();
-    let cancelled = entries.iter().filter(|e| e.outcome.as_deref() == Some("CANCELLED")).count();
+    // Result UIDs not declared by the Runner: project-declared specifications
+    // only (#158). One row per UID, in report order.
+    let mut seen_results: Vec<String> = Vec::new();
+    for r in &report.results {
+        let uid = r.requirement_uid.as_str();
+        if declared.iter().any(|d| d == uid) || seen_results.iter().any(|d| d == uid) {
+            continue;
+        }
+        seen_results.push(uid.to_owned());
+        let results: Vec<&SpecReport> =
+            report.results.iter().filter(|r| r.requirement_uid == uid).collect();
+        entries.push(entry_for(
+            uid.to_owned(),
+            String::new(),
+            TraceStatus::ProjectDeclared,
+            Vec::new(),
+            &results,
+        ));
+    }
+
+    let count_status =
+        |status: &TraceStatus| entries.iter().filter(|e| &e.status == status).count();
+    let count_outcome =
+        |outcome: &str| entries.iter().filter(|e| e.outcome.as_deref() == Some(outcome)).count();
 
     TraceabilityMatrix {
-        schema_version: "2.0",
-        generated_at: generated_at.to_string(),
+        schema_version: SCHEMA_VERSION,
+        generated_at: report.timestamp.clone(),
+        provenance: report.provenance.clone(),
         summary: TraceSummary {
-            total,
-            tested,
-            compliant_by_declaration: cbd,
-            uncovered,
-            pass,
-            fail,
-            infra_error: infra,
-            not_supported: unsupported,
-            cancelled,
+            total: entries.len(),
+            tested: count_status(&TraceStatus::Tested),
+            compliant_by_declaration: count_status(&TraceStatus::CompliantByDeclaration),
+            uncovered: count_status(&TraceStatus::Uncovered),
+            unclassified: count_status(&TraceStatus::Unclassified),
+            project_declared: count_status(&TraceStatus::ProjectDeclared),
+            pass: count_outcome("PASS"),
+            fail: count_outcome("FAIL"),
+            infra_error: count_outcome("INFRA_ERROR"),
+            not_supported: count_outcome("NOT_SUPPORTED"),
+            cancelled: count_outcome("CANCELLED"),
         },
         entries,
+    }
+}
+
+/// Render an `f64` the way JSON does, so the text and JSON representations
+/// carry the same facts: `null` for NaN, otherwise the JSON number.
+fn number_fact(value: f64) -> String {
+    if value.is_nan() {
+        "null".to_owned()
+    } else {
+        serde_json::to_string(&value).unwrap_or_else(|_| value.to_string())
+    }
+}
+
+impl TraceabilityMatrix {
+    /// The complete fact set of the matrix, shared by the JSON fields and the
+    /// text rendering (SRS-DATA-002). The JSON serialisation carries every
+    /// `path`; [`write_text`] prints every `label: value`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one projection lists every field of the matrix so the JSON and text cannot drift"
+    )]
+    pub fn facts(&self) -> Vec<TraceFact> {
+        let mut facts = Vec::new();
+        let mut push = |path: &str, label: &str, value: String| {
+            facts.push(TraceFact { path: path.to_owned(), label: label.to_owned(), value });
+        };
+
+        push("schema_version", "Schema version", self.schema_version.to_owned());
+        push("generated_at", "Generated", self.generated_at.clone());
+
+        let p = &self.provenance;
+        push("provenance.sqt_version", "SQT version", p.sqt_version.clone());
+        push("provenance.runner_version", "Runner version", p.runner_version.clone());
+        push("provenance.runner_target_id", "Runner target", p.runner_target_id.clone());
+        push("provenance.runner_os", "Runner OS", p.runner_os.clone());
+        let toolchain: BTreeMap<_, _> = p.runner_toolchain_versions.iter().collect();
+        for (key, value) in toolchain {
+            push(
+                &format!("provenance.runner_toolchain_versions.{key}"),
+                &format!("Toolchain {key}"),
+                value.clone(),
+            );
+        }
+        let c = &p.config_summary;
+        push("provenance.config_summary.project_name", "Project", c.project_name.clone());
+        push(
+            "provenance.config_summary.project_version",
+            "Project version",
+            c.project_version.clone(),
+        );
+        push("provenance.config_summary.runner_url", "Runner URL", c.runner_url.clone());
+        if let Some(token_env) = &c.token_env {
+            push("provenance.config_summary.token_env", "Token env", token_env.clone());
+        }
+        push(
+            "provenance.config_summary.max_concurrent_jobs",
+            "Max concurrent jobs",
+            c.max_concurrent_jobs.to_string(),
+        );
+        push(
+            "provenance.config_summary.max_concurrent_jobs_configured",
+            "Max concurrent jobs configured",
+            c.max_concurrent_jobs_configured.to_string(),
+        );
+        if let Some(bound) = c.runner_max_concurrent_jobs {
+            push(
+                "provenance.config_summary.runner_max_concurrent_jobs",
+                "Runner max concurrent jobs",
+                bound.to_string(),
+            );
+        }
+
+        let s = &self.summary;
+        for (path, label, value) in [
+            ("total", "Total", s.total),
+            ("tested", "Tested", s.tested),
+            ("compliant_by_declaration", "Compliant by declaration", s.compliant_by_declaration),
+            ("uncovered", "Uncovered", s.uncovered),
+            ("unclassified", "Unclassified", s.unclassified),
+            ("project_declared", "Project declared", s.project_declared),
+            ("pass", "PASS", s.pass),
+            ("fail", "FAIL", s.fail),
+            ("infra_error", "INFRA_ERROR", s.infra_error),
+            ("not_supported", "NOT_SUPPORTED", s.not_supported),
+            ("cancelled", "CANCELLED", s.cancelled),
+        ] {
+            push(&format!("summary.{path}"), label, value.to_string());
+        }
+
+        for (i, entry) in self.entries.iter().enumerate() {
+            let base = format!("entries[{i}]");
+            let prefix = format!("Entry {} ", entry.uid);
+            push(&format!("{base}.uid"), &format!("{prefix}UID"), entry.uid.clone());
+            push(&format!("{base}.title"), &format!("{prefix}title"), entry.title.clone());
+            let status = serde_json::to_value(&entry.status)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            push(&format!("{base}.status"), &format!("{prefix}status"), status);
+            for (j, method) in entry.verification_methods.iter().enumerate() {
+                push(
+                    &format!("{base}.verification_methods[{j}]"),
+                    &format!("{prefix}verification method"),
+                    method.clone(),
+                );
+            }
+            if let Some(outcome) = &entry.outcome {
+                push(&format!("{base}.outcome"), &format!("{prefix}outcome"), outcome.clone());
+            }
+            for (j, path) in entry.evidence_paths.iter().enumerate() {
+                push(
+                    &format!("{base}.evidence_paths[{j}]"),
+                    &format!("{prefix}evidence"),
+                    path.clone(),
+                );
+            }
+            for (j, m) in entry.measurements.iter().enumerate() {
+                let mbase = format!("{base}.measurements[{j}]");
+                let mprefix = format!("{prefix}measurement {}", j + 1);
+                push(
+                    &format!("{mbase}.workload_type"),
+                    &format!("{mprefix} workload"),
+                    m.workload_type.clone(),
+                );
+                push(
+                    &format!("{mbase}.repetitions"),
+                    &format!("{mprefix} repetitions"),
+                    m.repetitions.to_string(),
+                );
+                push(
+                    &format!("{mbase}.warmup_repetitions"),
+                    &format!("{mprefix} warmup repetitions"),
+                    m.warmup_repetitions.to_string(),
+                );
+                push(&format!("{mbase}.mode"), &format!("{mprefix} mode"), m.mode.clone());
+                push(&format!("{mbase}.outcome"), &format!("{mprefix} outcome"), m.outcome.clone());
+                for (k, path) in m.evidence_paths.iter().enumerate() {
+                    push(
+                        &format!("{mbase}.evidence_paths[{k}]"),
+                        &format!("{mprefix} evidence"),
+                        path.clone(),
+                    );
+                }
+            }
+            for (j, c) in entry.constraints.iter().enumerate() {
+                let cbase = format!("{base}.constraints[{j}]");
+                let cprefix = format!("{prefix}constraint {}", j + 1);
+                push(&format!("{cbase}.metric"), &format!("{cprefix} metric"), c.metric.clone());
+                push(
+                    &format!("{cbase}.operator"),
+                    &format!("{cprefix} operator"),
+                    c.operator.clone(),
+                );
+                push(
+                    &format!("{cbase}.expected"),
+                    &format!("{cprefix} expected"),
+                    number_fact(c.expected),
+                );
+                push(
+                    &format!("{cbase}.actual"),
+                    &format!("{cprefix} actual"),
+                    number_fact(c.actual),
+                );
+                push(&format!("{cbase}.unit"), &format!("{cprefix} unit"), c.unit.clone());
+                push(&format!("{cbase}.outcome"), &format!("{cprefix} outcome"), c.outcome.clone());
+                push(&format!("{cbase}.message"), &format!("{cprefix} message"), c.message.clone());
+            }
+        }
+        facts
     }
 }
 
@@ -194,7 +552,8 @@ pub fn write_json(matrix: &TraceabilityMatrix, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write human-readable traceability matrix as plain text.
+/// Write human-readable traceability matrix as plain text from the same fact
+/// set [`TraceabilityMatrix::facts`] the JSON carries (SRS-DATA-002).
 ///
 /// # Errors
 ///
@@ -206,31 +565,8 @@ pub fn write_text(matrix: &TraceabilityMatrix, path: &Path) -> Result<()> {
 
     let mut out = String::new();
     out.push_str("TRACEABILITY MATRIX\n");
-    writeln!(out, "Generated: {}", matrix.generated_at)?;
-    writeln!(
-        out,
-        "Total: {} | Tested: {} | Compliant-by-declaration: {} | Uncovered: {}",
-        matrix.summary.total,
-        matrix.summary.tested,
-        matrix.summary.compliant_by_declaration,
-        matrix.summary.uncovered
-    )?;
-    writeln!(
-        out,
-        "Results: PASS={} FAIL={} CANCELLED={} NOT_SUPPORTED={} INFRA_ERROR={}\n",
-        matrix.summary.pass,
-        matrix.summary.fail,
-        matrix.summary.cancelled,
-        matrix.summary.not_supported,
-        matrix.summary.infra_error
-    )?;
-    for entry in &matrix.entries {
-        let status = match entry.status {
-            TraceStatus::Tested => entry.outcome.as_deref().unwrap_or("UNTESTED"),
-            TraceStatus::CompliantByDeclaration => "COMPLIANT",
-            TraceStatus::Uncovered => "UNCOVERED",
-        };
-        writeln!(out, "[{status:12}] {} \u{2014} {}", entry.uid, entry.title)?;
+    for fact in matrix.facts() {
+        writeln!(out, "{}: {}", fact.label, fact.value)?;
     }
     crate::atomic::write(path, out.as_bytes())
         .with_context(|| format!("cannot write traceability matrix {}", path.display()))?;
@@ -242,6 +578,7 @@ pub fn write_text(matrix: &TraceabilityMatrix, path: &Path) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "constraint thresholds and measured test values are exact")]
 mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -250,12 +587,18 @@ mod tests {
     use crate::baseline::{Requirement, RequirementSet};
     use crate::constraint::{Constraint, ConstraintOutcome, Op};
     use crate::metrics::{Platform, Target};
-    use crate::specs::{RunResult, SpecResult, TestSpec};
+    use crate::report::{ConfigSummary, RunProvenance};
+    use crate::specs::{Measurement, RunResult, SpecResult, TestSpec};
 
     use super::*;
 
     fn empty_req_set() -> RequirementSet {
-        RequirementSet { testable: vec![], compliant_by_declaration: vec![], unclassified: vec![] }
+        RequirementSet {
+            testable: vec![],
+            compliant_by_declaration: vec![],
+            unclassified: vec![],
+            duplicate_uids: vec![],
+        }
     }
 
     fn empty_run_result() -> RunResult {
@@ -283,7 +626,6 @@ mod tests {
 
     fn make_target() -> Target {
         Target {
-            binary: PathBuf::from("/bin/app"),
             input: None,
             platform: Platform::Local,
             working_dir: PathBuf::from("."),
@@ -310,14 +652,43 @@ mod tests {
         }
     }
 
+    fn make_provenance() -> RunProvenance {
+        RunProvenance {
+            sqt_version: "0.1.0".to_string(),
+            runner_version: "0.2.0".to_string(),
+            runner_target_id: "gr740-leon4".to_string(),
+            runner_os: "linux".to_string(),
+            runner_toolchain_versions: HashMap::from([("gcc".to_string(), "12.3".to_string())]),
+            config_summary: ConfigSummary {
+                project_name: "SQT Test".to_string(),
+                project_version: "1.2.0".to_string(),
+                runner_url: "http://localhost:8080".to_string(),
+                token_env: Some("SQT_TOKEN".to_string()),
+                max_concurrent_jobs: 4,
+                max_concurrent_jobs_configured: 8,
+                runner_max_concurrent_jobs: Some(4),
+            },
+        }
+    }
+
+    fn report_from(run_result: &RunResult) -> Report {
+        Report::from_run_result(run_result, make_provenance())
+    }
+
+    fn with_result(uid: &str) -> RunResult {
+        let mut result = empty_run_result();
+        result.results.push(SpecResult::new(make_spec(uid), vec![passing_outcome()]));
+        result
+    }
+
     // -------------------------------------------------------------------------
 
     /// Verifies: SRS-FUNC-010
     #[test]
     fn build_empty_gives_empty_entries() {
         let req_set = empty_req_set();
-        let run_result = empty_run_result();
-        let matrix = build(&req_set, &run_result, "2026-01-01T00:00:00Z");
+        let report = report_from(&empty_run_result());
+        let matrix = build(&report, &req_set);
         assert!(matrix.entries.is_empty());
         assert_eq!(matrix.summary.total, 0);
         assert_eq!(matrix.summary.tested, 0);
@@ -332,17 +703,10 @@ mod tests {
             testable: vec![make_req("REQ-001", &["Test"])],
             compliant_by_declaration: vec![],
             unclassified: vec![],
+            duplicate_uids: vec![],
         };
-        let spec_result = SpecResult::new(make_spec("REQ-001"), vec![passing_outcome()]);
-        let run_result = RunResult {
-            results: vec![spec_result],
-            timestamp: "2026-01-01T00:00:00Z".to_string(),
-            config_version: "1.0.0".to_string(),
-            interrupted: false,
-            requirement_set: None,
-            discovery: None,
-        };
-        let matrix = build(&req_set, &run_result, "2026-01-01T00:00:00Z");
+        let report = report_from(&with_result("REQ-001"));
+        let matrix = build(&report, &req_set);
         assert_eq!(matrix.entries.len(), 1);
         let entry = &matrix.entries[0];
         assert_eq!(entry.uid, "REQ-001");
@@ -359,9 +723,10 @@ mod tests {
             testable: vec![make_req("REQ-002", &["Test"])],
             compliant_by_declaration: vec![],
             unclassified: vec![],
+            duplicate_uids: vec![],
         };
-        let run_result = empty_run_result();
-        let matrix = build(&req_set, &run_result, "2026-01-01T00:00:00Z");
+        let report = report_from(&empty_run_result());
+        let matrix = build(&report, &req_set);
         assert_eq!(matrix.entries.len(), 1);
         let entry = &matrix.entries[0];
         assert_eq!(entry.uid, "REQ-002");
@@ -378,9 +743,10 @@ mod tests {
             testable: vec![],
             compliant_by_declaration: vec![make_req("REQ-003", &["Analysis"])],
             unclassified: vec![],
+            duplicate_uids: vec![],
         };
-        let run_result = empty_run_result();
-        let matrix = build(&req_set, &run_result, "2026-01-01T00:00:00Z");
+        let report = report_from(&empty_run_result());
+        let matrix = build(&report, &req_set);
         assert_eq!(matrix.entries.len(), 1);
         let entry = &matrix.entries[0];
         assert_eq!(entry.uid, "REQ-003");
@@ -389,17 +755,217 @@ mod tests {
         assert_eq!(matrix.summary.compliant_by_declaration, 1);
     }
 
+    /// Verifies: SRS-FUNC-010
+    #[test]
+    fn a_failing_spec_of_a_compliant_by_declaration_requirement_is_visible_and_counted() {
+        let req_set = RequirementSet {
+            testable: vec![],
+            compliant_by_declaration: vec![make_req("REQ-NFR", &["Inspection"])],
+            unclassified: vec![],
+            duplicate_uids: vec![],
+        };
+        let mut run_result = empty_run_result();
+        let spec = make_spec("REQ-NFR");
+        let failing = ConstraintOutcome {
+            passed: false,
+            actual: 1.0,
+            expected: 0.0,
+            message: "1 == 0: FAIL".to_string(),
+            evidence: HashMap::new(),
+        };
+        let mut result = SpecResult::new(spec, vec![failing]);
+        result.evidence.push("evidence/outcomes/001-REQ-NFR.json".to_string());
+        run_result.results.push(result);
+        let report = report_from(&run_result);
+        let matrix = build(&report, &req_set);
+        let entry = &matrix.entries[0];
+        assert_eq!(entry.status, TraceStatus::CompliantByDeclaration);
+        assert_eq!(entry.outcome.as_deref(), Some("FAIL"));
+        assert_eq!(entry.evidence_paths, ["evidence/outcomes/001-REQ-NFR.json"]);
+        assert_eq!(entry.constraints.len(), 1);
+        assert_eq!(entry.constraints[0].outcome, "FAIL");
+        assert_eq!(matrix.summary.compliant_by_declaration, 1);
+        assert_eq!(matrix.summary.fail, 1, "the FAIL is counted in the matrix summary");
+    }
+
+    /// Verifies: SRS-FUNC-010
+    #[test]
+    fn an_undeclared_result_uid_gets_a_project_declared_row() {
+        let req_set = empty_req_set();
+        let report = report_from(&with_result("REQ-PROJECT"));
+        let matrix = build(&report, &req_set);
+        assert_eq!(matrix.entries.len(), 1);
+        let entry = &matrix.entries[0];
+        assert_eq!(entry.uid, "REQ-PROJECT");
+        assert_eq!(entry.status, TraceStatus::ProjectDeclared);
+        assert_eq!(entry.outcome.as_deref(), Some("PASS"));
+        assert_eq!(matrix.summary.project_declared, 1);
+        assert_eq!(matrix.summary.pass, 1);
+    }
+
+    /// Verifies: SRS-FUNC-018
+    #[test]
+    fn an_unclassified_requirement_is_listed_not_dropped() {
+        let req_set = RequirementSet {
+            testable: vec![],
+            compliant_by_declaration: vec![],
+            unclassified: vec![make_req("REQ-UNCLASSIFIED", &[])],
+            duplicate_uids: vec![],
+        };
+        let report = report_from(&empty_run_result());
+        let matrix = build(&report, &req_set);
+        assert_eq!(matrix.entries.len(), 1);
+        assert_eq!(matrix.entries[0].status, TraceStatus::Unclassified);
+        assert_eq!(matrix.summary.unclassified, 1);
+    }
+
+    /// Verifies: SRS-FUNC-010
+    #[test]
+    fn matrix_entries_carry_constraint_values() {
+        let req_set = RequirementSet {
+            testable: vec![make_req("REQ-CV", &["Test"])],
+            compliant_by_declaration: vec![],
+            unclassified: vec![],
+            duplicate_uids: vec![],
+        };
+        let mut run_result = empty_run_result();
+        let mut spec = make_spec("REQ-CV");
+        spec.constraints = vec![Constraint::execution_time(Op::Lte, 100.0)];
+        spec.measurement = Measurement {
+            repetitions: 10,
+            warmup_repetitions: 2,
+            mode: sqt_types::MeasurementMode::Throughput,
+        };
+        let outcome = ConstraintOutcome {
+            passed: true,
+            actual: 87.3,
+            expected: 100.0,
+            message: "87.3 ms <= 100 ms: PASS".to_string(),
+            evidence: HashMap::new(),
+        };
+        run_result.results.push(SpecResult::new(spec, vec![outcome]));
+        let report = report_from(&run_result);
+        let matrix = build(&report, &req_set);
+        let entry = &matrix.entries[0];
+        assert_eq!(entry.constraints.len(), 1);
+        let c = &entry.constraints[0];
+        assert_eq!(c.metric, "time.avg_ms");
+        assert_eq!(c.operator, "<=");
+        assert_eq!(c.expected, 100.0);
+        assert_eq!(c.actual, 87.3);
+        assert_eq!(c.unit, "ms");
+        assert_eq!(c.outcome, "PASS");
+        assert_eq!(entry.measurements.len(), 1);
+        assert_eq!(entry.measurements[0].repetitions, 10);
+        assert_eq!(entry.measurements[0].warmup_repetitions, 2);
+        assert_eq!(entry.measurements[0].mode, "throughput");
+    }
+
+    /// Verifies: SRS-DATA-003
+    #[test]
+    fn matrix_carries_the_reports_provenance_and_config_summary() {
+        let req_set = RequirementSet {
+            testable: vec![make_req("REQ-PROV", &["Test"])],
+            compliant_by_declaration: vec![],
+            unclassified: vec![],
+            duplicate_uids: vec![],
+        };
+        let report = report_from(&with_result("REQ-PROV"));
+        let matrix = build(&report, &req_set);
+        let json = serde_json::to_value(&matrix).unwrap();
+        assert_eq!(json["schema_version"], SCHEMA_VERSION);
+        assert_eq!(json["provenance"]["sqt_version"], "0.1.0");
+        assert_eq!(json["provenance"]["runner_version"], "0.2.0");
+        assert_eq!(json["provenance"]["runner_target_id"], "gr740-leon4");
+        assert_eq!(json["provenance"]["runner_os"], "linux");
+        assert_eq!(json["provenance"]["runner_toolchain_versions"]["gcc"], "12.3");
+        let cfg = &json["provenance"]["config_summary"];
+        assert_eq!(cfg["project_name"], "SQT Test");
+        assert_eq!(cfg["project_version"], "1.2.0");
+        assert_eq!(cfg["runner_url"], "http://localhost:8080");
+        assert_eq!(cfg["max_concurrent_jobs"], 4);
+        assert_eq!(cfg["runner_max_concurrent_jobs"], 4);
+    }
+
+    /// Verifies: SRS-DATA-002
+    #[test]
+    fn json_and_text_carry_the_same_facts() {
+        let req_set = RequirementSet {
+            testable: vec![make_req("REQ-1", &["Test"])],
+            compliant_by_declaration: vec![make_req("REQ-NFR", &["Inspection"])],
+            unclassified: vec![make_req("REQ-U", &[])],
+            duplicate_uids: vec![],
+        };
+        let mut run_result = with_result("REQ-1");
+        run_result.results[0].evidence.push("evidence/outcomes/001-REQ-1.json".into());
+        run_result.results[0].spec.measurement = Measurement {
+            repetitions: 3,
+            warmup_repetitions: 1,
+            mode: sqt_types::MeasurementMode::Latency,
+        };
+        run_result.results.push(SpecResult::new(make_spec("REQ-PROJECT"), vec![passing_outcome()]));
+        let report = report_from(&run_result);
+        let matrix = build(&report, &req_set);
+
+        let dir = tempfile::tempdir().unwrap();
+        let json_path = dir.path().join("traceability.json");
+        let text_path = dir.path().join("traceability.txt");
+        write_json(&matrix, &json_path).expect("write json");
+        write_text(&matrix, &text_path).expect("write text");
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        let text = std::fs::read_to_string(&text_path).unwrap();
+
+        assert!(!matrix.facts().is_empty());
+        for fact in matrix.facts() {
+            let json_value = value_at(&json, &fact.path)
+                .unwrap_or_else(|| panic!("JSON has no field {} (fact {})", fact.path, fact.label));
+            let rendered = match json_value {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            assert_eq!(
+                rendered, fact.value,
+                "JSON field {} differs from the shared fact",
+                fact.path
+            );
+            assert!(
+                text.contains(&format!("{}: {}", fact.label, fact.value)),
+                "text lacks fact {} = {}:\n{text}",
+                fact.label,
+                fact.value
+            );
+        }
+    }
+
+    /// Resolve a dotted path with `[n]` array indices, e.g.
+    /// `entries[0].constraints[1].metric`.
+    fn value_at<'a>(value: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+        let mut current = value;
+        for segment in path.split('.') {
+            let (name, rest) = segment.split_once('[').unwrap_or((segment, ""));
+            if !name.is_empty() {
+                current = current.get(name)?;
+            }
+            if !rest.is_empty() {
+                let index: usize = rest.strip_suffix(']')?.parse().ok()?;
+                current = current.get(index)?;
+            }
+        }
+        Some(current)
+    }
+
     /// Verifies: SRS-FUNC-010, SRS-DATA-002
     #[test]
     fn write_json_creates_valid_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("traceability.json");
-        let matrix = build(&empty_req_set(), &empty_run_result(), "2026-01-01T00:00:00Z");
+        let matrix = build(&report_from(&empty_run_result()), &empty_req_set());
         write_json(&matrix, &path).expect("write_json must succeed");
         assert!(path.exists(), "traceability.json must be created");
         let content = std::fs::read_to_string(&path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&content).expect("must be valid JSON");
-        assert_eq!(parsed["schema_version"], "2.0");
+        assert_eq!(parsed["schema_version"], SCHEMA_VERSION);
         assert!(parsed["entries"].is_array());
     }
 
@@ -408,7 +974,9 @@ mod tests {
     fn write_text_creates_file_with_expected_header() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("traceability.txt");
-        let matrix = build(&empty_req_set(), &empty_run_result(), "2026-06-05T12:00:00Z");
+        let mut run_result = empty_run_result();
+        run_result.timestamp = "2026-06-05T12:00:00Z".to_string();
+        let matrix = build(&report_from(&run_result), &empty_req_set());
         write_text(&matrix, &path).expect("write_text must succeed");
         assert!(path.exists(), "traceability.txt must be created");
         let content = std::fs::read_to_string(&path).unwrap();

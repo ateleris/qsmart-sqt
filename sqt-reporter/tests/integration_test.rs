@@ -817,3 +817,189 @@ async fn reproducibility_constraint_fails_without_an_output_block() {
         "{json}"
     );
 }
+
+/// Two testable requirements in the Runner's documents: one has a spec, the
+/// other has none, so coverage stops the run.
+const BASELINE_SDOC_UNCOVERED: &str = "[DOCUMENT]\nTITLE: SRS\n\n[REQUIREMENT]\n\
+UID: REQ-DISC-COVERED\nTITLE: Covered\nVERIFICATION_METHOD: Test\n\n[REQUIREMENT]\n\
+UID: REQ-DISC-UNCOVERED\nTITLE: Uncovered\nVERIFICATION_METHOD: Test\n";
+
+/// Verifies: SRS-FUNC-018, SRS-FUNC-010, SRS-DATA-003
+#[tokio::test]
+async fn uncovered_run_after_discovery_keeps_discovery_and_writes_uncovered_matrix() {
+    let docs = sqt_types::DocsResponse {
+        documents: vec![sqt_types::StrictdocDocument {
+            filename: "srs.sdoc".into(),
+            title: Some("SRS".into()),
+            content: BASELINE_SDOC_UNCOVERED.into(),
+        }],
+        attachments: vec![],
+    };
+    let url = spawn_mock_runner_full("2.1", Arc::new(AtomicUsize::new(0)), Some(docs)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let spec_path = dir.path().join("covered.spec.yaml");
+    std::fs::write(
+        &spec_path,
+        "requirement_uid: REQ-DISC-COVERED\nuse_case: regression\nrepetitions: 4\n\
+         warmup_repetitions: 1\nconstraints:\n  - metric: return_code\n    operator: eq\n    value: 0\n",
+    )
+    .unwrap();
+    let cfg = make_test_config(&url, &spec_path, dir.path());
+    let loaded_specs = specs::loader::load_specs(
+        &cfg.test_specs.files,
+        cfg.runner.job_timeout_secs,
+        cfg.runner.job_safety_timeout_secs,
+    )
+    .unwrap();
+    let client = api::ApiClient::new(&cfg.runner.url, None, (&cfg.runner).into()).unwrap();
+    let mut ev_store =
+        evidence::EvidenceStore::new(evidence::RunDir::create(dir.path()).unwrap()).unwrap();
+
+    let stopped = orchestrator::run_with_abort(
+        &loaded_specs,
+        &client,
+        &cfg,
+        CancellationToken::new(),
+        CancellationToken::new(),
+        &mut ev_store,
+    )
+    .await
+    .expect_err("an uncovered testable requirement stops the run");
+    assert_eq!(
+        stopped.discovery.as_ref().expect("discovery is carried through RunStopped").testable,
+        2
+    );
+    assert_eq!(
+        stopped
+            .requirement_set
+            .as_ref()
+            .expect("the requirement set is carried through RunStopped")
+            .testable
+            .len(),
+        2
+    );
+
+    let reason = stopped.to_string();
+    let (mut result, provenance) = orchestrator::blocked_run(
+        &loaded_specs,
+        &cfg,
+        &reason,
+        stopped.version.as_ref(),
+        stopped.interrupted,
+        stopped.requirement_set,
+        stopped.discovery,
+    );
+    orchestrator::persist_runner_responses(&client, &mut ev_store);
+    let (report, written) =
+        outputs::write_run_outputs(&mut result, provenance, &mut ev_store, None);
+
+    let report_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&written.report_json).unwrap()).unwrap();
+    assert_eq!(report_json["discovery"]["status"], "obtained");
+    assert_eq!(report_json["discovery"]["testable"], 2);
+    assert!(report.discovery.is_some(), "the blocked report keeps its discovery block");
+
+    let trace: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(written.run_dir.join("traceability.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        trace["provenance"]["config_summary"]["project_name"], "Integration Test",
+        "the matrix carries the report's provenance (SRS-DATA-003)"
+    );
+    let entries = trace["entries"].as_array().unwrap();
+    let uncovered = entries
+        .iter()
+        .find(|e| e["uid"] == "REQ-DISC-UNCOVERED")
+        .expect("the Uncovered row is written");
+    assert_eq!(uncovered["status"], "uncovered");
+    assert!(uncovered["outcome"].is_null());
+    let covered = entries
+        .iter()
+        .find(|e| e["uid"] == "REQ-DISC-COVERED")
+        .expect("the covered requirement has a row");
+    assert_eq!(covered["status"], "tested");
+    assert_eq!(covered["outcome"], "INFRA_ERROR", "the blocked spec is visible");
+    assert_eq!(covered["constraints"][0]["metric"], "return_code");
+    assert_eq!(covered["constraints"][0]["operator"], "==");
+    assert_eq!(covered["constraints"][0]["expected"], 0.0);
+    assert_eq!(covered["measurements"][0]["repetitions"], 4);
+    assert_eq!(covered["measurements"][0]["warmup_repetitions"], 1);
+    assert_eq!(covered["measurements"][0]["mode"], "latency");
+
+    let text = std::fs::read_to_string(written.run_dir.join("traceability.txt")).unwrap();
+    assert!(text.contains("REQ-DISC-UNCOVERED"), "{text}");
+    assert!(text.contains("uncovered"), "{text}");
+}
+
+/// Verifies: SRS-FUNC-018
+#[tokio::test]
+async fn a_document_without_requirements_is_an_empty_discovery_not_a_coverage_failure() {
+    let docs = sqt_types::DocsResponse {
+        documents: vec![sqt_types::StrictdocDocument {
+            filename: "empty.sdoc".into(),
+            title: Some("Empty".into()),
+            content: "[DOCUMENT]\nTITLE: Empty\n".into(),
+        }],
+        attachments: vec![],
+    };
+    let url = spawn_mock_runner_full("2.1", Arc::new(AtomicUsize::new(0)), Some(docs)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let spec_path = dir.path().join("project.spec.yaml");
+    std::fs::write(
+        &spec_path,
+        "requirement_uid: REQ-PROJECT-ONLY\nuse_case: regression\nconstraints:\n  \
+         - metric: return_code\n    operator: eq\n    value: 0\n",
+    )
+    .unwrap();
+    let (report, written) = run_and_write(&url, &spec_path, &dir.path().join("out"), None).await;
+    let discovery = report.discovery.as_ref().expect("discovery is recorded");
+    assert_eq!(discovery.status, "empty", "no requirement blocks means empty set");
+    assert_eq!(discovery.testable, 0);
+    assert!(report.results[0].passed, "the project spec still ran");
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&written.report_json).unwrap()).unwrap();
+    assert_eq!(json["discovery"]["status"], "empty");
+}
+
+/// Verifies: SRS-FUNC-018, SRS-FUNC-010
+#[tokio::test]
+async fn a_duplicate_requirement_uid_is_one_matrix_row_and_recorded_in_discovery() {
+    let req = "[REQUIREMENT]\nUID: REQ-DISC-DUP\nTITLE: Duplicate\nVERIFICATION_METHOD: Test\n";
+    let docs = sqt_types::DocsResponse {
+        documents: vec![
+            sqt_types::StrictdocDocument {
+                filename: "a.sdoc".into(),
+                title: None,
+                content: req.into(),
+            },
+            sqt_types::StrictdocDocument {
+                filename: "b.sdoc".into(),
+                title: None,
+                content: req.into(),
+            },
+        ],
+        attachments: vec![],
+    };
+    let url = spawn_mock_runner_full("2.1", Arc::new(AtomicUsize::new(0)), Some(docs)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let spec_path = dir.path().join("dup.spec.yaml");
+    std::fs::write(
+        &spec_path,
+        "requirement_uid: REQ-DISC-DUP\nuse_case: regression\nconstraints:\n  \
+         - metric: return_code\n    operator: eq\n    value: 0\n",
+    )
+    .unwrap();
+    let (report, written) = run_and_write(&url, &spec_path, &dir.path().join("out"), None).await;
+    let discovery = report.discovery.as_ref().expect("discovery is recorded");
+    assert_eq!(discovery.duplicate_uids, ["REQ-DISC-DUP"]);
+    assert_eq!(discovery.testable, 1, "the duplicate is not counted twice");
+    let trace: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(written.run_dir.join("traceability.json")).unwrap())
+            .unwrap();
+    let entries = trace["entries"].as_array().unwrap();
+    assert_eq!(
+        entries.iter().filter(|e| e["uid"] == "REQ-DISC-DUP").count(),
+        1,
+        "one row for the duplicate UID: {entries:?}"
+    );
+}

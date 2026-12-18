@@ -376,6 +376,8 @@ fn build_provenance(version: &VersionResponse, config: &SqtConfig) -> RunProvena
         runner_os: version.os.clone(),
         runner_toolchain_versions: version.toolchain_versions.clone(),
         config_summary: ConfigSummary {
+            project_name: config.project.name.clone(),
+            project_version: config.project.version.clone(),
             runner_url: strip_url_credentials(&config.runner.url),
             token_env: config.runner.token_env.clone(),
             // The bound the run uses: the configured one, lowered to what the
@@ -880,6 +882,13 @@ pub struct RunStopped {
     /// The Runner's version reply, if `/version` answered before the stop;
     /// the provenance of the blocked run is built from it (SRS-DATA-003).
     pub version: Option<VersionResponse>,
+    /// The Runner-declared requirement set, once discovery succeeded. A stop
+    /// after discovery (UNCOVERED, SRS-FUNC-018) still carries it so the
+    /// matrix is written with its Uncovered rows (#158).
+    pub requirement_set: Option<crate::baseline::RequirementSet>,
+    /// What discovery returned, once it succeeded, so the blocked run's report
+    /// keeps its discovery block (#158).
+    pub discovery: Option<crate::baseline::DiscoveryRecord>,
     /// `true` if a termination signal had arrived by then (SRS-OPS-008).
     pub interrupted: bool,
 }
@@ -903,6 +912,8 @@ pub fn blocked_run(
     reason: &str,
     version: Option<&VersionResponse>,
     interrupted: bool,
+    requirement_set: Option<crate::baseline::RequirementSet>,
+    discovery: Option<crate::baseline::DiscoveryRecord>,
 ) -> (RunResult, RunProvenance) {
     let results = specs
         .iter()
@@ -911,24 +922,7 @@ pub fn blocked_run(
             evidence.insert("error_code".to_string(), RUN_ABORTED.to_string());
             evidence.insert("error_message".to_string(), reason.to_string());
             let message = format!("blocked: the run stopped before evaluation: {reason}");
-            let n = (spec.constraints.len() + spec.unreconcilable.len()).max(1);
-            let outcomes = (0..n)
-                .map(|_| ConstraintOutcome {
-                    passed: false,
-                    actual: f64::NAN,
-                    expected: f64::NAN,
-                    message: message.clone(),
-                    evidence: evidence.clone(),
-                })
-                .collect();
-            SpecResult {
-                spec: spec.clone(),
-                outcomes,
-                outcome: crate::specs::OutcomeKind::InfraError,
-                passed: false,
-                evidence: Vec::new(),
-                result_consistent: None,
-            }
+            SpecResult::infra_error(spec.clone(), message, evidence)
         })
         .collect();
     let unknown = VersionResponse {
@@ -945,8 +939,8 @@ pub fn blocked_run(
             timestamp: now_iso8601(),
             config_version: config.project.version.clone(),
             interrupted,
-            requirement_set: None,
-            discovery: None,
+            requirement_set,
+            discovery,
         },
         build_provenance(version.unwrap_or(&unknown), config),
     )
@@ -1064,15 +1058,26 @@ pub async fn run_with_abort(
     abort: CancellationToken,
     evidence_store: &mut EvidenceStore,
 ) -> std::result::Result<(RunResult, RunProvenance), RunStopped> {
-    let mut fetched = None;
+    let mut state = SessionState::default();
     let signalled = (shutdown.clone(), abort.clone());
-    session(specs, client, config, shutdown, abort, evidence_store, &mut fetched).await.map_err(
+    session(specs, client, config, shutdown, abort, evidence_store, &mut state).await.map_err(
         |error| RunStopped {
             error,
-            version: fetched,
+            version: state.version,
+            requirement_set: state.requirement_set,
+            discovery: state.discovery,
             interrupted: signalled.0.is_cancelled() || signalled.1.is_cancelled(),
         },
     )
+}
+
+/// What the session learned before it stopped, so [`RunStopped`] can still
+/// carry it into the blocked run's report and matrix (#158).
+#[derive(Default)]
+struct SessionState {
+    version: Option<VersionResponse>,
+    requirement_set: Option<crate::baseline::RequirementSet>,
+    discovery: Option<crate::baseline::DiscoveryRecord>,
 }
 
 /// The session protocol of [`run_with_abort`]; stores the Runner's version
@@ -1088,7 +1093,7 @@ async fn session(
     shutdown: CancellationToken,
     abort: CancellationToken,
     evidence_store: &mut EvidenceStore,
-    fetched: &mut Option<VersionResponse>,
+    state: &mut SessionState,
 ) -> Result<(RunResult, RunProvenance)> {
     // -----------------------------------------------------------------------
     // Session start: version check (SRS-IF-008)
@@ -1103,7 +1108,7 @@ async fn session(
     );
 
     let version = client.get_version().await?;
-    *fetched = Some(version.clone());
+    state.version = Some(version.clone());
     tracing::info!(
         runner_version = %version.runner_version,
         api_version = %version.api_version,
@@ -1146,9 +1151,10 @@ async fn session(
 
     let req_set = baseline::parse_requirements(&docs);
     let discovery = baseline::record_discovery(&docs, &req_set, docs_response_id, evidence_store);
-    let baseline_req_set: Option<crate::baseline::RequirementSet> = if docs.documents.is_empty() {
+    state.discovery = Some(discovery.clone());
+    let baseline_req_set: Option<crate::baseline::RequirementSet> = if req_set.is_empty() {
         tracing::warn!(
-            "The Runner declared no requirement documents; proceeding with the \
+            "The Runner declared no requirements (empty requirement set); proceeding with the \
              project's qualification specifications only"
         );
         None
@@ -1158,8 +1164,12 @@ async fn session(
             attachments = docs.attachments.len(),
             testable = req_set.testable.len(),
             by_declaration = req_set.compliant_by_declaration.len(),
+            unclassified = req_set.unclassified.len(),
             "Runner-declared requirements obtained"
         );
+        // Keep the requirement set for a RunStopped so a blocked run after
+        // discovery still writes its discovery block and matrix rows (#158).
+        state.requirement_set = Some(req_set.clone());
         let spec_uids: Vec<String> = specs.iter().map(|s| s.requirement_uid.clone()).collect();
         baseline::check_coverage(&req_set, &spec_uids)?;
         Some(req_set)
@@ -1648,7 +1658,6 @@ mod tests {
 
     fn make_target(input: Option<&str>, timeout_secs: u64) -> Target {
         Target {
-            binary: PathBuf::from("build/example"),
             input: input.map(PathBuf::from),
             platform: Platform::Local,
             working_dir: PathBuf::from("."),

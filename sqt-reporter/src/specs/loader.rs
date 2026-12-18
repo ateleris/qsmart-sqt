@@ -714,7 +714,6 @@ fn convert_spec(
     }
 
     let target = Target {
-        binary: PathBuf::new(), // to be filled in by orchestrator
         input: raw.input,
         timeout: Duration::from_secs(timeout_secs),
         ..Target::default()

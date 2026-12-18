@@ -161,20 +161,20 @@ impl SpecResult {
     /// Construct a synthetic `SpecResult` representing a Runner infrastructure
     /// error (e.g. network failure, job timeout, internal server error).
     ///
-    /// The single outcome's `evidence` map carries the structured error fields
-    /// from the Runner's `ErrorResponse` so they surface in both the terminal
-    /// summary and the JSON report.
+    /// One outcome per declared constraint (SRS-FUNC-009): each carries the
+    /// constraint's threshold as `expected`, and the structured error fields
+    /// from the Runner's `ErrorResponse` as `evidence`, so the report and the
+    /// terminal summary show the constraints that could not be evaluated. A
+    /// specification without declared constraints still carries one outcome.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the constructors keep their owned-value API; every caller already owns the message and evidence"
+    )]
     pub fn infra_error(spec: TestSpec, message: String, evidence: HashMap<String, String>) -> Self {
-        let outcome = ConstraintOutcome {
-            passed: false,
-            actual: f64::NAN,
-            expected: f64::NAN,
-            message,
-            evidence,
-        };
+        let outcomes = declared_constraint_outcomes(&spec, &message, &evidence);
         Self {
             spec,
-            outcomes: vec![outcome],
+            outcomes,
             outcome: OutcomeKind::InfraError,
             passed: false,
             evidence: Vec::new(),
@@ -187,25 +187,62 @@ impl SpecResult {
     /// cancellation; Runner error code `CANCELLED`; #63, #119, #154).
     ///
     /// Distinct from [`SpecResult::infra_error`]: nothing broke, the operator
-    /// stopped the run. The single outcome carries the Runner's structured
-    /// error fields as evidence.
+    /// stopped the run. One outcome per declared constraint carries the
+    /// Runner's structured error fields as evidence (SRS-FUNC-009).
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the constructors keep their owned-value API; every caller already owns the message and evidence"
+    )]
     pub fn cancelled(spec: TestSpec, message: String, evidence: HashMap<String, String>) -> Self {
-        let outcome = ConstraintOutcome {
-            passed: false,
-            actual: f64::NAN,
-            expected: f64::NAN,
-            message,
-            evidence,
-        };
+        let outcomes = declared_constraint_outcomes(&spec, &message, &evidence);
         Self {
             spec,
-            outcomes: vec![outcome],
+            outcomes,
             outcome: OutcomeKind::Cancelled,
             passed: false,
             evidence: Vec::new(),
             result_consistent: None,
         }
     }
+}
+
+/// One synthetic outcome per declared constraint (constraints plus the
+/// constraints whose value could not be reconciled), or one outcome when the
+/// specification declares none: the shape the report needs to list every
+/// constraint the run could not evaluate (SRS-FUNC-009).
+fn declared_constraint_outcomes(
+    spec: &TestSpec,
+    message: &str,
+    evidence: &HashMap<String, String>,
+) -> Vec<ConstraintOutcome> {
+    let mut outcomes: Vec<ConstraintOutcome> = spec
+        .constraints
+        .iter()
+        .map(|constraint| ConstraintOutcome {
+            passed: false,
+            actual: f64::NAN,
+            expected: constraint.expected(),
+            message: message.to_string(),
+            evidence: evidence.clone(),
+        })
+        .collect();
+    outcomes.extend(spec.unreconcilable.iter().map(|_| ConstraintOutcome {
+        passed: false,
+        actual: f64::NAN,
+        expected: f64::NAN,
+        message: message.to_string(),
+        evidence: evidence.clone(),
+    }));
+    if outcomes.is_empty() {
+        outcomes.push(ConstraintOutcome {
+            passed: false,
+            actual: f64::NAN,
+            expected: f64::NAN,
+            message: message.to_string(),
+            evidence: evidence.clone(),
+        });
+    }
+    outcomes
 }
 
 /// Results of a whole run.
