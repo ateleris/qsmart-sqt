@@ -1436,7 +1436,7 @@ mod tests {
 
     // ---- GET /api/v1/jobs/{job_id} ------------------------------------------
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-003
     #[tokio::test]
     async fn get_job_unknown_id_returns_404() {
         let app = test_app(None);
@@ -1452,7 +1452,7 @@ mod tests {
 
     // ---- GET /api/v1/docs ---------------------------------------------------
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-018
     #[tokio::test]
     async fn get_docs_not_configured_returns_an_empty_set() {
         let app = test_app(None);
@@ -1467,7 +1467,7 @@ mod tests {
         assert_eq!(json["attachments"], serde_json::json!([]));
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-018
     #[tokio::test]
     async fn get_docs_empty_directory_returns_empty_arrays() {
         let dir = tempfile::tempdir().unwrap();
@@ -1483,7 +1483,7 @@ mod tests {
         assert_eq!(json["attachments"], serde_json::json!([]));
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-018
     #[tokio::test]
     async fn get_docs_returns_sdoc_in_documents_and_pdf_in_attachments() {
         let dir = tempfile::tempdir().unwrap();
@@ -1515,7 +1515,7 @@ mod tests {
         assert!(!json["attachments"][0]["data"].as_str().unwrap().is_empty());
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-018
     #[tokio::test]
     async fn get_docs_nonexistent_directory_returns_500() {
         let app = test_app(Some(std::path::PathBuf::from("/nonexistent/path/12345")));
@@ -1531,7 +1531,7 @@ mod tests {
 
     // ---- POST /api/v1/jobs --------------------------------------------------
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-002
     #[tokio::test]
     async fn post_job_accepted_returns_202() {
         let app = test_app(None);
@@ -1550,7 +1550,7 @@ mod tests {
         assert_eq!(json["queue_position"], 1);
     }
 
-    /// Verifies: SRS-INST-001, SRS-IF-002
+    /// Verifies: SRS-IF-002
     #[tokio::test]
     async fn post_job_outside_the_repetition_bounds_returns_400() {
         for body in [
@@ -1572,7 +1572,7 @@ mod tests {
         }
     }
 
-    /// Verifies: SRS-INST-001, SRS-IF-002
+    /// Verifies: SRS-IF-002
     #[tokio::test]
     async fn post_job_with_a_zero_timeout_returns_400() {
         let body = serde_json::json!({ "use_case": "regression", "timeout_secs": 0 });
@@ -1630,7 +1630,7 @@ mod tests {
         assert_eq!(json["error"]["code"], "PAYLOAD_TOO_LARGE");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-002
     #[tokio::test]
     async fn post_job_returns_job_id_that_is_retrievable() {
         let state = AppState {
@@ -1678,7 +1678,7 @@ mod tests {
         assert_eq!(json["use_case"], "regression");
     }
 
-    /// Verifies: SRS-INST-001, SRS-IF-002
+    /// Verifies: SRS-IF-002
     #[tokio::test]
     async fn get_job_surfaces_captured_output() {
         // F-H1: a completed job's captured output must reach the response
@@ -1742,7 +1742,7 @@ mod tests {
         assert_eq!(json["repetitions"], 5);
     }
 
-    /// Verifies: SRS-IF-001, SRS-INST-001
+    /// Verifies: SRS-IF-001
     #[tokio::test]
     async fn get_job_surfaces_asan_findings_and_profile() {
         // #130: an `asan` job's findings and a `gprof` job's profile must
@@ -1776,7 +1776,7 @@ mod tests {
         assert_eq!(response.profile.unwrap().format, "gprof-flat");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-018
     #[test]
     fn extract_title_from_document_block() {
         let sdoc =
@@ -1784,21 +1784,21 @@ mod tests {
         assert_eq!(extract_sdoc_title(sdoc), Some("ML-L Requirements".into()));
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-018
     #[test]
     fn extract_title_ignores_requirement_title() {
         let sdoc = "[DOCUMENT]\nTITLE: Doc Title\n\n[REQUIREMENT]\nTITLE: Req Title\n";
         assert_eq!(extract_sdoc_title(sdoc), Some("Doc Title".into()));
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-018
     #[test]
     fn extract_title_returns_none_when_absent() {
         let sdoc = "[DOCUMENT]\nVERSION: 1.0\n\n[REQUIREMENT]\nUID: R-001\n";
         assert_eq!(extract_sdoc_title(sdoc), None);
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-018
     #[test]
     fn mime_type_known_extensions() {
         assert_eq!(mime_type_for("report.pdf"), "application/pdf");
@@ -1809,14 +1809,14 @@ mod tests {
         assert_eq!(mime_type_for("notes.txt"), "text/plain");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-018
     #[test]
     fn mime_type_unknown_falls_back_to_octet_stream() {
         assert_eq!(mime_type_for("binary.bin"), "application/octet-stream");
         assert_eq!(mime_type_for("noextension"), "application/octet-stream");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-018
     #[test]
     fn scan_docs_dir_splits_sdoc_from_attachments() {
         use std::io::Write as _;
@@ -1841,7 +1841,7 @@ mod tests {
         );
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-018
     #[test]
     fn scan_docs_dir_empty_directory() {
         let dir = tempfile::tempdir().unwrap();
@@ -1850,7 +1850,7 @@ mod tests {
         assert!(result.attachments.is_empty());
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-018
     #[test]
     fn scan_docs_dir_sorted_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -1864,7 +1864,7 @@ mod tests {
 
     // ---- GET /api/v1/version ------------------------------------------------
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-001
     #[tokio::test]
     async fn get_version_returns_200_with_required_fields() {
         let app = test_app(None);
@@ -1886,7 +1886,7 @@ mod tests {
         assert!(json["toolchain_versions"].is_object(), "toolchain_versions must be an object");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-001
     #[tokio::test]
     async fn get_version_api_version_is_2_1() {
         let app = test_app(None);
@@ -1899,7 +1899,7 @@ mod tests {
         assert_eq!(json["api_version"], "2.1");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-001
     #[tokio::test]
     async fn get_version_runner_version_matches_stub() {
         let app = test_app(None);
@@ -1913,7 +1913,7 @@ mod tests {
         assert_eq!(json["runner_version"], "0.0.0-test");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-001
     #[tokio::test]
     async fn get_version_target_id_and_os_from_state() {
         let app = test_app(None);
@@ -1929,7 +1929,7 @@ mod tests {
 
     // ---- GET /api/v1/health -------------------------------------------------
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-001
     #[tokio::test]
     async fn get_health_healthy_when_workspace_and_docs_ok() {
         let dir = tempfile::tempdir().unwrap();
@@ -1950,7 +1950,7 @@ mod tests {
         assert_eq!(json["target_id"], "test-target");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-001
     #[tokio::test]
     async fn get_health_degraded_when_docs_not_configured() {
         let app = test_app(None);
@@ -1966,7 +1966,7 @@ mod tests {
         assert_eq!(json["checks"]["docs_dir"], "not_configured");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-001
     #[tokio::test]
     async fn get_health_degraded_when_docs_dir_missing() {
         let app = test_app(Some(std::path::PathBuf::from("/nonexistent/docs/zzz")));
@@ -1981,7 +1981,7 @@ mod tests {
         assert_eq!(json["checks"]["docs_dir"], "missing");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-001
     #[tokio::test]
     async fn get_health_unhealthy_when_workspace_missing() {
         // Build a state whose workspace directory does not exist (critical check).
@@ -2136,7 +2136,7 @@ mod tests {
         }
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-002
     #[tokio::test]
     async fn queued_jobs_report_their_place_in_the_queue() {
         // No execution slot is free, so every job waits.
@@ -2158,7 +2158,7 @@ mod tests {
     /// Jobs start in submission order (draft SRS-PERF-005, cited once the
     /// SRS revision that adds it is approved).
     ///
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (jobs start in submission order; draft SRS-PERF-005, not yet approved)
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn queued_jobs_start_in_submission_order() {
         // No execution slot is free while the jobs are submitted, so all of
@@ -2187,7 +2187,7 @@ mod tests {
         );
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner job-store retention and workspace clean-up, internal to the Runner)
     #[tokio::test]
     async fn the_oldest_finished_jobs_are_evicted_and_answer_404() {
         let state = queue_state(std::path::PathBuf::from("/tmp"), true, 2, 1);
@@ -2208,7 +2208,7 @@ mod tests {
         assert_eq!(state.store.read().await.len(), 2);
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner job-store retention and workspace clean-up, internal to the Runner)
     #[tokio::test]
     async fn a_finished_job_leaves_no_workspace_behind_unless_asked_to() {
         for keep in [false, true] {
@@ -2440,7 +2440,7 @@ mod tests {
 
     /// Unchanged docs are served from the cache; a changed file size or mtime
     /// and an added or removed file each rebuild it (#146).
-    /// Verifies: SRS-RES-003, SRS-INST-001
+    /// Verifies: SRS-RES-003
     #[tokio::test]
     async fn docs_cache_is_reused_and_invalidated_by_file_or_listing_changes() {
         let dir = tempfile::tempdir().unwrap();
@@ -2581,7 +2581,7 @@ mod tests {
 
     /// `/api/v1/health` is the one unauthenticated route of the real router:
     /// it answers `200` with no token and with a wrong one (#147).
-    /// Verifies: SRS-IF-006, SRS-INST-001
+    /// Verifies: SRS-IF-006
     #[tokio::test]
     async fn health_is_served_without_a_token() {
         let state = queue_state(std::path::PathBuf::from("/tmp"), true, 1000, 1);
@@ -2804,7 +2804,7 @@ mod tests {
 
     /// `/health` re-checks the backend and reports `degraded` (200) when the
     /// backend check fails, e.g. Docker is unreachable (#148).
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-001
     #[tokio::test]
     async fn health_is_degraded_when_the_backend_check_fails() {
         let docs = tempfile::tempdir().unwrap();

@@ -108,7 +108,7 @@ fn count_warnings(text: &str) -> i64 {
 mod tests {
     use super::*;
 
-    /// Verifies: SRS-REL-002, SRS-INST-001
+    /// Verifies: SRS-REL-002
     #[test]
     fn source_count_matches_every_cppcheck_extension_in_any_case() {
         let patterns = source_patterns();
@@ -119,7 +119,7 @@ mod tests {
         assert_eq!(patterns.matches(" -o ").count(), SOURCE_EXTENSIONS.len() - 1);
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn count_warnings_basic() {
         let text = "file.c:10: warning: unused variable 'x'\n\
@@ -128,13 +128,13 @@ mod tests {
         assert_eq!(count_warnings(text), 2);
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn count_warnings_empty() {
         assert_eq!(count_warnings(""), 0);
     }
 
-    /// Verifies: SRS-REL-002, SRS-INST-001
+    /// Verifies: SRS-REL-002
     #[test]
     fn completed_check_counts_its_warnings() {
         let text = "SQT_SOURCE_FILES=2\nsrc/a.c:3: warning: x\n";

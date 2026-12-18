@@ -101,3 +101,81 @@ async fn timed_out_is_a_final_state() {
     assert_eq!(resp.status, JobStatus::TimedOut);
     assert_eq!(resp.error.unwrap().message, "timeout of 1s exceeded");
 }
+
+/// The poll interval grows monotonically from `poll_interval_initial_secs`,
+/// doubling each poll, up to `poll_interval_max_secs` (SRS-PERF-003). Time is
+/// paused, so the schedule is deterministic and the test proves the waits are
+/// the configured back-off and not a busy poll: elapsed virtual time is
+/// exactly the sum of the sleeps.
+/// Verifies: SRS-PERF-003
+#[tokio::test(start_paused = true)]
+async fn poll_interval_grows_monotonically_up_to_the_configured_maximum() {
+    use tokio::time::{Duration, Instant};
+    let polled: Arc<std::sync::Mutex<Vec<Instant>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = polled.clone();
+    let count = Arc::new(AtomicU32::new(0));
+    let app = Router::new().route(
+        "/api/v1/jobs/{job_id}",
+        get(move |Path(job_id): Path<String>| {
+            let seen = seen.clone();
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                seen.lock().unwrap().push(Instant::now());
+                let status = if n < 4 { JobStatus::Running } else { JobStatus::Complete };
+                Json(JobStatusResponse {
+                    job_id,
+                    use_case: sqt_types::WorkloadType::Regression,
+                    mode: MeasurementMode::Latency,
+                    repetitions: 1,
+                    status,
+                    queue_position: None,
+                    created_at: "2026-01-01T00:00:00Z".into(),
+                    started_at: Some("2026-01-01T00:00:01Z".into()),
+                    completed_at: None,
+                    error: None,
+                    tags: None,
+                    hardware: None,
+                    metrics: JobMetrics::default(),
+                    output: None,
+                    asan_findings: None,
+                    profile: None,
+                })
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let options = ClientOptions {
+        retry_max: 0,
+        poll_interval_initial_secs: 1,
+        poll_interval_max_secs: 4,
+        queue_timeout_secs: 3600,
+        ..ClientOptions::default()
+    };
+    let client = ApiClient::new(&format!("http://{addr}"), None, options).unwrap();
+    let start = Instant::now();
+    let resp = client.wait_for_job("j", Duration::from_mins(5)).await.unwrap();
+    let total = start.elapsed();
+
+    assert_eq!(resp.status, JobStatus::Complete);
+    let times = polled.lock().unwrap().clone();
+    assert_eq!(times.len(), 5, "a poll every interval: {times:?}");
+    let gaps: Vec<Duration> =
+        times.windows(2).map(|w| w[1].saturating_duration_since(w[0])).collect();
+    assert_eq!(
+        gaps,
+        [
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(4),
+        ],
+        "the interval doubles up to the configured maximum"
+    );
+    assert!(gaps.windows(2).all(|w| w[1] >= w[0]), "monotonically growing: {gaps:?}");
+    assert!(gaps.iter().all(|g| *g <= Duration::from_secs(4)), "capped at the maximum: {gaps:?}");
+    // No CPU is spent between polls: the virtual clock advanced only by the
+    // four sleeps, not by spinning between them.
+    assert_eq!(total, Duration::from_secs(11), "sleeping, not busy-polling");
+}

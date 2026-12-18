@@ -2,3 +2,10 @@
 # Written to target/nextest/ci/junit.xml when run with `--profile ci`.
 [profile.ci.junit]
 path = "junit.xml"
+
+# The Docker end-to-end suite (`#[ignore]`d tests) runs in its own CI job with
+# `--run-ignored ignored-only`, which writes target/nextest/e2e/junit.xml. The
+# release workflow feeds that report to ci/run-tests.sh (EXTRA_JUNIT), so the
+# requirements release gate counts the tests that only run there.
+[profile.e2e.junit]
+path = "junit.xml"

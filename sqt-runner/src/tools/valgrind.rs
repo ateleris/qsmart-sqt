@@ -185,7 +185,7 @@ mod tests {
         }
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn parse_leaked_bytes_sums_entries() {
         let xml = r#"<?xml version="1.0"?>
@@ -196,7 +196,7 @@ mod tests {
         assert_eq!(parse_leaked_bytes(xml), 300.0);
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn parse_leaked_bytes_no_leaks() {
         let xml = r#"<?xml version="1.0"?>
@@ -204,27 +204,27 @@ mod tests {
         assert_eq!(parse_leaked_bytes(xml), 0.0);
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn parse_leaked_bytes_single_entry() {
         let xml = "<error><leakedbytes>512</leakedbytes></error>";
         assert_eq!(parse_leaked_bytes(xml), 512.0);
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn parse_leaked_bytes_ignores_malformed_values() {
         let xml = "<leakedbytes>not-a-number</leakedbytes><leakedbytes>100</leakedbytes>";
         assert_eq!(parse_leaked_bytes(xml), 100.0);
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn parse_leaked_bytes_empty_string() {
         assert_eq!(parse_leaked_bytes(""), 0.0);
     }
 
-    /// Verifies: SRS-REL-002, SRS-INST-001
+    /// Verifies: SRS-REL-002
     #[test]
     fn finished_run_without_leaks_is_zero() {
         let xml = "<valgrindoutput><status><state>RUNNING</state></status>\
@@ -232,7 +232,7 @@ mod tests {
         assert_eq!(leaked_bytes_of_finished_run(xml).unwrap(), 0.0);
     }
 
-    /// Verifies: SRS-REL-002, SRS-INST-001
+    /// Verifies: SRS-REL-002
     #[test]
     fn finished_run_sums_its_leaks() {
         let xml = "<valgrindoutput><status><state>FINISHED</state></status>\
@@ -280,7 +280,7 @@ mod tests {
     /// Valgrind runs the binary exactly as a normal run does (#149): the same
     /// arguments, the same input delivery (stdin redirection, arg, or env
     /// variable) and the same read-only mounts.
-    /// Verifies: SRS-FUNC-005, SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn valgrind_invokes_the_binary_with_its_input_and_read_only_mounts() {
         let workspace = Path::new("/var/sqt/workspace/job-1");

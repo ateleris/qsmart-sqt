@@ -791,7 +791,7 @@ mod tests {
 
     /// The Runner refuses a configuration whose hardware type the contract
     /// does not allow, instead of serving a non-conformant response (N-2, #56).
-    /// Verifies: SRS-IF-001, SRS-INST-001
+    /// Verifies: SRS-IF-001
     #[test]
     fn hardware_type_outside_the_contract_is_refused() {
         let yaml = r"
@@ -808,7 +808,7 @@ hardware:
         assert_eq!(config.hardware.hw_type, sqt_types::HardwareType::Other);
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner configuration file; the SRS specifies the Runner API contract, not its configuration schema)
     #[test]
     fn parse_minimal_config() {
         let yaml = r"
@@ -830,7 +830,7 @@ docker:
         assert!(config.docker.tools.valgrind.is_none());
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner configuration file; the SRS specifies the Runner API contract, not its configuration schema)
     #[test]
     fn parse_full_config() {
         let yaml = r#"
@@ -871,7 +871,7 @@ docker:
         assert_eq!(config.docker.tools.sonarqube.as_ref().unwrap().token_env, "MY_SONAR_TOKEN");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-006
     #[test]
     fn auth_absent_by_default() {
         let yaml = "binary:\n  path: app\n";
@@ -879,7 +879,7 @@ docker:
         assert!(config.auth.is_none());
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-006
     #[test]
     fn auth_parses_token_env() {
         let yaml = "binary:\n  path: app\nauth:\n  token_env: SQT_RUNNER_TOKEN\n";
@@ -887,7 +887,7 @@ docker:
         assert_eq!(config.auth.as_ref().unwrap().token_env, "SQT_RUNNER_TOKEN");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner configuration file; the SRS specifies the Runner API contract, not its configuration schema)
     #[test]
     fn backend_defaults_to_docker_when_absent() {
         let yaml = "binary:\n  path: app\n";
@@ -895,7 +895,7 @@ docker:
         assert!(matches!(config.backend, Backend::Docker));
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner configuration file; the SRS specifies the Runner API contract, not its configuration schema)
     #[test]
     fn backend_unknown_value_is_error() {
         let yaml = "backend: labgrid\nbinary:\n  path: app\n";
@@ -903,7 +903,7 @@ docker:
         assert!(result.is_err(), "unknown backend should fail to parse until a variant exists");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner configuration file; the SRS specifies the Runner API contract, not its configuration schema)
     #[test]
     fn parse_input_mode_stdin() {
         let yaml = r"
@@ -915,7 +915,7 @@ binary:
         assert!(matches!(config.binary.input_mode, InputMode::Stdin));
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner configuration file; the SRS specifies the Runner API contract, not its configuration schema)
     #[test]
     fn parse_input_mode_env() {
         let yaml = r#"
@@ -930,7 +930,7 @@ binary:
         }
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner configuration file; the SRS specifies the Runner API contract, not its configuration schema)
     #[test]
     fn parse_input_mode_invalid() {
         let yaml = r#"
@@ -942,7 +942,7 @@ binary:
         assert!(result.is_err());
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn tool_config_from_tools() {
         let yaml = r"
@@ -964,7 +964,7 @@ docker:
         assert!(tc.static_image.is_none());
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn tool_config_reads_sonar_token_from_env() {
         let yaml = r"
@@ -989,7 +989,7 @@ docker:
 
     /// `SonarQube` calls get configurable connect and request timeouts with
     /// documented defaults (5 s / 10 s) (#148).
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn sonarqube_timeouts_have_defaults_and_can_be_configured() {
         let yaml = r"
@@ -1043,7 +1043,7 @@ docker:
         }
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn tool_config_sonar_token_absent_when_env_unset() {
         let yaml = r"
@@ -1063,7 +1063,7 @@ docker:
         assert!(tc.sonar_token.is_none());
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner configuration file; the SRS specifies the Runner API contract, not its configuration schema)
     #[test]
     fn parse_env_input_mode_empty_var_name_is_error() {
         let yaml = r#"
@@ -1075,7 +1075,7 @@ binary:
         assert!(result.is_err());
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner configuration file; the SRS specifies the Runner API contract, not its configuration schema)
     #[test]
     fn server_config_load_resolves_relative_paths() {
         use std::io::Write as _;
@@ -1105,7 +1105,7 @@ runner_hardware:
         assert!(config.workspace.is_absolute(), "workspace must be absolute");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner configuration file; the SRS specifies the Runner API contract, not its configuration schema)
     #[test]
     fn server_config_load_resolves_build_paths() {
         use std::io::Write as _;
@@ -1148,7 +1148,7 @@ runner_hardware:
         );
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner configuration file; the SRS specifies the Runner API contract, not its configuration schema)
     #[test]
     fn server_config_load_resolves_docs_directory() {
         use std::io::Write as _;
@@ -1179,7 +1179,7 @@ runner_hardware:
         assert!(docs.directory.is_absolute(), "docs.directory must be absolute");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner configuration file; the SRS specifies the Runner API contract, not its configuration schema)
     #[test]
     fn server_config_load_keeps_absolute_paths_unchanged() {
         use std::io::Write as _;
@@ -1223,7 +1223,7 @@ runner_hardware:
         ServerConfig::load(&path)
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: none (reference Runner configuration file; the SRS specifies the Runner API contract, not its configuration schema)
     #[test]
     fn zero_max_finished_jobs_rejected() {
         let err = load_yaml("binary:\n  path: /bin/true\nmax_finished_jobs: 0\n")
@@ -1266,7 +1266,7 @@ runner_hardware:
 
     /// The container settings default to no network, no capabilities and
     /// bounded memory and processes, and to the Runner's own user.
-    /// Verifies: SRS-RES-002, SRS-INST-001
+    /// Verifies: SRS-RES-002
     #[test]
     fn container_limits_default_to_a_bounded_environment() {
         let config = load_yaml("binary:\n  path: /bin/app\n").unwrap();
@@ -1279,7 +1279,7 @@ runner_hardware:
     }
 
     /// Every limit is configurable for a setup that needs more (or less).
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-RES-002
     #[test]
     fn container_limits_are_configurable() {
         let yaml = [
@@ -1476,7 +1476,7 @@ runner_hardware:
     /// The Valgrind container's `--ulimit nofile` limit is configurable under
     /// the Valgrind tool config; the default applies when it is omitted and
     /// zero is refused at load (#149).
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn valgrind_nofile_limit_is_configurable_and_zero_is_refused() {
         let config = load_yaml(
@@ -1503,7 +1503,7 @@ runner_hardware:
 
     /// The `SonarQube` project key can be configured; without it the Runner
     /// derives one (#149).
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn sonar_project_key_is_configurable() {
         let config = load_yaml(

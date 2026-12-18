@@ -17,8 +17,19 @@ A test that verifies no SRS requirement says so, with a reason:
 The script fails when a test has no such line or the line is malformed, so
 "each test names the SRS requirement it verifies" is enforced, not hoped for.
 
+A requirement counts as `verified` only when at least one test tagged with its
+UID actually ran and passed in the gated job (`--junit`). A test that is
+`#[ignore]`d (the Docker end-to-end suite, run in its own CI job) is counted in
+a separate `verified by a separate job` category, which the release gate does
+NOT accept until that job's JUnit report is supplied with `--extra-junit`.
+
 Optional inputs:
-  --junit FILE         nextest JUnit report; adds each test's result to the matrix
+  --junit FILE         nextest JUnit report of the gated test job; adds each
+                       test's result to the matrix
+  --extra-junit FILE   JUnit report of a job that runs tests the gated job
+                       skips (`#[ignore]`d tests, e.g. the Docker end-to-end
+                       job); may be given more than once. Its passing tests
+                       count as verified
   --requirements FILE  ci/requirements.csv, the SRS requirement list with each
                        requirement's verification method and planned release
                        (see ci/requirements-from-srs.py); adds titles and
@@ -193,6 +204,14 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", default=".", help="workspace root (default: .)")
     ap.add_argument("--junit", type=Path)
+    ap.add_argument(
+        "--extra-junit",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="JUnit report of a separate job running #[ignore]d tests (repeatable)",
+    )
     src = ap.add_mutually_exclusive_group()
     src.add_argument("--requirements", type=Path)
     src.add_argument("--srs", type=Path)
@@ -214,11 +233,24 @@ def main() -> int:
 
     if args.junit:
         results = read_junit(args.junit)
+        extra = [(p, read_junit(p)) for p in args.extra_junit]
         for t in tests:
-            t["result"] = results.get((t["suite"], t["test"]), "not run")
-            if t["result"] == "not run" and t["ignored"]:
-                t["result"] = "separate job"
-            elif t["result"] == "not run":
+            key = (t["suite"], t["test"])
+            if key in results:
+                t["result"] = results[key]
+                t["separate_job"] = False
+                continue
+            t["separate_job"] = t["ignored"]
+            if t["ignored"]:
+                # Run in its own job, not in the gated one. Its result is only
+                # known when that job's JUnit report is supplied.
+                found = next(((p, r[key]) for p, r in extra if key in r), None)
+                if found is None:
+                    t["result"] = "separate job"
+                else:
+                    t["result"] = found[1]
+            else:
+                t["result"] = "not run"
                 errors.append(f"{t['file']}: `{t['test']}` not found in {args.junit}")
 
     if args.requirements:
@@ -246,8 +278,11 @@ def main() -> int:
             "verification_method": info["method"],
             "release": info["release"],
             "tests": [f"{t['suite']} {t['test']}" for t in verifying],
+            "verified_by": verified_by(verifying) if args.junit else None,
             "ci_gate": CI_GATES.get(uid),
-            "status": status_of(info["method"], verifying, bool(srs), uid in CI_GATES),
+            "status": status_of(
+                info["method"], verifying, bool(srs), uid in CI_GATES, bool(args.junit)
+            ),
         })
 
     gate = None
@@ -303,6 +338,11 @@ def release_gate(version: str, requirements: list) -> dict:
     errors = [
         f"release gate {version}: {r['uid']} ({r['release']}, {r['verification_method'] or 'no method'}) "
         f"is {r['status']}"
+        + (
+            " (run only by a separate job; supply its JUnit with --extra-junit)"
+            if r["status"] == "verified by a separate job"
+            else ""
+        )
         for r in gaps
     ]
     return {
@@ -321,7 +361,10 @@ def summary(m: dict, have_results: bool) -> str:
     if not any(r["release"] for r in reqs):
         return "\n".join(out + ["_No requirement list given; see the matrix artefact._", ""])
     word = "pass" if have_results else "have tests"
-    out += [f"| Release | Test requirements that {word} | Missing | Verified by note |", "|---|---|---|---|"]
+    out += [
+        f"| Release | Test requirements that {word} | Verified by a separate job | Missing | Verified by note |",
+        "|---|---|---|---|---|",
+    ]
     for name, _ in RELEASE_VERSIONS:
         rel = [r for r in reqs if r["release"] == name]
         if not rel:
@@ -329,10 +372,12 @@ def summary(m: dict, have_results: bool) -> str:
         tests = [r for r in rel if r["verification_method"].lower() == "test"]
         good = {"verified", "CI gate"} if have_results else {"verified", "CI gate", "tested"}
         done = [r for r in tests if r["status"] in good]
-        missing = [r["uid"] for r in tests if r["status"] not in good]
+        separate = [r for r in tests if r["status"] == "verified by a separate job"]
+        missing = [r["uid"] for r in tests if r["status"] not in good and r not in separate]
         notes = len(rel) - len(tests)
         shown = ", ".join(u.removeprefix("SRS-") for u in missing) or "–"
-        out.append(f"| {name} | {len(done)} / {len(tests)} | {shown} | {notes} |")
+        shown_sep = ", ".join(r["uid"].removeprefix("SRS-") for r in separate) or "–"
+        out.append(f"| {name} | {len(done)} / {len(tests)} | {shown_sep} | {shown} | {notes} |")
     unplanned = [r["uid"] for r in reqs if not r["release"] and r["title"]]
     if unplanned:
         out += ["", f"In no release of the plan: {', '.join(unplanned)}."]
@@ -348,17 +393,39 @@ def uid_sort_key(uid: str):
     return (m.group(1), int(m.group(2))) if m else (uid, 0)
 
 
-def status_of(method: str, verifying: list, have_srs: bool, ci_gate: bool) -> str:
+def status_of(method: str, verifying: list, have_srs: bool, ci_gate: bool, have_results: bool) -> str:
+    """Status of a requirement.
+
+    With test results (`--junit`), `verified` requires at least one test tagged
+    with the UID to have run and passed in the gated job (or in a separate job
+    whose JUnit was supplied with `--extra-junit`). A requirement whose only
+    tests are `#[ignore]`d and were not observed in a supplied report is
+    `verified by a separate job`, which the release gate does not accept.
+    """
     if have_srs and method.lower() != "test":
         return f"by {method.lower().replace('_', ' ')}" if method else "no verification method"
     if not verifying:
         return "CI gate" if ci_gate else "no test"
+    if not have_results:
+        return "tested"
     results = {t.get("result") for t in verifying}
     if "failed" in results:
         return "failing"
-    if results <= {"passed", "separate job"} and "passed" in results:
+    if "passed" in results:
         return "verified"
+    if "separate job" in results:
+        return "verified by a separate job"
     return "tested"
+
+
+def verified_by(verifying: list) -> str | None:
+    """Which job's result made the requirement `verified`, if any."""
+    passing = [t for t in verifying if t.get("result") == "passed"]
+    if not passing:
+        return None
+    if any(not t.get("separate_job") for t in passing):
+        return "gated job"
+    return "separate job"
 
 
 def markdown(m: dict, have_srs: bool, have_results: bool) -> str:
@@ -368,6 +435,11 @@ def markdown(m: dict, have_srs: bool, have_results: bool) -> str:
     out += [
         f"{m['tests_total']} tests; {m['tests_without_requirement']} verify no SRS requirement.",
         "Generated by `ci/fulfilment-matrix.py` from the `/// Verifies:` line of each test.",
+        "",
+        "`verified` means a test tagged with the requirement ran and passed in the gated job (or "
+        "in a separate job whose JUnit was supplied). `verified by a separate job` means its only "
+        "tests are `#[ignore]`d and run in another job; the release gate does not accept that "
+        "until that job's JUnit is supplied with `--extra-junit`.",
         "",
         "| Requirement | Title | Method | Release | Status | Tests |",
         "|---|---|---|---|---|---|",
@@ -384,7 +456,11 @@ def markdown(m: dict, have_srs: bool, have_results: bool) -> str:
         out += [f"| `{t['test']}` | {t['none']} |" for t in none]
     if have_results:
         failed = [t for t in m["tests"] if t.get("result") == "failed"]
-        out += ["", f"Test results from JUnit: {len(failed)} failed."]
+        separate = [t for t in m["tests"] if t.get("result") == "separate job"]
+        out += ["", f"Test results from JUnit: {len(failed)} failed, {len(separate)} run by a separate job."]
+        if separate:
+            out += ["", "### Tests run by a separate job", "", "| Test |", "|---|"]
+            out += [f"| `{t['test']}` |" for t in separate]
     if not have_srs:
         out += ["", "_Generated without the SRS: titles, methods and uncovered requirements are not shown._"]
     return "\n".join(out) + "\n"

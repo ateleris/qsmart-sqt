@@ -218,7 +218,7 @@ mod tests {
 
     /// A cached build is restored into the next job's workspace: the binary
     /// and the engine library, with the executable bit (#149).
-    /// Verifies: SRS-FUNC-005, SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn a_cached_build_is_stored_and_restored() {
         use std::os::unix::fs::PermissionsExt as _;

@@ -11,13 +11,20 @@ use std::sync::{
 
 use axum::{
     Router,
+    extract::Path,
     response::{IntoResponse as _, Json as AJson},
     routing::{get, post},
 };
-use sqt_reporter::{api, config, evidence, orchestrator, outputs, specs};
+use sqt_reporter::{
+    api, config,
+    constraint::{Constraint, Op},
+    evidence,
+    metrics::Target,
+    orchestrator, outputs, specs,
+};
 use sqt_types::{
-    JobAccepted, JobMetrics, JobStatus, JobStatusResponse, MeasurementMode, VersionResponse,
-    WorkloadType,
+    JobAccepted, JobMetrics, JobRequest, JobStatus, JobStatusResponse, MeasurementMode,
+    VersionResponse, WorkloadType,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -184,7 +191,7 @@ report:
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Verifies: SRS-FUNC-007, SRS-OPS-001, SRS-QUAL-003, SRS-VAL-001
+/// Verifies: SRS-FUNC-007, SRS-OPS-001
 #[tokio::test]
 async fn full_run_pass_path() {
     let url = spawn_mock_runner().await;
@@ -237,7 +244,7 @@ constraints:
     );
 }
 
-/// Verifies: SRS-FUNC-007, SRS-OPS-001, SRS-QUAL-003, SRS-VAL-001
+/// Verifies: SRS-FUNC-007, SRS-OPS-001
 #[tokio::test]
 async fn run_fails_when_constraint_violated() {
     let url = spawn_mock_runner().await;
@@ -1002,4 +1009,240 @@ async fn a_duplicate_requirement_uid_is_one_matrix_row_and_recorded_in_discovery
         1,
         "one row for the duplicate UID: {entries:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Missing measurements, missing reference data and per-job schema validation
+// ---------------------------------------------------------------------------
+
+/// A null metric in a `complete` job response is a failing constraint
+/// (SRS-REL-002): the spec is a FAIL naming the missing measurement, never an
+/// `INFRA_ERROR` and never a pass.
+/// Verifies: SRS-REL-002, SRS-FUNC-005
+#[tokio::test]
+async fn a_null_constrained_metric_fails_the_spec_end_to_end() {
+    let mut job = completed_job();
+    job.metrics = JobMetrics { return_code: Some(0), time_avg_ms: None, ..Default::default() };
+    let no_docs = sqt_types::DocsResponse { documents: vec![], attachments: vec![] };
+    let url = spawn_mock_runner_job("2.1", Arc::new(AtomicUsize::new(0)), Some(no_docs), job).await;
+    let dir = tempfile::tempdir().unwrap();
+    let spec_path = dir.path().join("null-metric.spec.yaml");
+    std::fs::write(
+        &spec_path,
+        "requirement_uid: REQ-NULL-METRIC\nuse_case: regression\nconstraints:\n  \
+         - metric: return_code\n    operator: eq\n    value: 0\n  \
+         - metric: time.avg_ms\n    operator: lte\n    value: \"200ms\"\n",
+    )
+    .unwrap();
+
+    let (_report, written) = run_and_write(&url, &spec_path, &dir.path().join("out"), None).await;
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&written.report_json).unwrap()).unwrap();
+    assert_eq!(json["results"][0]["outcome_kind"], "FAIL", "{json}");
+    let outcomes = json["results"][0]["outcomes"].as_array().unwrap();
+    assert_eq!(outcomes[1]["metric"], "time.avg_ms");
+    assert_eq!(outcomes[1]["passed"], false);
+    let message = outcomes[1]["message"].as_str().unwrap();
+    assert!(message.contains("time.avg_ms"), "{message}");
+    assert!(message.contains("metric unavailable"), "{message}");
+    assert!(message.ends_with("FAIL"), "{message}");
+    assert!(outcomes[0]["passed"].as_bool().unwrap(), "the measured constraint still passes");
+}
+
+/// A specification that declares an `ml.*` accuracy constraint without
+/// reference labels evaluates to a failing constraint with an explanatory
+/// message (SRS-FUNC-017), not an infrastructure error and not a silent skip.
+/// The loader rejects such a spec before it runs (see `ml_constraints_require_their_reference_data`),
+/// so the specification is built directly to exercise the orchestrator's path
+/// through a full session against the mock Runner.
+/// Verifies: SRS-FUNC-017, SRS-REL-002
+#[tokio::test]
+async fn an_accuracy_constraint_without_reference_labels_fails_with_a_reason() {
+    let mut job = completed_job();
+    job.output = Some(sqt_types::JobOutput {
+        output_type: "classification".into(),
+        result_consistent: true,
+        outputs: Some(vec![serde_json::json!("cat")]),
+        outputs_checksum: None,
+    });
+    let no_docs = sqt_types::DocsResponse { documents: vec![], attachments: vec![] };
+    let url = spawn_mock_runner_job("2.1", Arc::new(AtomicUsize::new(0)), Some(no_docs), job).await;
+    let dir = tempfile::tempdir().unwrap();
+    let spec_path = dir.path().join("unused.spec.yaml");
+    std::fs::write(
+        &spec_path,
+        "requirement_uid: REQ-ACCURACY-REF\nuse_case: classification\nconstraints:\n  \
+         - metric: return_code\n    operator: eq\n    value: 0\n",
+    )
+    .unwrap();
+    let cfg = make_test_config(&url, &spec_path, &dir.path().join("out"));
+    let spec = specs::TestSpec {
+        requirement_uid: "REQ-ACCURACY-REF".into(),
+        workload_type: WorkloadType::Classification,
+        target: Target::default(),
+        constraints: vec![
+            Constraint::return_code(Op::Eq, 0),
+            Constraint::ml_accuracy(Op::Gte, 0.9),
+        ],
+        reference_outputs: None,
+        ..specs::TestSpec::default()
+    };
+    let client = api::ApiClient::new(&cfg.runner.url, None, (&cfg.runner).into()).unwrap();
+    let out = dir.path().join("out");
+    let mut ev_store =
+        evidence::EvidenceStore::new(evidence::RunDir::create(&out).unwrap()).unwrap();
+    let (mut result, provenance) =
+        orchestrator::run(&[spec], &client, &cfg, CancellationToken::new(), &mut ev_store)
+            .await
+            .unwrap();
+    let (_, written) = outputs::write_run_outputs(&mut result, provenance, &mut ev_store, None);
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&written.report_json).unwrap()).unwrap();
+    assert_eq!(json["results"][0]["outcome_kind"], "FAIL", "{json}");
+    let outcomes = json["results"][0]["outcomes"].as_array().unwrap();
+    assert_eq!(outcomes[1]["metric"], "ml.accuracy");
+    assert_eq!(outcomes[1]["passed"], false);
+    let message = outcomes[1]["message"].as_str().unwrap();
+    assert!(message.contains("ml.accuracy"), "{message}");
+    assert!(message.contains("reference_outputs"), "{message}");
+    assert!(message.ends_with("FAIL"), "{message}");
+}
+
+/// A mock Runner for two jobs: the `regression` job's status response carries
+/// another job's `job_id` (a contract schema violation, SRS-IF-007); the
+/// `classification` job completes normally. Cancel acknowledges `cancelled`.
+async fn spawn_schema_violating_runner() -> (String, Arc<AtomicUsize>) {
+    let cancels = Arc::new(AtomicUsize::new(0));
+    let cancel_count = cancels.clone();
+    let mut bad = completed_job();
+    bad.job_id = "some-other-job".into();
+    let bad = Arc::new(bad);
+    let app = Router::new()
+        .route(
+            "/api/v1/version",
+            get(|| async {
+                AJson(VersionResponse {
+                    api_version: "2.1".into(),
+                    runner_version: "0.1.0-test".into(),
+                    target_id: "test-x86".into(),
+                    os: "linux".into(),
+                    toolchain_versions: std::collections::HashMap::new(),
+                    max_concurrent_jobs: Some(2),
+                })
+            }),
+        )
+        .route(
+            "/api/v1/docs",
+            get(|| async {
+                AJson(sqt_types::DocsResponse { documents: vec![], attachments: vec![] })
+            }),
+        )
+        .route(
+            "/api/v1/jobs",
+            post(|AJson(req): AJson<JobRequest>| async move {
+                let job_id = match req.use_case {
+                    WorkloadType::Regression => "job-regression",
+                    _ => "job-classification",
+                };
+                AJson(JobAccepted {
+                    job_id: job_id.into(),
+                    status: sqt_types::AcceptedStatus::Accepted,
+                    queue_position: 0,
+                    created_at: "2026-01-01T00:00:00Z".into(),
+                })
+            }),
+        )
+        .route(
+            "/api/v1/jobs/{job_id}",
+            get(move |Path(job_id): Path<String>| {
+                let bad = bad.clone();
+                async move {
+                    if job_id == "job-regression" {
+                        AJson((*bad).clone())
+                    } else {
+                        let mut good = completed_job();
+                        good.job_id = job_id;
+                        AJson(good)
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/v1/jobs/{job_id}/cancel",
+            post(move |Path(job_id): Path<String>| {
+                cancel_count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let mut cancelled = completed_job();
+                    cancelled.job_id = job_id;
+                    cancelled.status = JobStatus::Cancelled;
+                    AJson(cancelled)
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}"), cancels)
+}
+
+/// A per-job schema violation (SRS-IF-007) makes that specification an
+/// `INFRA_ERROR` with the schema discrepancy in its message, while the other
+/// specification of the same run is unaffected and still passes.
+/// Verifies: SRS-IF-007, SRS-OPS-006
+#[tokio::test]
+async fn a_non_conformant_job_response_fails_only_its_spec_with_the_discrepancy() {
+    let (url, cancels) = spawn_schema_violating_runner().await;
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("bad.spec.yaml");
+    std::fs::write(
+        &bad,
+        "requirement_uid: REQ-SCHEMA-BAD\nuse_case: regression\nconstraints:\n  \
+         - metric: return_code\n    operator: eq\n    value: 0\n",
+    )
+    .unwrap();
+    let good = dir.path().join("good.spec.yaml");
+    std::fs::write(
+        &good,
+        "requirement_uid: REQ-SCHEMA-GOOD\nuse_case: classification\nconstraints:\n  \
+         - metric: return_code\n    operator: eq\n    value: 0\n",
+    )
+    .unwrap();
+
+    let cfg = make_test_config_files(&url, &[bad.as_path(), good.as_path()], dir.path());
+    let loaded_specs = specs::loader::load_specs(
+        &cfg.test_specs.files,
+        cfg.runner.job_timeout_secs,
+        cfg.runner.job_safety_timeout_secs,
+    )
+    .unwrap();
+    let client = api::ApiClient::new(&cfg.runner.url, None, (&cfg.runner).into()).unwrap();
+    let mut ev_store =
+        evidence::EvidenceStore::new(evidence::RunDir::create(dir.path()).unwrap()).unwrap();
+    let (result, _) =
+        orchestrator::run(&loaded_specs, &client, &cfg, CancellationToken::new(), &mut ev_store)
+            .await
+            .unwrap();
+
+    let by_uid = |uid: &str| result.results.iter().find(|r| r.spec.requirement_uid == uid).unwrap();
+    let bad = by_uid("REQ-SCHEMA-BAD");
+    assert_eq!(bad.outcome, specs::OutcomeKind::InfraError);
+    let message = &bad.outcomes[0].message;
+    assert!(message.contains("schema:"), "the discrepancy is reported: {message}");
+    assert!(message.contains("does not match the requested job"), "{message}");
+    assert!(message.contains("job-regression"), "{message}");
+    assert!(
+        message.contains("cancelled it on the Runner"),
+        "the affected job is not left running: {message}"
+    );
+    assert_eq!(cancels.load(Ordering::SeqCst), 1, "the affected job was cancelled on the Runner");
+
+    let good = by_uid("REQ-SCHEMA-GOOD");
+    assert_eq!(
+        good.outcome,
+        specs::OutcomeKind::Pass,
+        "the other spec is unaffected: {:?}",
+        good.outcomes
+    );
+    assert!(result.results.iter().filter(|r| r.outcome == specs::OutcomeKind::Pass).count() == 1);
 }

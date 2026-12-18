@@ -154,7 +154,7 @@ mod tests {
         (1..=n).map(|i| run(f64::from(i), 0)).collect()
     }
 
-    /// Verifies: SRS-FUNC-005, SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn latency_figures_cover_every_measured_run() {
         let runs: Vec<_> = (1..=10).map(|i| run(f64::from(i) * 10.0, 0)).collect();
@@ -183,7 +183,7 @@ mod tests {
         assert_eq!(hundred.latency_p99_ms, Some(99.0));
     }
 
-    /// Verifies: SRS-FUNC-005, SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn throughput_counts_items_per_second_over_all_runs() {
         // 4 runs of 250 ms, 5 items each: 20 items in 1 s.
@@ -197,7 +197,7 @@ mod tests {
     /// Throughput counts the items of every measured run, not the first
     /// run's count scaled up (#149): two runs of 500 ms and 200 ms with 3 and
     /// 7 items give 10 items in 0.7 s.
-    /// Verifies: SRS-FUNC-005, SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn throughput_sums_the_items_of_every_run() {
         let runs = vec![run(500.0, 0), run(200.0, 0)];
@@ -207,7 +207,7 @@ mod tests {
         assert!((got - expected).abs() < 1e-9, "got {got}, expected {expected}");
     }
 
-    /// Verifies: SRS-FUNC-005, SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn return_code_is_the_last_runs() {
         let r = combine(&[run(1.0, 3), run(1.0, 0)], &MeasurementMode::Latency, &[1; 2], true);

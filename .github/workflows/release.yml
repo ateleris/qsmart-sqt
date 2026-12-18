@@ -42,11 +42,25 @@ jobs:
         with:
           run: cargo fmt --all -- --check && cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      # The Docker end-to-end suite runs first, so its JUnit report can be fed
+      # to the requirements gate: the gate counts a requirement as verified only
+      # when a test tagged with it ran and passed (SRS-QUAL-003, SRS-VAL-001
+      # are only verified there).
+      - name: End-to-end against the reference Runner (SRS-QUAL-003)
+        uses: ./.github/actions/ci-docker
+        with:
+          docker-socket: "true"
+          run: >-
+            SQT_E2E_WORKDIR="$PWD/e2e-work"
+            cargo nextest run --locked --profile e2e -p sqt-runner --test e2e_test --run-ignored only
+            && cp target/nextest/e2e/junit.xml e2e-junit.xml
+
       - name: Tests, coverage gate (Orchestrator ≥ 80 % lines) and requirements gate
         uses: ./.github/actions/ci-docker
         with:
           run: >-
             COVERAGE_FAIL_UNDER=80 MATRIX_GATE=${{ steps.tag.outputs.version }}
+            EXTRA_JUNIT=e2e-junit.xml
             bash ci/run-tests.sh
 
       - name: Fulfilment summary
@@ -55,14 +69,6 @@ jobs:
           if [ -f fulfilment-summary.md ]; then
             cat fulfilment-summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
-
-      - name: End-to-end against the reference Runner (SRS-QUAL-003)
-        uses: ./.github/actions/ci-docker
-        with:
-          docker-socket: "true"
-          run: >-
-            SQT_E2E_WORKDIR="$PWD/e2e-work"
-            cargo test --locked -p sqt-runner --test e2e_test -- --ignored
 
       - name: Dependency gates and SBOM
         uses: ./.github/actions/ci-docker

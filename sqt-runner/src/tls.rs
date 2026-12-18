@@ -589,7 +589,7 @@ mod tests {
             .unwrap()
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-010
     #[test]
     fn running_out_of_file_descriptors_backs_off_longer() {
         let emfile = std::io::Error::from_raw_os_error(24);
@@ -598,7 +598,7 @@ mod tests {
         assert!(accept_backoff(&aborted) < Duration::from_millis(100));
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-010
     #[tokio::test]
     async fn a_client_that_never_completes_the_handshake_is_dropped() {
         use tokio::io::AsyncReadExt as _;
@@ -618,7 +618,7 @@ mod tests {
         assert_eq!(read.unwrap_or(0), 0, "the connection is closed, not answered");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-IF-010
     #[tokio::test]
     async fn connections_beyond_the_limit_wait_for_a_free_slot() {
         let dir = tempfile::tempdir().unwrap();
@@ -652,7 +652,7 @@ mod tests {
         );
     }
 
-    /// Verifies: SRS-IF-010, SRS-INST-001
+    /// Verifies: SRS-IF-010
     #[tokio::test]
     async fn an_idle_connection_does_not_block_other_clients() {
         let dir = tempfile::tempdir().unwrap();
@@ -677,7 +677,7 @@ mod tests {
         assert!(resp.status().is_success());
     }
 
-    /// Verifies: SRS-IF-010, SRS-INST-001
+    /// Verifies: SRS-IF-010
     #[tokio::test]
     async fn serves_https_to_a_client_that_trusts_the_certificate() {
         let dir = tempfile::tempdir().unwrap();
@@ -752,7 +752,7 @@ mod tests {
     /// The idle timeout closes a quiet stream, and traffic resets it — the
     /// mechanism that keeps HTTP/1 keep-alive and HTTP/2 connections from
     /// holding their slot forever (#146).
-    /// Verifies: SRS-RES-003, SRS-INST-001
+    /// Verifies: SRS-RES-003
     #[tokio::test]
     async fn the_idle_timeout_closes_a_quiet_stream_and_activity_resets_it() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -775,7 +775,7 @@ mod tests {
     /// On the plain-HTTP path a client that sends nothing, and a keep-alive
     /// connection that stops sending requests, are both closed after the idle
     /// timeout (#146).
-    /// Verifies: SRS-RES-003, SRS-INST-001
+    /// Verifies: SRS-RES-003
     #[tokio::test]
     async fn a_plain_http_connection_idle_is_closed_after_the_idle_timeout() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

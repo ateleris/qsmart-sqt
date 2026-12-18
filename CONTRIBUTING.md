@@ -97,8 +97,15 @@ A test that verifies no SRS requirement says why:
 `/// Verifies: none (reason)`.
 
 `ci/fulfilment-matrix.py` reads these lines and builds the requirements
-fulfilment matrix. It fails the job when a test has no such line, when the
-line is malformed, or when it names a requirement that is not in the SRS.
+fulfilment matrix from the nextest JUnit report of the gated test job. It fails
+the job when a test has no such line, when the line is malformed, or when it
+names a requirement that is not in the SRS. A requirement counts as `verified`
+only when at least one test carrying its UID actually ran and passed in that
+job. A test marked `#[ignore]` (the Docker end-to-end suite, which runs in its
+own CI job) is reported in the separate `verified by a separate job` category
+and does NOT count for the release gate unless the report of the job that ran
+it is supplied with `--extra-junit` (CI passes `EXTRA_JUNIT`, and the release
+workflow runs the end-to-end job first and feeds its `e2e-junit.xml`).
 
 Points to keep in mind when you write or review a test:
 
@@ -108,7 +115,9 @@ Points to keep in mind when you write or review a test:
 - A requirement with several clauses needs a test for each clause, not one
   test for the whole requirement.
 - Name only the requirements the test really checks. A test that merely passes
-  through some code does not verify it.
+  through some code does not verify it. Internal helpers with no SRS
+  requirement say `/// Verifies: none (reason)` instead of borrowing an
+  unrelated UID.
 - Keep tests out of a binary's `main.rs`: the matrix script cannot attribute
   them there. Put the code under test in the library.
 

@@ -145,17 +145,150 @@ fn fetch(
         bail!("sonarqube: API returned status {} for severity {}", resp.status(), severity);
     }
 
-    let body: serde_json::Value =
-        resp.json().context("sonarqube: failed to parse JSON response")?;
+    let body: serde_json::Value = resp.json().with_context(|| {
+        format!("sonarqube: failed to parse JSON response for severity {severity}")
+    })?;
 
-    body["total"].as_i64().context("sonarqube: 'total' field missing or not an integer")
+    body["total"].as_i64().with_context(|| {
+        format!("sonarqube: 'total' field missing or not an integer for severity {severity}")
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{net::TcpListener, sync::Arc};
+    use std::{
+        collections::HashMap,
+        net::TcpListener,
+        sync::{Arc, Mutex},
+    };
+
+    use axum::{
+        Json, Router,
+        extract::Query,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse as _,
+        routing::get,
+    };
+    use base64::Engine as _;
 
     use super::*;
+
+    /// One request the mock `SonarQube` received.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        severity: String,
+        component: String,
+        resolved: String,
+        authorization: Option<String>,
+    }
+
+    /// Spawn a mock `SonarQube` API. `mode` selects its answer: `"ok"` returns
+    /// 3 CRITICAL and 7 MAJOR issues, `"error"` returns HTTP 500, `"no-total"`
+    /// returns an object without `total`, `"bad-json"` returns invalid JSON.
+    async fn spawn_sonar(mode: &'static str) -> (String, Arc<Mutex<Vec<Seen>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = seen.clone();
+        let app = Router::new().route(
+            "/api/issues/search",
+            get(move |Query(q): Query<HashMap<String, String>>, headers: HeaderMap| {
+                let recorder = recorder.clone();
+                async move {
+                    let severity = q.get("severities").cloned().unwrap_or_default();
+                    recorder.lock().unwrap().push(Seen {
+                        severity: severity.clone(),
+                        component: q.get("componentKeys").cloned().unwrap_or_default(),
+                        resolved: q.get("resolved").cloned().unwrap_or_default(),
+                        authorization: headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned),
+                    });
+                    match mode {
+                        "ok" => {
+                            let total = if severity == "CRITICAL" { 3 } else { 7 };
+                            (StatusCode::OK, Json(serde_json::json!({ "total": total })))
+                                .into_response()
+                        }
+                        "error" => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({ "errors": [{ "msg": "boom" }] })),
+                        )
+                            .into_response(),
+                        "no-total" => (StatusCode::OK, Json(serde_json::json!({ "issues": [] })))
+                            .into_response(),
+                        _ => (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            "{not valid json",
+                        )
+                            .into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// Issues are counted by severity from the `SonarQube` API, each query
+    /// asking for one severity of the project and carrying the configured
+    /// token as HTTP basic-auth credentials (SRS-FUNC-005).
+    /// Verifies: SRS-FUNC-005
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn issues_are_counted_by_severity_with_the_configured_token() {
+        let (url, seen) = spawn_sonar("ok").await;
+        let (critical, major) = collect(
+            &url,
+            "my-token",
+            "my-project",
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .expect("the two queries succeed");
+        assert_eq!((critical, major), (3, 7), "CRITICAL and MAJOR issue counts");
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "one query per severity: {seen:?}");
+        assert_eq!(seen[0].severity, "CRITICAL");
+        assert_eq!(seen[1].severity, "MAJOR");
+        for request in seen.iter() {
+            assert_eq!(request.component, "my-project");
+            assert_eq!(request.resolved, "false");
+            let expected =
+                format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("my-token:"));
+            assert_eq!(request.authorization.as_deref(), Some(expected.as_str()));
+        }
+    }
+
+    /// A `SonarQube` error status, a response without `total`, and malformed
+    /// JSON are each reported as a `SonarQube` error naming the severity —
+    /// never silently counted as zero issues (SRS-FUNC-005).
+    /// Verifies: SRS-FUNC-005
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sonarqube_errors_are_reported_not_counted_as_zero() {
+        for (mode, expected) in [
+            ("error", "status 500 Internal Server Error"),
+            ("no-total", "'total' field missing"),
+            ("bad-json", "failed to parse JSON"),
+        ] {
+            let (url, _seen) = spawn_sonar(mode).await;
+            let err = collect(
+                &url,
+                "token",
+                "project",
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(30),
+            )
+            .expect_err("a failed query is an error, not zero issues");
+            let message = format!("{err:#}");
+            assert!(message.contains(expected), "{mode}: {message}");
+            assert!(message.contains("CRITICAL"), "{mode}: names the severity: {message}");
+        }
+    }
 
     /// A server that accepts a connection and never answers, as a hung
     /// `SonarQube` does. The listener lives on its own thread; the returned

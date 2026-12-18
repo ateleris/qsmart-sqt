@@ -984,7 +984,7 @@ mod tests {
     /// The `SonarQube` project key is per-project in build mode (#149): the
     /// configured key when given, else a stable hash of the source path, so
     /// two projects built by the same Runner do not both use `binary`.
-    /// Verifies: SRS-FUNC-005, SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn sonar_project_key_is_stable_per_project() {
         assert_eq!(
@@ -1028,7 +1028,7 @@ mod tests {
         }
     }
 
-    /// Verifies: SRS-INST-001, SRS-FUNC-005
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn warm_up_runs_are_made_but_not_measured() {
         let req = request(3, Some(2), MeasurementMode::Latency);
@@ -1047,7 +1047,7 @@ mod tests {
         assert_eq!(r.time_avg_ms, Some(20.0), "warm-up times are discarded");
     }
 
-    /// Verifies: SRS-INST-001, SRS-FUNC-005
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn throughput_mode_reports_items_per_second() {
         let req = request(2, None, MeasurementMode::Throughput);
@@ -1062,7 +1062,7 @@ mod tests {
         assert_eq!(r.throughput_fps, Some(6.0));
     }
 
-    /// Verifies: SRS-PERF-004, SRS-INST-001
+    /// Verifies: SRS-PERF-004
     #[test]
     fn all_runs_share_the_job_time_budget() {
         let req = request(5, Some(1), MeasurementMode::Latency);
@@ -1082,7 +1082,7 @@ mod tests {
         assert!(budgets.len() < 6, "the job stops once the budget is spent");
     }
 
-    /// Verifies: SRS-REL-004, SRS-INST-001
+    /// Verifies: SRS-REL-004
     #[test]
     fn result_consistent_compares_every_measured_run() {
         let req = request(3, Some(1), MeasurementMode::Latency);
@@ -1110,7 +1110,7 @@ mod tests {
         assert_eq!(r.stdout, b"[1]", "the output reported is the first measured run's");
     }
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn a_failing_run_fails_the_job() {
         let req = request(3, None, MeasurementMode::Latency);
@@ -1130,7 +1130,7 @@ mod tests {
         assert!(!is_timeout(&err), "a failure, not a timeout");
     }
 
-    /// Verifies: SRS-PERF-004, SRS-INST-001
+    /// Verifies: SRS-PERF-004
     #[test]
     fn a_run_stopped_by_the_deadline_is_a_timeout() {
         let req = request(2, None, MeasurementMode::Latency);
@@ -1170,7 +1170,7 @@ mod tests {
 
     /// Throughput counts the items of every measured run, not the first
     /// run's count scaled to all runs (#149).
-    /// Verifies: SRS-FUNC-005, SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn throughput_uses_every_measured_runs_item_count() {
         let req = request(2, None, MeasurementMode::Throughput);
@@ -1186,7 +1186,7 @@ mod tests {
         assert_eq!(r.throughput_fps, Some(6.0));
     }
 
-    /// Verifies: SRS-FUNC-005, SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn each_instrumentation_runs_and_reads_only_its_own_tool() {
         use InstrumentationPlan as P;
@@ -1201,7 +1201,7 @@ mod tests {
         assert_eq!(plan(Instrumentation::Coverage, all(true)), Some(P::Coverage));
     }
 
-    /// Verifies: SRS-FUNC-005, SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn instrumentation_this_runner_cannot_provide_is_refused() {
         let all = RunnerTools { build_mode: true, valgrind: true, coverage: true };
@@ -1220,7 +1220,7 @@ mod tests {
         );
     }
 
-    /// Verifies: SRS-FUNC-005, SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn cpu_percentage_is_divided_by_the_core_count() {
         // GNU time reports 350 % for a run that kept 3.5 of 4 cores busy.

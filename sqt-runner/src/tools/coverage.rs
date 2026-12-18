@@ -160,7 +160,7 @@ fn rate(text: &str, what: &str) -> Option<(f64, i64, i64)> {
 mod tests {
     use super::*;
 
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn the_summary_gives_every_coverage_figure() {
         let text = "Reading tracefile coverage.info\n\
@@ -181,7 +181,7 @@ mod tests {
         );
     }
 
-    /// Verifies: SRS-INST-001, SRS-REL-002
+    /// Verifies: SRS-REL-002
     #[test]
     fn a_figure_without_data_is_absent_and_no_line_figure_is_an_error() {
         let text = "  lines......: 100.0% (4 of 4 lines)\n  functions..: 100.0% (1 of 1 function)\n  branches...: no data found\n";
@@ -195,7 +195,7 @@ mod tests {
 
     /// The script is a constant and the paths travel as positional
     /// parameters, so no character of a path can be read as shell syntax.
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn the_lcov_script_holds_no_path() {
         let dir = Path::new("/var/sqt/workspace/job-1");
@@ -211,7 +211,7 @@ mod tests {
 
     /// A directory whose name holds a command substitution, a `;` and a space
     /// reaches a stub `lcov` verbatim and runs nothing (#145).
-    /// Verifies: SRS-INST-001
+    /// Verifies: SRS-FUNC-005
     #[test]
     fn the_lcov_command_passes_awkward_paths_through_untouched() {
         use std::os::unix::fs::PermissionsExt as _;

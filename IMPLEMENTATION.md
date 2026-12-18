@@ -483,7 +483,7 @@ and the Runner-declared concurrency bound, SRS-FUNC-014/015 and the closed
 instrumentation set, LLR-DER-004 and instrumentation refusal).
 
 **SQT-SW-1 requirements without a test yet** (the fulfilment matrix lists them on
-in every CI run): FUNC-014, FUNC-021, FUNC-022, FUNC-023, HF-002. Among them:
+in every CI run): FUNC-014, FUNC-021, FUNC-022, FUNC-023. Among them:
 - API-profile qualification (SRS-FUNC-021 to SRS-FUNC-023): declared API profile,
   generic workload set, coverage report; target design in `ARCHITECTURE.md` §4.7.
 - Triggering verification activities through the Runner API (SRS-FUNC-014/015):
@@ -495,6 +495,25 @@ in every CI run): FUNC-014, FUNC-021, FUNC-022, FUNC-023, HF-002. Among them:
   `sqt-runner/src/collectors/mod.rs`; a new metric name still needs the
   `JobMetrics` field (contract) and Reporter constraint until #17. Documented in
   `sqt-runner/EXTENDING.md`; the API path (a) is not available yet.
+
+**Verification evidence (#165).** `ci/fulfilment-matrix.py` counts a requirement
+as `verified` only when a test tagged with its `Verifies:` UID ran and passed in
+the gated test job (the nextest JUnit report). Tests marked `#[ignore]` (the
+Docker end-to-end suite) are listed as `verified by a separate job`, which the
+release gate does not accept unless that job's JUnit report is supplied via
+`--extra-junit`; the release workflow runs the end-to-end job first and passes
+`EXTRA_JUNIT=e2e-junit.xml`. SRS-INST-001 is tagged only on the example-Runner
+configuration test and the end-to-end tests; SRS-VAL-001 and SRS-QUAL-003 only
+on the end-to-end test against the reference Runner; the Runner tests that
+verify no SRS requirement (configuration parsing, job-store and workspace
+internals, CLI flags, shell quoting) say `/// Verifies: none (reason)`.
+Missing tests added: the poll back-off schedule under paused time (PERF-003), a
+binary-level exit-code test of `sqt-reporter` against a mock Runner (0/1 and 2
+on SIGTERM, OPS-001/008), a clean-environment run against a user-supplied
+Runner (HF-002), a null constrained metric through a session (REL-002), an
+accuracy constraint without reference labels end to end (FUNC-017), the
+per-job schema-failure path (IF-007), and the SonarQube API tests (issue
+counts by severity, auth header, error paths).
 
 **Runner security (#145).** The hardening and the input allow-list are in place
 (`ARCHITECTURE.md` §5). Open point: the containers run as the Runner's own
