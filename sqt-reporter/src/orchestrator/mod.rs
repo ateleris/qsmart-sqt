@@ -99,8 +99,11 @@ fn failing_outcome(metric_name: &str, reason: &str) -> ConstraintOutcome {
 /// Evidence kind of a raw Runner response.
 const RUNNER_RESPONSE: &str = "runner_response";
 
-/// Persist every Runner response the client recorded since the last call, as
-/// received, under `evidence/runner/` in arrival order (SRS-FUNC-008).
+/// Persist the Runner responses the client recorded since the last call, as
+/// received, under `evidence/runner/` in arrival order (SRS-FUNC-008): the
+/// submit and cancel responses, every non-2xx/error response, and each job's
+/// final status response. Intermediate queued/running polls are not recorded
+/// by the client (#156).
 ///
 /// Returns, per job id, the evidence id of the latest response for that job:
 /// its final status, or the submission response if it was never polled.
@@ -109,13 +112,14 @@ pub fn persist_runner_responses(
     store: &mut EvidenceStore,
 ) -> HashMap<String, String> {
     let mut latest = HashMap::new();
+    // Count once and increment; counting the manifest per response was
+    // O(R^2) in the number of polls (#156).
+    let mut seq = store.manifest().iter().filter(|e| e.kind == RUNNER_RESPONSE).count();
     for resp in client.take_recorded() {
-        let seq = store.manifest().iter().filter(|e| e.kind == RUNNER_RESPONSE).count() + 1;
-        let ext = if serde_json::from_slice::<serde_json::Value>(&resp.body).is_ok() {
-            "json"
-        } else {
-            "txt"
-        };
+        seq += 1;
+        // The extension comes from the response Content-Type, chosen when the
+        // body was read (#156), not from parsing the body a second time.
+        let ext = if resp.is_json { "json" } else { "txt" };
         let name = match &resp.job_id {
             Some(job_id) => format!("{seq:04}-{}-{job_id}.{ext}", resp.operation),
             None => format!("{seq:04}-{}.{ext}", resp.operation),

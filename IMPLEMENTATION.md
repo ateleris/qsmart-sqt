@@ -53,8 +53,10 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   empty required fields, bad URL scheme, a `runner.url` carrying a user name or
   password (credentials belong in `token_env`; SRS-OPS-005), empty spec list,
   and a set-but-empty
-  `token_env` (SRS-FUNC-002, SRS-IF-006), and a plain `http://` Runner URL to
-  any host but the local one, whether or not a token is configured (SRS-IF-010). Optional
+  `token_env` (SRS-FUNC-002, SRS-IF-006), out-of-range runner settings
+  including `runner.max_response_bytes` (#156), and a plain `http://` Runner
+  URL to any host but the local one, whether or not a token is configured
+  (SRS-IF-010). Optional
   `runner.ca_cert`: a PEM CA certificate trusted, in addition to the public
   roots, for an `https://` Runner whose certificate comes from a private CA;
   parsed as an X.509 certificate at load, and refused with an `http://` URL.
@@ -107,7 +109,14 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   `wait_for_job`, `cancel_job`, `get_version`, `get_docs`; polling cadence from the
   `poll_interval_*` config (SRS-PERF-003); bounded transient-error retry
   distinct from polling backoff, never resending a submission that may have
-  reached the Runner, with a per-request timeout (SRS-FUNC-020); bearer token
+  reached the Runner, with retry back-off capped at 60 s (SRS-FUNC-020); an
+  idle timeout (`runner.request_timeout_secs`) for headers and between body
+  chunks plus an overall deadline derived from it and
+  `runner.max_response_bytes`, so a large but steadily streaming body
+  succeeds while a stalled or endless one ends (#156); every response body is
+  read chunk by chunk up to `runner.max_response_bytes` (default 256 MiB) and
+  a larger body fails the request with an infrastructure error naming the
+  limit, without parsing it (#156); bearer token
   wrapped in a `Redacted`
   newtype (SRS-OPS-005). A job the Runner reports `failed` is returned to the
   caller and recorded with the Runner's error `code`, message and `details`
@@ -117,7 +126,10 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   Redirects are not followed: the client contacts
   only the configured Runner URL (SRS-RES-002). At the most verbose log level
   every request and response payload is logged, with the token redacted
-  (SRS-OPS-002). Every Runner response body is redacted as soon as it is read
+  (SRS-OPS-002). Only the submit and cancel responses, every non-2xx/error
+  response and each job's final status response are recorded for evidence;
+  intermediate `queued`/`running` polls are not persisted (#156). Every Runner
+  response body is redacted as soon as it is read
   (`[REDACTED]` in place of the bearer token, and its JSON-escaped form) before
   it is recorded for the evidence store, parsed or quoted in an error
   (SRS-OPS-005); without a token the bytes are unchanged. URL userinfo is
@@ -186,9 +198,12 @@ test, branch, tag tests and release is in `CONTRIBUTING.md`.
   submitted; an empty set proceeds with a diagnostic (SRS-FUNC-018).
 - **Evidence / report / traceability** (`evidence/`, `report.rs`,
   `traceability/`, `outputs.rs`): one directory per run (`runs/<run_id>/`),
-  Runner responses (stored with the bearer token replaced by `[REDACTED]`, the
-  manifest SHA-256 computed over the stored bytes) and per-spec outcomes as
-  evidence with a SHA-256 manifest;
+  Runner responses kept as evidence — submit and cancel responses, non-2xx/
+  error responses and each job's final status, never every intermediate poll
+  (#156), with the file extension picked from the response Content-Type, in
+  arrival order without the O(R²) manifest recount (stored with the bearer
+  token replaced by `[REDACTED]`, the manifest SHA-256 computed over the stored
+  bytes) — and per-spec outcomes as evidence with a SHA-256 manifest;
   `Report` (schema 2.0) with run id, manifest, per-spec evidence ids and
   workload type, specification and requirement counts (cancelled and
   not-supported counted apart), and
@@ -506,6 +521,16 @@ defining one would be a contract change. `sqt-runner` tests cite SRS-RES-003.
   failure keeps the Runner's error code and cancels the job, replies are
   checked against the requested job id, duration settings are bounded, and the
   signal handler is lossless and bounded. No known deviation remains there.
+- Reporter memory and evidence volume (#156, end-to-end review 2026-12-17):
+  fixed — Runner response bodies are streamed up to `runner.max_response_bytes`
+  (default 256 MiB) and an over-limit body is an infrastructure error naming
+  the limit; only the final job status, submit/cancel responses and
+  non-2xx/error responses are persisted as evidence, with a running sequence
+  counter instead of the O(R²) manifest recount and the file extension taken
+  from the Content-Type; reference outputs/precision references are shared via
+  `Arc` rather than deep-copied per result; `runner.request_timeout_secs` is an
+  idle timeout with a derived overall deadline instead of a whole-request
+  timeout; retry back-off is capped at 60 s. No known deviation remains there.
 
 **Dependencies:** cargo-audit reports no vulnerability and no warning (R-7
 fixed: `chrono` replaced by `jiff`, the YAML parser by the pure-Rust
